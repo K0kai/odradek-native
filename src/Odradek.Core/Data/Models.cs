@@ -53,6 +53,9 @@ public sealed record QueuePage(IReadOnlyDictionary<string, long> Counts, IReadOn
 public sealed record ResumeInfo(string Language, string Filename, string Status, string Message, string Error, string Summary,
     string AnalysisJson, string? AnalyzedAt, string Provider, string Model);
 
+public sealed record SupportDocInfo(long Id, string Title, string Filename, string Status, string Message, string Error, string Digest,
+    string? AnalyzedAt, string Provider, string Model, bool Enabled);
+
 public sealed record FilterMetric(long Collected, [property: JsonPropertyName("last_7d")] long Last7d,
     [property: JsonPropertyName("last_30d")] long Last30d, long Triaged, long Approved, long IgnoredByUser,
     double? ApprovalRate, bool LowPrecision);

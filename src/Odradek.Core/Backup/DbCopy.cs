@@ -19,13 +19,13 @@ public static class DbCopy
     /// <summary>Ordem que respeita as chaves estrangeiras (pais antes dos filhos).</summary>
     public static readonly string[] TableOrder =
     [
-        "settings", "jobs", "runs", "ai_decisions", "cover_letters", "resumes", "resume_files", "form_field_rules", "applications",
+        "settings", "jobs", "runs", "ai_decisions", "cover_letters", "resumes", "resume_files", "support_docs", "form_field_rules", "applications",
         "qpid_application_attempts", "qpid_application_results", "form_answers", "ai_answer_cache", "copilot_asks", "queue_jobs", "event_logs",
     ];
 
     private static readonly string[] RequiredTables =
     [
-        "settings", "jobs", "runs", "ai_decisions", "cover_letters", "resumes", "resume_files", "form_field_rules", "applications", "form_answers",
+        "settings", "jobs", "runs", "ai_decisions", "cover_letters", "resumes", "resume_files", "support_docs", "form_field_rules", "applications", "form_answers",
         "ai_answer_cache", "copilot_asks", "queue_jobs", "event_logs", "qpid_application_attempts", "qpid_application_results",
     ];
 

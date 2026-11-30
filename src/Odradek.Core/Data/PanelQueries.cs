@@ -223,6 +223,7 @@ public sealed partial class PanelQueries(Database db)
                     ["url"] = SafeUrl(job.Url), ["job_status"] = job.Status ?? "", ["missing"] = false,
                 };
             case "resume_analysis": return new() { ["type"] = "resume", ["language"] = Text.PyStr(payload["language"]) };
+            case "support_doc_analysis": return new() { ["type"] = "support_doc", ["doc_id"] = Text.PyStr(payload["doc_id"]) };
             case "worth_reverify": return new() { ["type"] = "worth", ["scheduled_date"] = Text.PyStr(payload["scheduled_date"]) };
             default: return null;
         }
@@ -322,6 +323,32 @@ public sealed partial class PanelQueries(Database db)
             "analysis_error AS Error, analysis_summary AS Summary, analysis_json AS AnalysisJson, analyzed_at AS AnalyzedAt, " +
             "provider AS Provider, model AS Model FROM resumes WHERE language IN ('pt','en')").ToDictionary(r => r.Language);
         return new Dictionary<string, ResumeInfo?> { ["pt"] = found.GetValueOrDefault("pt"), ["en"] = found.GetValueOrDefault("en") };
+    }
+
+    public List<SupportDocInfo> SupportDocs()
+    {
+        using var connection = db.Open();
+        // Sem o texto extraído nem o perfil: a tela só mostra o resumo do que a IA aproveitou.
+        return connection.Query<SupportDocRow>(
+                "SELECT id AS Id, title AS Title, filename AS Filename, status AS Status, message AS Message, error AS Error, digest AS Digest, " +
+                "analyzed_at AS AnalyzedAt, provider AS Provider, model AS Model, enabled AS Enabled FROM support_docs ORDER BY id")
+            .Select(r => new SupportDocInfo(r.Id, r.Title, r.Filename, r.Status, r.Message, r.Error, r.Digest, r.AnalyzedAt, r.Provider, r.Model, r.Enabled != 0))
+            .ToList();
+    }
+
+    private sealed class SupportDocRow
+    {
+        public long Id { get; set; }
+        public string Title { get; set; } = "";
+        public string Filename { get; set; } = "";
+        public string Status { get; set; } = "";
+        public string Message { get; set; } = "";
+        public string Error { get; set; } = "";
+        public string Digest { get; set; } = "";
+        public string? AnalyzedAt { get; set; }
+        public string Provider { get; set; } = "";
+        public string Model { get; set; } = "";
+        public long Enabled { get; set; }
     }
 
     private sealed class MetricRow

@@ -90,6 +90,8 @@ public static class LinkedInSearch
         foreach (var (name, placeCity) in places) // países com viés antes de qualquer outro
         {
             pairs.Add((name, remote));
+            // Quem aceita mudar com visto precisa também das presenciais de fora: país estrangeiro em qualquer modelo.
+            if (JobAssessment.AcceptsVisaSponsorship(cfg) && !Geo.CountryNames(country).Overlaps(Geo.CountryNames(name))) pairs.Add((name, ""));
             if (enabled && placeCity.Length > 0) pairs.Add((placeCity, "")); // a cidade escolhida para este país, logo depois dele
         }
         if (enabled && city.Length > 0 && country.Length > 0

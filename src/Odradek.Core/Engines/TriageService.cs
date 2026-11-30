@@ -31,6 +31,9 @@ You are a fair, practical job-fit evaluator. Decide whether this candidate has a
 - Disregard requirements that contradict the posting itself (an internship asking for many years, a junior title demanding architect-level skills).
 - For internships and entry-level roles, judge potential at the level the posting describes: an in-progress degree and the portfolio projects cited in the profile count as evidence of skill.
 - Silence is not a restriction. If the posting says nothing about whether foreigners may apply, the work model or the location, do not treat that as a barrier. A restriction is real only when the posting states it; a language is required only when the posting states it.
+- Remote does not mean open to anyone. A limit that includes the candidate, or a line only naming the job's base, is not a restriction.
+- Visa sponsorship must be explicit; relocation help alone is not it.
+- Always report real restrictions and authorization requirements: the program applies the candidate's settings.
 - Never invent employers, degrees, skills, dates or experience that are absent from the candidate information.
 """;
 
@@ -138,7 +141,7 @@ Experience coverage (CRITICAL — follow every time):
 
     /// <summary>Pede somente a carta; o modelo não recebe, cria ou altera o arquivo de currículo.</summary>
     public async Task<string> GenerateLetterAsync(string provider, string model, string language, AssessJob job, IReadOnlyDictionary<string, string> cfg,
-        IReadOnlyList<string>? bridges = null, CancellationToken ct = default)
+        IReadOnlyList<string>? bridges = null, CancellationToken ct = default, string extra = "")
     {
         provider = provider.ToLowerInvariant().Trim();
         var languageName = language == "pt" ? "Portuguese" : "English";
@@ -160,7 +163,7 @@ Candidate name: {(name.Length > 0 ? name : "[candidate name]")}
 Candidate-provided facts:
 {(facts.Length > 0 ? facts : "[No candidate facts provided.]")}
 {bridgeBlock}Resume analysis summary (authoritative; do not invent beyond this):
-{(summary.Length > 0 ? summary : "[No resume analysis provided.]")}
+{(summary.Length > 0 ? summary : "[No resume analysis provided.]")}{(extra.Length > 0 ? "\n\nVerified candidate material that is not in the resume (candidate facts too; use only what fits this job, and mention it explicitly when it covers a requirement):\n" + extra : "")}
 
 Job title: {job.Title}
 Company: {job.Company}
@@ -192,7 +195,9 @@ Job description:
         cfg["resume_summary_pt"] = summaries.GetValueOrDefault("pt", "");
         cfg["resume_summary_en"] = summaries.GetValueOrDefault("en", "");
         var (provider, model) = ProviderAndModel(cfg);
-        var letter = await GenerateLetterAsync(provider, model, language, ToAssess(job), cfg, bridges, ct);
+        var assess = ToAssess(job);
+        var extra = SupportDocs.ContextBlock(db, $"{assess.Title} {Text.Take(Text.StripTags(assess.Description), 10000)}", SupportDocs.LetterBudget, language);
+        var letter = await GenerateLetterAsync(provider, model, language, assess, cfg, bridges, ct, extra);
         var stamp = Clock.NowIso();
         long id;
         using (var connection = db.Open())

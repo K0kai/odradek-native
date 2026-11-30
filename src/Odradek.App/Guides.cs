@@ -32,6 +32,7 @@ internal static class Guides
             [
                 new("Crie a chave de IA", "Sem ela o app não analisa currículos, não gera filtros e não faz a triagem. Escolha um provedor: Gemini ou OpenAI.") { Next = Gemini },
                 new("Envie o seu currículo", "Em Currículos, clique em “Enviar currículo” e espere a análise terminar (acompanhe em Filas). Preencha também a cidade e o país em Configurações › Perfil."),
+                new("Se quiser, envie documentos de apoio", "Também em Currículos: relatórios de impacto, histórico de projetos ou avaliações completam o que não coube no currículo. A IA guarda só um resumo de fatos conferidos no texto. A triagem avisa quando um requisito só é atendido por eles, porque o recrutador não os vê. Tire antes o que for confidencial."),
                 new("Gere o filtro principal", "Em Configurações › Busca, use “Gerar com IA” no Filtro principal.") { Next = Filters },
                 new("Configure o Apify (para o LinkedIn)", "É o serviço que faz as buscas no LinkedIn e no Indeed.") { Next = Apify },
                 new("Inicie a coleta", "Clique em “Iniciar coleta”, no menu lateral. O andamento aparece em Logs."),
@@ -52,7 +53,7 @@ internal static class Guides
         {
             Warnings =
             [
-                "No nível gratuito há limite de pedidos por minuto e por dia, e o Google pode usar o que é enviado para melhorar os produtos dele. O app envia trechos do seu currículo e das vagas. Confira os termos e os limites atuais no site.",
+                "No nível gratuito há limite de pedidos por minuto e por dia, e o Google pode usar o que é enviado para melhorar os produtos dele. O app envia trechos do seu currículo e das vagas e, se você anexar documentos de apoio, o texto deles. Confira os termos e os limites atuais no site.",
                 "Já tinha uma chave antiga? Na página de chaves, veja a coluna “Key Type”: o Google recusa chaves “Standard” sem restrição. Nesse caso, crie uma nova.",
             ],
             Troubleshooting =
@@ -106,7 +107,7 @@ internal static class Guides
         {
             Warnings =
             [
-                "Com os modelos gratuitos ativados, o TokenHarbor pode guardar os pedidos e as respostas, e a equipe dele pode lê-los. Isso inclui trechos do seu currículo. Se não quiser, deixe a chave em branco: o app funciona sem o TokenHarbor.",
+                "Com os modelos gratuitos ativados, o TokenHarbor pode guardar os pedidos e as respostas, e a equipe dele pode lê-los. Isso inclui trechos do seu currículo e o texto dos documentos de apoio. Se não quiser, deixe a chave em branco: o app funciona sem o TokenHarbor.",
             ],
             Troubleshooting =
             [
@@ -153,7 +154,7 @@ internal static class Guides
                 new("Refazer", "O filtro só muda quando você clica em “Gerar de novo com IA”, e só o daquela seção é trocado. Depois de atualizar o currículo, gere de novo."),
                 new("Quanto vai para cada filtro", "Com os dois filtros, “Fatia do filtro principal (%)”, em Avançado, divide a busca: aceita de 50 a 95 e começa em 70."),
                 new("Quão antigas são as vagas", "“Idade máxima das vagas do LinkedIn (dias)” vai de 1 a 30. O app busca primeiro as das últimas 24 horas, depois as de até 7 dias e por fim até o máximo escolhido."),
-                new("Onde buscar", "Os locais vêm do país e da cidade do seu Perfil. “Países preferidos” são buscados primeiro (até 5, com uma cidade opcional entre parênteses). Marque “Worldwide” para incluir vagas remotas de qualquer país. “Respeitar elegibilidade geográfica” barra as vagas que não servem de onde você mora.")
+                new("Onde buscar", "Os locais vêm do país e da cidade do seu Perfil. “Países preferidos” são buscados primeiro (até 5, com uma cidade opcional entre parênteses). Marque “Worldwide” para incluir vagas remotas de qualquer país. “Respeitar elegibilidade geográfica” barra as vagas que não servem de onde você mora. Com “Aceitar vagas no exterior com patrocínio de visto”, passam também as presenciais e híbridas de fora cujo anúncio oferece o patrocínio. Com “Restrição de candidatos por local: só avisar”, a restrição vira um aviso com o trecho do anúncio, em vez de reprovar.")
                     { Copy = ("Copiar um exemplo de países", "Brazil (Belo Horizonte), Portugal") },
             ])
         {

@@ -27,8 +27,12 @@ public static class ResumeData
             @"SELECT id, language, COALESCE(analysis_summary,'') AS analysis_summary, COALESCE(extracted_text,'') AS extracted_text,
                      COALESCE(profile_json,'') AS profile_json FROM resumes WHERE language=@language", new { language });
 
-    /// <summary>Perfil fundido PT+EN (+ portfólio por último, para o PDF ter precedência) e o texto normalizado dos dois para checar citações.</summary>
-    public static (JsonObject Profile, NormalizedText Norm)? MergedProfile(Database db, string prefer = "pt")
+    /// <summary>
+    /// Perfil fundido PT+EN (+ portfólio e documentos de apoio por último, para o PDF ter precedência) e o texto normalizado de todos
+    /// para checar citações. O texto serve só para a checagem local: não vai para nenhum prompt. Com <paramref name="resumesOnly"/>,
+    /// só os currículos.
+    /// </summary>
+    public static (JsonObject Profile, NormalizedText Norm)? MergedProfile(Database db, string prefer = "pt", bool resumesOnly = false)
     {
         List<(string Language, string? ProfileJson, string? Text)> rows;
         using (var connection = db.Open())
@@ -43,10 +47,18 @@ public static class ResumeData
             profiles.Add(profile);
             texts.Add(row.Text ?? "");
         }
-        if (PortfolioSource.Load(db, prefer) is { } portfolio)
+        if (!resumesOnly)
         {
-            profiles.Add(portfolio.Profile);
-            texts.Add(portfolio.Text);
+            if (PortfolioSource.Load(db, prefer) is { } portfolio)
+            {
+                profiles.Add(portfolio.Profile);
+                texts.Add(portfolio.Text);
+            }
+            foreach (var doc in SupportDocs.Load(db))
+            {
+                profiles.Add(doc.Profile);
+                texts.Add(doc.Text);
+            }
         }
         var merged = ResumeProfile.MergeProfiles(profiles);
         if (merged is null) return null;

@@ -29,6 +29,7 @@ public sealed class QueueActions(Database db)
 {
     public const string KindApply = "job_apply";
     public const string KindResume = "resume_analysis";
+    public const string KindSupportDoc = "support_doc_analysis";
 
     private readonly EventLogStore _log = new(db);
 
@@ -39,7 +40,7 @@ public sealed class QueueActions(Database db)
     /// <summary>Cria um item pendente; com <paramref name="dedupeKey"/> reaproveita um item ativo do mesmo tipo e chave.</summary>
     public long Enqueue(string kind, IReadOnlyList<KeyValuePair<string, object?>> payload, string? dedupeKey = null)
     {
-        if (kind is not (KindApply or KindResume or "worth_reverify")) throw new ActionException($"Tipo de job desconhecido: {kind}");
+        if (kind is not (KindApply or KindResume or KindSupportDoc or "worth_reverify")) throw new ActionException($"Tipo de job desconhecido: {kind}");
         var (_, maxAttempts, ttlHours) = Limits();
         var now = DateTime.UtcNow;
         var fields = payload.ToList();

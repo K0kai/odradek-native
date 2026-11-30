@@ -47,6 +47,13 @@ public static class Schema
         CREATE TABLE IF NOT EXISTS resume_files (
           resume_id INTEGER PRIMARY KEY REFERENCES resumes(id) ON DELETE CASCADE, content BLOB NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS support_docs (
+          id INTEGER PRIMARY KEY, title TEXT NOT NULL, filename TEXT NOT NULL, kind TEXT NOT NULL, sha256 TEXT NOT NULL,
+          extracted_text TEXT NOT NULL DEFAULT '', profile_json TEXT NOT NULL DEFAULT '', digest TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending', message TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+          provider TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL, analyzed_at TEXT
+        );
         CREATE TABLE IF NOT EXISTS form_field_rules (
           id INTEGER PRIMARY KEY, key TEXT NOT NULL, aliases TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT 'text',
           value_from TEXT NOT NULL DEFAULT '', value TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 0

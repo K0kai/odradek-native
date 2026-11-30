@@ -308,35 +308,86 @@
       <ScrollViewer Grid.Row="3" x:Name="OverviewPane" Classes="page" IsVisible="False" Margin="28,0"><StackPanel x:Name="OverviewHost" Spacing="14" MaxWidth="1000" HorizontalAlignment="Left" /></ScrollViewer>
 
       <!-- Uso e cotas -->
-      <ScrollViewer Grid.Row="3" x:Name="UsagePane" Classes="page" IsVisible="False" Margin="28,0">
-        <StackPanel Spacing="12" MaxWidth="760" HorizontalAlignment="Left">
+      <!-- cotas lado a lado, o uso da IA em largura total e, embaixo, o que é do próprio app (backup e banco) -->
+      <ScrollViewer Grid.Row="3" x:Name="UsagePane" Classes="page" IsVisible="False" Margin="28,0,16,0">
+        <!-- a margem direita é a folga da barra de rolagem, que senão passa por cima da borda dos cartões -->
+        <Grid ColumnDefinitions="*,12,*" RowDefinitions="Auto,12,Auto,12,Auto" VerticalAlignment="Top" Margin="0,0,12,0">
           <Border Classes="card">
-            <StackPanel Spacing="8">
+            <StackPanel Spacing="10">
               <TextBlock Text="Apify — consumo do ciclo" Classes="h2" />
-              <TextBlock x:Name="ApifyText" TextWrapping="Wrap" />
-              <ProgressBar x:Name="ApifyBar" Minimum="0" Maximum="100" />
+              <WrapPanel x:Name="ApifyFigure" IsVisible="False">
+                <TextBlock x:Name="ApifyValue" Classes="stat" Margin="0,0,8,0" />
+                <TextBlock x:Name="ApifyCaption" Classes="muted" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+              </WrapPanel>
+              <ProgressBar x:Name="ApifyBar" Minimum="0" Maximum="100" IsVisible="False" />
+              <TextBlock x:Name="ApifyText" TextWrapping="Wrap" LineHeight="21" />
             </StackPanel>
           </Border>
-          <Border Classes="card">
-            <StackPanel Spacing="8">
+          <Border Grid.Column="2" Classes="card">
+            <StackPanel Spacing="10">
               <TextBlock Text="TokenHarbor" Classes="h2" />
-              <TextBlock x:Name="TokenHarborText" TextWrapping="Wrap" />
+              <WrapPanel x:Name="TokenHarborFigure" IsVisible="False">
+                <TextBlock x:Name="TokenHarborValue" Classes="stat" Margin="0,0,8,0" />
+                <TextBlock x:Name="TokenHarborCaption" Classes="muted" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+              </WrapPanel>
               <ProgressBar x:Name="TokenHarborBar" Minimum="0" Maximum="100" IsVisible="False" />
+              <TextBlock x:Name="TokenHarborText" TextWrapping="Wrap" LineHeight="21" />
             </StackPanel>
           </Border>
-          <Border Classes="card">
-            <StackPanel Spacing="8">
+
+          <Border Grid.Row="2" Grid.ColumnSpan="3" Classes="card">
+            <StackPanel Spacing="12">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock x:Name="AiTitle" Classes="h2" TextTrimming="CharacterEllipsis" />
+                <local:HelpMark Text="Estimativa local, só das chamadas feitas por este aplicativo." />
+              </StackPanel>
+              <Grid ColumnDefinitions="1.1*,*,*,*,*" RowDefinitions="Auto,Auto,Auto,Auto">
+                <TextBlock Grid.Column="1" Text="Chamadas" Classes="muted column" />
+                <TextBlock Grid.Column="2" Text="Erros de cota" Classes="muted column" />
+                <TextBlock Grid.Column="3" Text="Tokens de entrada" Classes="muted column" />
+                <TextBlock Grid.Column="4" Text="Tokens de saída" Classes="muted column" />
+
+                <StackPanel Grid.Row="1" VerticalAlignment="Center" Margin="0,8">
+                  <TextBlock Text="Hoje" FontWeight="SemiBold" />
+                  <TextBlock x:Name="AiDayLabel" Classes="muted" />
+                </StackPanel>
+                <TextBlock x:Name="AiDayCalls" Grid.Row="1" Grid.Column="1" Classes="figure" />
+                <TextBlock x:Name="AiDayQuota" Grid.Row="1" Grid.Column="2" Classes="figure" />
+                <TextBlock x:Name="AiDayIn" Grid.Row="1" Grid.Column="3" Classes="figure" />
+                <TextBlock x:Name="AiDayOut" Grid.Row="1" Grid.Column="4" Classes="figure" />
+
+                <Border Grid.Row="2" Grid.ColumnSpan="5" Height="1" Background="{DynamicResource CardBorder}" />
+
+                <StackPanel Grid.Row="3" VerticalAlignment="Center" Margin="0,8,0,0">
+                  <TextBlock Text="Mês" FontWeight="SemiBold" />
+                  <TextBlock x:Name="AiMonthLabel" Classes="muted" />
+                </StackPanel>
+                <TextBlock x:Name="AiMonthCalls" Grid.Row="3" Grid.Column="1" Classes="figure" />
+                <TextBlock x:Name="AiMonthQuota" Grid.Row="3" Grid.Column="2" Classes="figure" />
+                <TextBlock x:Name="AiMonthIn" Grid.Row="3" Grid.Column="3" Classes="figure" />
+                <TextBlock x:Name="AiMonthOut" Grid.Row="3" Grid.Column="4" Classes="figure" />
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <Border Grid.Row="4" Classes="card">
+            <StackPanel Spacing="10">
               <StackPanel Orientation="Horizontal" Spacing="8">
                 <TextBlock Text="Backup na nuvem" Classes="h2" />
                 <local:HelpMark Text="Roda uma vez por dia e ao sair do app. O destino é configurado em Configurações › Contas e chaves." />
               </StackPanel>
-              <TextBlock x:Name="BackupText" TextWrapping="Wrap" />
+              <TextBlock x:Name="BackupText" TextWrapping="Wrap" LineHeight="21" />
             </StackPanel>
           </Border>
-          <Border Classes="card">
-            <StackPanel Spacing="8">
+          <Border Grid.Row="4" Grid.Column="2" Classes="card">
+            <StackPanel Spacing="10">
               <TextBlock Text="Banco de dados local" Classes="h2" />
-              <TextBlock x:Name="StorageText" TextWrapping="Wrap" LineHeight="22" />
+              <WrapPanel>
+                <TextBlock x:Name="StorageValue" Classes="stat" Margin="0,0,8,0" />
+                <TextBlock x:Name="StorageCaption" Classes="muted" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+              </WrapPanel>
+              <TextBlock x:Name="StorageText" TextWrapping="Wrap" LineHeight="21" />
+              <SelectableTextBlock x:Name="StoragePath" Classes="muted" TextTrimming="CharacterEllipsis" />
               <StackPanel Orientation="Horizontal" Spacing="8">
                 <Button x:Name="CompactButton" Classes="icon" Content="Compactar banco" Tag="&#xE72C;"/>
                 <Button x:Name="CompactCancel" Content="Cancelar" IsVisible="False" />
@@ -344,16 +395,7 @@
               </StackPanel>
             </StackPanel>
           </Border>
-          <Border Classes="card">
-            <StackPanel Spacing="8">
-              <StackPanel Orientation="Horizontal" Spacing="8">
-                <TextBlock x:Name="AiTitle" Classes="h2" />
-                <local:HelpMark Text="Estimativa local, só das chamadas feitas por este aplicativo." />
-              </StackPanel>
-              <TextBlock x:Name="AiText" TextWrapping="Wrap" LineHeight="22" />
-            </StackPanel>
-          </Border>
-        </StackPanel>
+        </Grid>
       </ScrollViewer>
 
       <!-- Assistente: pergunta de formulário → resposta pronta para colar (perfil + currículos analisados) -->
@@ -454,7 +496,22 @@
               <StackPanel x:Name="DetailSections" Spacing="14" />
               <TextBlock x:Name="DescriptionHeading" Text="Descrição da vaga" Classes="h2" FontSize="16" Margin="0,6,0,0" IsVisible="False" />
               <SelectableTextBlock x:Name="DetailBody" TextWrapping="Wrap" LineHeight="21" />
-              <StackPanel x:Name="DetailLetter" Spacing="6" Margin="0,6,0,0" />
+              <!-- a carta é um documento à parte da vaga: moldura própria, com faixa de título, para não parecer continuação da descrição -->
+              <Border x:Name="DetailLetter" Classes="letter" Margin="0,10,0,0" IsVisible="False">
+                <StackPanel>
+                  <Border Classes="letter-head">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <TextBlock Classes="glyph" Text="&#xE715;" />
+                        <TextBlock Text="Carta de apresentação" Classes="h2" />
+                      </StackPanel>
+                      <Button x:Name="LetterCopyButton" Grid.Column="1" Classes="letter-copy" Content="&#xE8C8;"
+                              AutomationProperties.Name="Copiar carta" ToolTip.Tip="Copiar carta" />
+                    </Grid>
+                  </Border>
+                  <SelectableTextBlock x:Name="DetailLetterText" TextWrapping="Wrap" LineHeight="21" Margin="18,16" />
+                </StackPanel>
+              </Border>
               <StackPanel Spacing="6" IsVisible="{Binding #JobButtons.IsVisible}">
                 <TextBlock Text="Anotações" Classes="h2" />
                 <TextBox x:Name="NotesBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="72" />

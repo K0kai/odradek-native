@@ -20,6 +20,7 @@ public class SourceHygieneTests
     [InlineData("Candidate/ResumeAnalysis.cs")]
     [InlineData("Engines/Assistant.cs")]
     [InlineData("Collector/FilterPrompts.cs")]
+    [InlineData("Candidate/SupportDocAnalysis.cs")]
     public void Files_that_hold_ai_prompts_use_lf_line_endings(string relative)
     {
         var bytes = File.ReadAllBytes(CoreSource(relative));

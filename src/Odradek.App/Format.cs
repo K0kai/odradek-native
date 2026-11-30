@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using Odradek.Core;
 using Odradek.Core.Data;
 
@@ -47,6 +48,15 @@ public static class Format
     /// <summary>"14:05:10" no fuso de Brasília.</summary>
     public static string Time(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(utc, Brasilia).ToString("HH:mm:ss", CultureInfo.InvariantCulture);
 
+    private static readonly Regex ProgressStamp = new(@"^\d{2}:\d{2}:\d{2}(?= )", RegexOptions.Multiline);
+
+    /// <summary>
+    /// O andamento de um item da fila é gravado com a hora em UTC no começo de cada linha: na tela ela sai no fuso de Brasília.
+    /// Só o começo da linha muda; uma hora citada no meio da mensagem fica como está.
+    /// </summary>
+    public static string ProgressTimes(string text) => ProgressStamp.Replace(text, match =>
+        TimeSpan.TryParseExact(match.Value, "c", CultureInfo.InvariantCulture, out var time) ? Time(DateTime.UtcNow.Date + time) : match.Value);
+
     /// <summary>"512 KB", "1,5 MB", "2,25 GB" (1 KB = 1024 bytes, como o Explorer do Windows).</summary>
     public static string Bytes(long bytes) => bytes switch
     {
@@ -70,7 +80,7 @@ public static class Format
 
     public static readonly IReadOnlyDictionary<string, string> QueueKinds = new Dictionary<string, string>
     {
-        ["resume_analysis"] = "Análise de currículo", ["job_apply"] = "Triagem de vaga",
+        ["resume_analysis"] = "Análise de currículo", ["job_apply"] = "Triagem de vaga", ["support_doc_analysis"] = "Análise de documento de apoio",
         ["worth_reverify"] = "Verificação de vaga", ["linkedin_apply"] = "Candidatura por navegador",
     };
 

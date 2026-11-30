@@ -293,7 +293,7 @@ public sealed class SettingsEditor(Database db, Action<string, bool> notify)
                     {
                         var isDefault = (prompt.Text ?? "").Trim() == promptDefault.Trim();
                         status.Text = isDefault ? "Texto padrão" : "Personalizado";
-                        restore.IsVisible = !isDefault;
+                        restore.IsEnabled = !isDefault; // sempre à vista: sem alteração, não há o que restaurar
                     }
                     prompt.TextChanged += (_, _) => Refresh();
                     restore.Click += (_, _) => prompt.Text = promptDefault;

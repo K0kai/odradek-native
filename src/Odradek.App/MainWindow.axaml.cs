@@ -301,7 +301,7 @@ public partial class MainWindow : Window
                 _queueRows.Clear();
                 foreach (var item in page.Items)
                     _queueRows.Add(new QueueRow($"#{item.Id} · {Format.Kind(item.Kind)} · {SubjectTitle(item)}",
-                        $"{Format.QueueStatus(item.Status)} · tentativas {item.Attempts}/{item.MaxAttempts}" + (item.LastStep.Length > 0 ? " · " + item.LastStep : ""), item));
+                        $"{Format.QueueStatus(item.Status)} · tentativas {item.Attempts}/{item.MaxAttempts}" + (item.LastStep.Length > 0 ? " · " + Format.ProgressTimes(item.LastStep) : ""), item));
                 QueueList.SelectedItem = selected is null ? null : _queueRows.FirstOrDefault(r => r.Item.Id == selected);
                 if (QueueList.SelectedItem is null) _ = ShowQueueDetailAsync(null);
                 if (page.Items.Count == 0) QueueDetailTitle.Text = ""; // a lista já diz que está vazia
@@ -317,6 +317,7 @@ public partial class MainWindow : Window
         switch (Sub(item, "type"))
         {
             case "resume": return "Currículo " + (Sub(item, "language") is { Length: > 0 } l ? l.ToUpperInvariant() : "—");
+            case "support_doc": return $"Documento de apoio #{Sub(item, "doc_id")}";
             case "worth": return "Verificação diária" + (Sub(item, "scheduled_date") is { Length: > 0 } d ? $" de {d}" : "");
             case "job": return item.Subject!["missing"] is true ? $"Vaga #{Sub(item, "job_id")} (removida)" : (Sub(item, "title") is { Length: > 0 } t ? t : "Sem título");
             default: return "";
@@ -343,9 +344,9 @@ public partial class MainWindow : Window
                 + (d.Model.Length > 0 ? $" · {(d.Provider.Length > 0 ? d.Provider + "/" : "")}{d.Model}" : "")
                 + (d.DecidedAt.Length > 0 ? $" · decidido {Format.Date(d.DecidedAt, true)}" : "")
                 + (d.Reason.Length > 0 ? nl + "Raciocínio da IA: " + d.Reason : "");
-        if (item.LastStep.Length > 0) head += nl + nl + item.LastStep;
+        if (item.LastStep.Length > 0) head += nl + nl + Format.ProgressTimes(item.LastStep);
         if (item.Outcome.Length > 0) head += nl + item.Outcome;
-        QueueDetailBody.Text = head + (item.Progress.Length > 0 ? nl + nl + "Histórico do processamento" + (item.ProgressMore ? " (parcial)" : "") + nl + item.Progress : "");
+        QueueDetailBody.Text = head + (item.Progress.Length > 0 ? nl + nl + "Histórico do processamento" + (item.ProgressMore ? " (parcial)" : "") + nl + Format.ProgressTimes(item.Progress) : "");
         try
         {
             var (progress, audit) = await Task.Run(() =>
@@ -355,7 +356,7 @@ public partial class MainWindow : Window
             });
             if ((QueueList.SelectedItem as QueueRow)?.Item.Id != item.Id) return; // o usuário já escolheu outro item
             var full = head;
-            if (item.Progress.Length > 0 || progress is not null) full += nl + nl + "Histórico do processamento" + nl + (progress ?? item.Progress);
+            if (item.Progress.Length > 0 || progress is not null) full += nl + nl + "Histórico do processamento" + nl + Format.ProgressTimes(progress ?? item.Progress);
             if (audit is not null) full += nl + nl + Format.Assessment(audit);
             else if (item.Decision is not null) full += nl + nl + "Sem checklist detalhado para esta decisão.";
             QueueDetailBody.Text = full;
@@ -385,27 +386,51 @@ public partial class MainWindow : Window
     {
         var usage = await Task.Run(() => UsageReader.Read(_database));
         var nl = Environment.NewLine;
-        if (usage.Apify is { } a)
+        if (usage.Apify is { Error.Length: 0 } a)
         {
-            ApifyText.Text = a.Error.Length > 0 ? a.Error
-                : $"US$ {a.UsedUsd:0.00} de US$ {a.Limit:0.00} · {a.Percent:0}% do limite · {(a.CycleLabel.Length > 0 ? a.CycleLabel : "ciclo não informado")}{nl}Última consulta: {Format.Date(a.FetchedAt, true)}";
-            ApifyBar.Value = a.Percent;
-            ApifyBar.Foreground = Palette.Brush(Palette.QuotaBrushKey(a.Percent));
+            ShowQuota(ApifyFigure, ApifyValue, ApifyCaption, ApifyBar, $"US$ {a.UsedUsd:0.00}", $"de US$ {a.Limit:0.00}", a.Percent);
+            ApifyText.Text = $"{a.Percent:0}% do limite · {(a.CycleLabel.Length > 0 ? a.CycleLabel : "ciclo não informado")}{nl}Última consulta: {Format.Date(a.FetchedAt, true)}";
         }
-        else { ApifyText.Text = "Ainda sem consulta (atualiza durante a coleta)."; ApifyBar.Value = 0; }
+        else
+        {
+            ShowQuota(ApifyFigure, ApifyValue, ApifyCaption, ApifyBar, "", "", 0);
+            ApifyText.Text = usage.Apify?.Error ?? "Ainda sem consulta (atualiza durante a coleta).";
+        }
         if (string.IsNullOrEmpty(TokenHarborText.Text)) TokenHarborText.Text = "Consultando…";
-        StorageText.Text = usage.Storage is { } s
-            ? $"{Format.Bytes(s.DbBytes + s.WalBytes)}" + (s.FreeBytes > 0 ? $" · {Format.Bytes(s.FreeBytes)} para compactar" : "")
-              + nl + $"{Format.Number(s.Jobs)} vaga(s), {Format.Number(s.JobsWithDescription)} com descrição, {Format.Number(s.CoverLetters)} carta(s)."
-              + nl + $"Pasta: {Path.GetDirectoryName(_database.Path)}"
-            : "jobs.db ainda não existe.";
+        var storage = usage.Storage;
+        StorageValue.Text = storage is null ? "" : Format.Bytes(storage.TotalBytes);
+        StorageCaption.Text = storage is { FreeBytes: > 0 } ? $"{Format.Bytes(storage.FreeBytes)} para compactar" : "";
+        StorageText.Text = storage is null ? "jobs.db ainda não existe."
+            : $"{Format.Number(storage.Jobs)} vaga(s), {Format.Number(storage.JobsWithDescription)} com descrição, {Format.Number(storage.CoverLetters)} carta(s).";
+        var folder = Path.GetDirectoryName(_database.Path) ?? "";
+        StoragePath.Text = $"Pasta: {folder}";
+        ToolTip.SetTip(StoragePath, folder);
         BackupText.Text = usage.Backup is { } b
             ? (b.Ok ? $"Backup feito em {Format.Date(b.At, true)}: {b.Rows} linha(s) em {b.Seconds:0.##}s." : $"Com falha em {Format.Date(b.At, true)}: {b.Error}")
             : "Nenhum backup ainda.";
         var ai = usage.Ai;
         AiTitle.Text = $"Inteligência artificial — {(ai.Provider == "gemini" ? "Gemini" : ai.Provider == "openai" ? "OpenAI" : ai.Provider)} {ai.Model}";
-        AiText.Text = $"Hoje ({ai.DayLabel}): {ai.Day.CallsOk} chamada(s) · {ai.Day.CallsQuotaError} erro(s) de cota · tokens {ai.Day.TokensIn} entrada / {ai.Day.TokensOut} saída{nl}"
-            + $"Mês ({ai.MonthLabel}): {ai.Month.CallsOk} chamada(s) · tokens {ai.Month.TokensIn} entrada / {ai.Month.TokensOut} saída";
+        (AiDayLabel.Text, AiMonthLabel.Text) = (ai.DayLabel, ai.MonthLabel);
+        ShowBucket(ai.Day, AiDayCalls, AiDayQuota, AiDayIn, AiDayOut);
+        ShowBucket(ai.Month, AiMonthCalls, AiMonthQuota, AiMonthIn, AiMonthOut);
+    }
+
+    private static void ShowBucket(UsageBucket bucket, TextBlock calls, TextBlock quotaErrors, TextBlock tokensIn, TextBlock tokensOut)
+    {
+        calls.Text = Format.Number(bucket.CallsOk);
+        quotaErrors.Text = Format.Number(bucket.CallsQuotaError);
+        tokensIn.Text = Format.Number(bucket.TokensIn);
+        tokensOut.Text = Format.Number(bucket.TokensOut);
+    }
+
+    /// <summary>Número em destaque e barra de uma cota; sem <paramref name="value"/> (sem chave, erro ou sem consulta) sobra só o texto do cartão.</summary>
+    private static void ShowQuota(Control figure, TextBlock valueText, TextBlock captionText, ProgressBar bar, string value, string caption, double percent)
+    {
+        figure.IsVisible = bar.IsVisible = value.Length > 0;
+        valueText.Text = value;
+        captionText.Text = caption;
+        bar.Value = percent;
+        bar.Foreground = Palette.Brush(Palette.QuotaBrushKey(percent));
     }
 
     // ---------- configurações ----------

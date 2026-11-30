@@ -331,7 +331,7 @@ public static partial class ResumeProfile
     private static JsonArray ToArray(IEnumerable<JsonNode?> items) => new(items.ToArray());
 
     /// <summary>Valida o perfil extraído pela IA contra o texto do PDF e atribui IDs estáveis; fatos sem citação encontrada são descartados e contados.</summary>
-    public static JsonObject GroundProfile(JsonObject raw, string sourceText, DateOnly? today = null)
+    public static JsonObject GroundProfile(JsonObject raw, string sourceText, DateOnly? today = null, Func<JsonObject, bool>? trustedRole = null)
     {
         var source = NormalizedText.Of(sourceText);
         var dropped = new Dictionary<string, int>();
@@ -361,7 +361,9 @@ public static partial class ResumeProfile
         foreach (var role in Arr(raw["roles"]).OfType<JsonObject>())
         {
             if (Str(role["title"]).Length == 0 && Str(role["employer"]).Length == 0) continue;
-            if (!Grounded(role["quote"]) && !Grounded(JsonValue.Create($"{S(role["title"])} {S(role["employer"])}"))) { Drop("roles"); continue; }
+            // Papel confiável (ancorado num papel já verificado do currículo): o documento não precisa repetir o cargo para os fatos dele valerem.
+            if (trustedRole?.Invoke(role) != true
+                && !Grounded(role["quote"]) && !Grounded(JsonValue.Create($"{S(role["title"])} {S(role["employer"])}"))) { Drop("roles"); continue; }
             var rid = $"R{roles.Count + 1}";
             var responsibilities = new JsonArray();
             foreach (var item in Arr(role["responsibilities"]))
@@ -570,50 +572,78 @@ public static partial class ResumeProfile
     private static long Num(JsonNode? node) =>
         node is JsonValue v && double.TryParse(v.ToJsonString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) ? (long)d : 0;
 
+    /// <summary>Marca, no texto do perfil, o fato que só veio de um documento de apoio.</summary>
+    public const string ExtraTag = "{doc}";
+
+    /// <summary>
+    /// O fato vem de um documento de apoio, que o recrutador não vê: é marcado, cede espaço aos demais e é sinalizado na triagem.
+    /// O site currículo é público e entra como o currículo.
+    /// </summary>
+    public static bool IsExtra(JsonObject item) => S(item["source"]) == "doc";
+
+    private const int MaxResponsibilities = 8;
+    private const int MaxExtraResponsibilities = 3;
+
+    /// <summary>Até 8 do currículo e do site, mais 3 de documentos; num papel com poucos itens do currículo os extras completam os 8.</summary>
+    private static IEnumerable<JsonObject> ShownResponsibilities(JsonObject role)
+    {
+        var all = Arr(role["responsibilities"]).OfType<JsonObject>().ToList();
+        var own = all.Where(r => !IsExtra(r)).Take(MaxResponsibilities).ToList();
+        return own.Concat(all.Where(IsExtra).Take(Math.Max(MaxExtraResponsibilities, MaxResponsibilities - own.Count)));
+    }
+
     /// <summary>Resumo com IDs para a triagem. Ordem: papéis → skills → transferíveis → resto.</summary>
     public static string CompactProfileText(JsonObject profile, int maxChars = 6000, bool projectLinks = false)
     {
         var derived = profile["derived"] as JsonObject ?? [];
         var skillStats = derived["skills"] as JsonObject ?? [];
-        var lines = new List<string> { $"TOTAL PROFESSIONAL EXPERIENCE (computed from dated roles): {FormatMonths(Num(derived["total_months"]))}" };
-        if (Core.Text.Truthy(profile["seniority"])) lines.Add($"SELF-DESCRIBED LEVEL: {S(profile["seniority"])}");
+        var lines = new List<(string Text, bool Extra)>();
+        void Add(string text, bool extra = false) => lines.Add((extra ? $"{text} {ExtraTag}" : text, extra));
+        Add($"TOTAL PROFESSIONAL EXPERIENCE (computed from dated roles): {FormatMonths(Num(derived["total_months"]))}");
+        if (Core.Text.Truthy(profile["seniority"])) Add($"SELF-DESCRIBED LEVEL: {S(profile["seniority"])}");
         // Idiomas, local e autorização são curtos e decisivos: ficam no topo, longe do corte por max_chars.
         if (Core.Text.Truthy(profile["languages"]))
-            lines.Add("LANGUAGES: " + string.Join("; ", Arr(profile["languages"]).OfType<JsonObject>().Select(i => $"[{S(i["id"])}] {S(i["language"])} {S(i["level"])}".Trim())));
-        if (Core.Text.Truthy(profile["location_notes"])) lines.Add($"LOCATION: {S(profile["location_notes"])}");
-        if (Core.Text.Truthy(profile["work_authorization_notes"])) lines.Add($"WORK AUTHORIZATION: {S(profile["work_authorization_notes"])}");
-        lines.Add("ROLES");
+            Add("LANGUAGES: " + string.Join("; ", Arr(profile["languages"]).OfType<JsonObject>().Select(i => $"[{S(i["id"])}] {S(i["language"])} {S(i["level"])}".Trim())));
+        if (Core.Text.Truthy(profile["location_notes"])) Add($"LOCATION: {S(profile["location_notes"])}");
+        if (Core.Text.Truthy(profile["work_authorization_notes"])) Add($"WORK AUTHORIZATION: {S(profile["work_authorization_notes"])}");
+        Add("ROLES");
         foreach (var role in Arr(profile["roles"]).OfType<JsonObject>())
         {
             var months = Num((derived["role_months"] as JsonObject)?[S(role["id"])]);
             var span = $"{(Core.Text.Truthy(role["start"]) ? S(role["start"]) : "?")} → {(Core.Text.Truthy(role["end"]) ? S(role["end"]) : "?")}" + (months > 0 ? $", {FormatMonths(months)}" : "");
-            lines.Add($"[{S(role["id"])}] {S(role["title"])} — {S(role["employer"])} ({span})");
-            foreach (var resp in Arr(role["responsibilities"]).OfType<JsonObject>().Take(8))
-                lines.Add($"  [{S(resp["id"])}] {Core.Text.Take(S(resp["text"]), 220)}");
+            Add($"[{S(role["id"])}] {S(role["title"])} — {S(role["employer"])} ({span})", IsExtra(role));
+            foreach (var resp in ShownResponsibilities(role))
+                Add($"  [{S(resp["id"])}] {Core.Text.Take(S(resp["text"]), 220)}", IsExtra(resp));
         }
-        lines.Add("SKILLS (id name: months used, last used)");
+        Add("SKILLS (id name: months used, last used)");
         var undated = new List<string>();
+        var undatedExtra = new List<string>();
         foreach (var skill in Arr(profile["skills"]).OfType<JsonObject>())
         {
             var stat = skillStats[S(skill["id"])] as JsonObject ?? [];
             var months = Num(stat["months"]);
             var projectMonths = Num(stat["project_months"]);
-            if (months == 0 && projectMonths == 0) { undated.Add($"[{S(skill["id"])}] {S(skill["name"])}"); continue; } // sem datas: uma linha só, para não gastar o prompt
+            if (months == 0 && projectMonths == 0) // sem datas: uma linha só, para não gastar o prompt
+            {
+                (IsExtra(skill) ? undatedExtra : undated).Add($"[{S(skill["id"])}] {S(skill["name"])}");
+                continue;
+            }
             var usage = months > 0 ? $"{FormatMonths(months)}, last {S(stat["last_used"])}" : "no dated professional usage";
             if (projectMonths > 0)
                 usage += $"; portfolio projects {FormatMonths(projectMonths)} ({string.Join(",", Arr(stat["project_ids"]).Select(S))}), last {S(stat["project_last_used"])}";
-            lines.Add($"[{S(skill["id"])}] {S(skill["name"])}: {usage}");
+            Add($"[{S(skill["id"])}] {S(skill["name"])}: {usage}", IsExtra(skill));
         }
-        if (undated.Count > 0) lines.Add("LISTED SKILLS, NO DATED USAGE: " + string.Join(", ", undated));
+        if (undated.Count > 0) Add("LISTED SKILLS, NO DATED USAGE: " + string.Join(", ", undated));
+        if (undatedExtra.Count > 0) Add("OTHER SKILLS, NO DATED USAGE: " + string.Join(", ", undatedExtra), true);
         if (Core.Text.Truthy(profile["transferable_skills"]))
         {
-            lines.Add("TRANSFERABLE CAPABILITIES");
-            foreach (var item in Arr(profile["transferable_skills"]).OfType<JsonObject>()) lines.Add($"[{S(item["id"])}] {S(item["capability"])}");
+            Add("TRANSFERABLE CAPABILITIES");
+            foreach (var item in Arr(profile["transferable_skills"]).OfType<JsonObject>()) Add($"[{S(item["id"])}] {S(item["capability"])}", IsExtra(item));
         }
         foreach (var (key, label) in new[] { ("education", "EDUCATION"), ("certifications", "CERTIFICATIONS"), ("projects", "PROJECTS"), ("achievements", "ACHIEVEMENTS") })
         {
             if (!Core.Text.Truthy(profile[key])) continue;
-            lines.Add(label);
+            Add(label);
             foreach (var item in Arr(profile[key]).OfType<JsonObject>())
             {
                 if (key == "projects" && Core.Text.Truthy(item["start"]))
@@ -622,37 +652,88 @@ public static partial class ResumeProfile
                     var stack = string.Join(", ", Arr(item["stack"]).Take(8).Select(S));
                     var headline = Core.Text.Truthy(item["headline"]) ? S(item["headline"]) : S(item["text"]);
                     var link = projectLinks && Core.Text.Truthy(item["url"]) ? $" <{S(item["url"])}>" : ""; // projeto publicado: a triagem vê que há link para conferir
-                    lines.Add($"[{S(item["id"])}] {(Core.Text.Truthy(item["title"]) ? S(item["title"]) : "Project")} ({span}; {stack}) — {Core.Text.Take(headline, 200)}{link}");
+                    Add($"[{S(item["id"])}] {(Core.Text.Truthy(item["title"]) ? S(item["title"]) : "Project")} ({span}; {stack}) — {Core.Text.Take(headline, 200)}{link}", IsExtra(item));
                 }
                 else if (key == "education" && Core.Text.Truthy(item["start"]) && Core.Text.Truthy(item["end"]))
-                    lines.Add($"[{S(item["id"])}] {Core.Text.Take(S(item["text"]), 200)} ({S(item["start"])} → {S(item["end"])})");
-                else lines.Add($"[{S(item["id"])}] {Core.Text.Take(S(item["text"]), 200)}");
+                    Add($"[{S(item["id"])}] {Core.Text.Take(S(item["text"]), 200)} ({S(item["start"])} → {S(item["end"])})", IsExtra(item));
+                else Add($"[{S(item["id"])}] {Core.Text.Take(S(item["text"]), 200)}", IsExtra(item));
             }
         }
-        return Core.Text.Take(string.Join("\n", lines), maxChars);
+        // Sem espaço, os extras saem primeiro (do fim para o começo): nenhum fato do currículo é cortado para um extra caber.
+        var length = lines.Sum(l => l.Text.Length + 1) - 1;
+        for (var i = lines.Count - 1; i >= 0 && length > maxChars; i--)
+        {
+            if (!lines[i].Extra) continue;
+            length -= lines[i].Text.Length + 1;
+            lines.RemoveAt(i);
+        }
+        return Core.Text.Take(string.Join("\n", lines.Select(l => l.Text)), maxChars);
     }
 
-    public sealed record Evidence(string Kind, string Text, IReadOnlyList<string> Quotes);
+    // ------------------------------------------------------------ extras para o assistente e a carta
+
+    private static bool OutsideResume(JsonObject item) => S(item["source"]) is "doc" or "portfolio";
+
+    /// <summary>Fatos do site currículo e dos documentos de apoio, os mais ligados a <paramref name="relevance"/> primeiro, até <paramref name="maxChars"/>.</summary>
+    public static string ExtraItemsText(JsonObject profile, string relevance, int maxChars)
+    {
+        var candidates = new List<string>();
+        foreach (var role in Arr(profile["roles"]).OfType<JsonObject>())
+        {
+            var where = string.Join(" — ", new[] { S(role["title"]), S(role["employer"]) }.Where(p => p.Length > 0));
+            foreach (var resp in Arr(role["responsibilities"]).OfType<JsonObject>().Where(OutsideResume))
+                candidates.Add($"{where}: {Core.Text.Take(S(resp["text"]), 220)}");
+        }
+        foreach (var key in new[] { "achievements", "projects", "certifications" })
+            foreach (var item in Arr(profile[key]).OfType<JsonObject>().Where(OutsideResume))
+                candidates.Add(Core.Text.Take(Core.Text.Truthy(item["title"]) ? $"{S(item["title"])}: {S(item["text"])}" : S(item["text"]), 220));
+        foreach (var item in Arr(profile["transferable_skills"]).OfType<JsonObject>().Where(OutsideResume))
+            candidates.Add(Core.Text.Take(S(item["capability"]), 200));
+
+        var wanted = JobAssessment.RelevantTokens(relevance);
+        int Score(string text) => JobAssessment.RelevantTokens(text).Count(wanted.Contains);
+        var output = new List<string>();
+        var used = 0;
+        // As skills viram uma linha só (as citadas na pergunta ou na vaga na frente) e ficam com no máximo um quinto do espaço.
+        var skills = Arr(profile["skills"]).OfType<JsonObject>().Where(OutsideResume).Select(s => S(s["name"])).OrderByDescending(Score).ToList();
+        if (skills.Count > 0)
+        {
+            var line = Core.Text.Take("- Skills: " + string.Join(", ", skills), maxChars / 5);
+            output.Add(line);
+            used = line.Length + 1;
+        }
+        foreach (var candidate in candidates.OrderByDescending(Score)) // OrderBy é estável: empate mantém a ordem do perfil
+        {
+            var line = $"- {candidate}";
+            if (used + line.Length + 1 > maxChars) continue;
+            output.Add(line);
+            used += line.Length + 1;
+        }
+        return string.Join("\n", output);
+    }
+
+    public sealed record Evidence(string Kind, string Text, IReadOnlyList<string> Quotes, string Source = "");
 
     /// <summary>id → (tipo, texto, citações) para verificar os <c>evidence_ids</c> citados pela triagem.</summary>
     public static Dictionary<string, Evidence> EvidenceIndex(JsonObject profile)
     {
         var index = new Dictionary<string, Evidence>();
+        static string Origin(JsonObject item) => IsExtra(item) ? S(item["source"]) : "";
         foreach (var role in Arr(profile["roles"]).OfType<JsonObject>())
         {
-            index[S(role["id"])] = new Evidence("role", $"{S(role["title"])} {S(role["employer"])}", [S(role["quote"])]);
+            index[S(role["id"])] = new Evidence("role", $"{S(role["title"])} {S(role["employer"])}", [S(role["quote"])], Origin(role));
             foreach (var resp in Arr(role["responsibilities"]).OfType<JsonObject>())
-                index[S(resp["id"])] = new Evidence("responsibility", S(resp["text"]), [S(resp["quote"])]);
+                index[S(resp["id"])] = new Evidence("responsibility", S(resp["text"]), [S(resp["quote"])], Origin(resp));
         }
         foreach (var skill in Arr(profile["skills"]).OfType<JsonObject>())
-            index[S(skill["id"])] = new Evidence("skill", S(skill["name"]), Arr(skill["quotes"]).Select(S).ToList());
+            index[S(skill["id"])] = new Evidence("skill", S(skill["name"]), Arr(skill["quotes"]).Select(S).ToList(), Origin(skill));
         foreach (var item in Arr(profile["transferable_skills"]).OfType<JsonObject>())
-            index[S(item["id"])] = new Evidence("transferable", S(item["capability"]), Arr(item["quotes"]).Select(S).ToList());
+            index[S(item["id"])] = new Evidence("transferable", S(item["capability"]), Arr(item["quotes"]).Select(S).ToList(), Origin(item));
         foreach (var key in new[] { "education", "certifications", "projects", "achievements" })
             foreach (var item in Arr(profile[key]).OfType<JsonObject>())
-                index[S(item["id"])] = new Evidence(key, S(item["text"]), [S(item["quote"])]);
+                index[S(item["id"])] = new Evidence(key, S(item["text"]), [S(item["quote"])], Origin(item));
         foreach (var item in Arr(profile["languages"]).OfType<JsonObject>())
-            index[S(item["id"])] = new Evidence("language", $"{S(item["language"])} {S(item["level"])}", [S(item["quote"])]);
+            index[S(item["id"])] = new Evidence("language", $"{S(item["language"])} {S(item["level"])}", [S(item["quote"])], Origin(item));
         return index;
     }
 

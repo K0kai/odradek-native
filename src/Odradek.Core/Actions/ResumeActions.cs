@@ -70,8 +70,8 @@ public sealed partial class ResumeActions(Database db)
         return string.Join('\n', merged).Trim();
     }
 
-    /// <summary>Texto do PDF (até 50 000 caracteres); lança erro se não houver texto útil (PDF só de imagem).</summary>
-    public static string ExtractText(byte[] pdf)
+    /// <summary>Texto do PDF (até 50 000 caracteres, por padrão); lança erro se não houver texto útil (PDF só de imagem).</summary>
+    public static string ExtractText(byte[] pdf, int maxChars = 50000)
     {
         string cleaned;
         try
@@ -89,7 +89,7 @@ public sealed partial class ResumeActions(Database db)
         }
         if (Whitespace().Replace(cleaned, " ").Length < 40)
             throw new ActionException("Não foi possível extrair texto útil deste PDF. Use um PDF com texto selecionável.");
-        return Text.Take(cleaned, 50000);
+        return Text.Take(cleaned, maxChars);
     }
 
     private static string Sha256(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));

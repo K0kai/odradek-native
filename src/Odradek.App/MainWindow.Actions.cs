@@ -62,7 +62,7 @@ public partial class MainWindow
         if (job is null)
         {
             DetailTitle.Text = "Selecione uma vaga"; DetailMeta.Text = ""; DetailStatus.IsVisible = false; DetailBody.Text = ""; NotesBox.Text = "";
-            DetailSections.Children.Clear(); DetailLetter.Children.Clear(); DescriptionHeading.IsVisible = false; _detailSignature = "";
+            DetailSections.Children.Clear(); DetailLetter.IsVisible = false; DetailLetterText.Text = ""; DescriptionHeading.IsVisible = false; _detailSignature = "";
             NotesBox.IsEnabled = NotesSaveButton.IsEnabled = false;
             return;
         }
@@ -84,7 +84,7 @@ public partial class MainWindow
         DetailMeta.Text = $"{job.Company} · {job.Location} · {Format.SourceName(job.Source)} · coletada {Format.Date(job.FirstSeenAt)}"
             + (job.MatchScore is { } m ? $" · nota {m}" : "")
             + (job.ContactEmails.Count > 0 ? nl + "Contato: " + string.Join(", ", job.ContactEmails) : "");
-        // A auditoria da nota vira cartões (veredito em selo, explicação e citações); a descrição e a carta ficam sob títulos próprios.
+        // A auditoria da nota vira cartões (veredito em selo, explicação e citações); a descrição fica sob um título e a carta, em moldura própria.
         DescriptionHeading.IsVisible = job.Description.Trim().Length > 0;
         DetailBody.Text = job.Description;
         var signature = $"{job.Id}\n{JsonSerializer.Serialize(job.Assessment)}\n{job.HasCoverLetter}\n{job.CoverLetter}";
@@ -93,12 +93,8 @@ public partial class MainWindow
             _detailSignature = signature;
             DetailSections.Children.Clear();
             if (job.Assessment is { } a) DetailSections.Children.Add(AssessmentView.Build(a));
-            DetailLetter.Children.Clear();
-            if (job.HasCoverLetter)
-            {
-                DetailLetter.Children.Add(new TextBlock { Text = "Carta de apresentação", Classes = { "h2" }, FontSize = 16 });
-                DetailLetter.Children.Add(new SelectableTextBlock { Text = job.CoverLetter, TextWrapping = Avalonia.Media.TextWrapping.Wrap, LineHeight = 21 });
-            }
+            DetailLetter.IsVisible = job.HasCoverLetter;
+            DetailLetterText.Text = job.HasCoverLetter ? job.CoverLetter.Trim() : "";
         }
         if (!sameJob) NotesBox.Text = job.Notes; // não apaga o que está sendo digitado quando a lista recarrega por outro motivo
 
@@ -339,7 +335,7 @@ public partial class MainWindow
 
     private async Task LoadResumesAsync()
     {
-        var resumes = await Task.Run(() => new PanelQueries(_database).Resumes());
+        var (resumes, docs) = await Task.Run(() => { var queries = new PanelQueries(_database); return (queries.Resumes(), queries.SupportDocs()); });
         ResumesHost.Children.Clear();
         foreach (var language in new[] { "pt", "en" })
         {
@@ -415,6 +411,91 @@ public partial class MainWindow
             card.Children.Add(buttons); card.Children.Add(actions);
             ResumesHost.Children.Add(Ui.Card(card));
         }
+        ResumesHost.Children.Add(Ui.Card(SupportDocsCard(docs)));
+    }
+
+    // ---------- documentos de apoio ----------
+
+    private StackPanel SupportDocsCard(IReadOnlyList<SupportDocInfo> docs)
+    {
+        var card = new StackPanel { Spacing = 8 };
+        card.Children.Add(Ui.WithHelp(new TextBlock { Text = "Documentos de apoio (opcional)", Classes = { "h2" }, VerticalAlignment = VerticalAlignment.Center },
+            "Material que complementa o currículo: relatório de impacto, histórico de projetos, avaliações, planilha de entregas. A IA lê cada documento uma vez "
+            + "e guarda só um resumo de fatos conferidos no texto, usado na triagem, nos filtros, no Assistente e na carta."));
+        card.Children.Add(new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap, Classes = { "muted" },
+            Text = $"PDF, MD, TXT, HTML ou CSV, até 5 MB e {SupportDocActions.MaxDocs} documentos. O texto vai para o provedor de IA: tire antes o que for confidencial.",
+        });
+        var send = new Button { Content = "Enviar documento…", Classes = { "primary" }, HorizontalAlignment = HorizontalAlignment.Left };
+        send.Click += async (_, _) => await PickSupportDocAsync(send);
+        card.Children.Add(send);
+        foreach (var doc in docs) card.Children.Add(SupportDocRow(doc));
+        return card;
+    }
+
+    private async Task PickSupportDocAsync(Button send)
+    {
+        var top = TopOf(this);
+        if (top is null) return;
+        var files = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Documento de apoio", AllowMultiple = false,
+            FileTypeFilter = [new FilePickerFileType("Documentos") { Patterns = SupportDocActions.Extensions.Select(e => "*." + e).ToList() }],
+        });
+        if (files.Count == 0) return;
+        send.IsEnabled = false;
+        try
+        {
+            byte[] bytes;
+            await using (var stream = await files[0].OpenReadAsync())
+            {
+                if (stream.CanSeek && stream.Length > SupportDocActions.MaxFileBytes) throw new ActionException("Documento maior que 5 MB.");
+                using var memory = new MemoryStream();
+                await stream.CopyToAsync(memory);
+                bytes = memory.ToArray();
+            }
+            var name = files[0].Name;
+            Notify(await Task.Run(() => new SupportDocActions(_database).Upload(name, bytes)), false);
+        }
+        catch (ActionException ex) { Notify(ex.Message, true); }
+        catch (Exception ex) { Notify($"Falha no envio do documento: {ex.Message}", true); }
+        finally { send.IsEnabled = true; }
+    }
+
+    private Control SupportDocRow(SupportDocInfo doc)
+    {
+        var nl = Environment.NewLine;
+        var row = new StackPanel { Spacing = 4, Margin = new Avalonia.Thickness(0, 10, 0, 0) };
+        var status = doc.Status switch { "ok" => "Analisado", "pending" => "Na fila", "error" => "Erro", _ => doc.Status };
+        row.Children.Add(new SelectableTextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            Text = $"{doc.Filename}  ·  {status}"
+                   + (doc.AnalyzedAt is null ? "" : $"{nl}Última análise: {Format.Date(doc.AnalyzedAt, true)} ({doc.Provider} · {doc.Model})")
+                   + (doc.Status != "ok" && doc.Message.Length > 0 ? nl + doc.Message : ""),
+        });
+        if (doc.Digest.Length > 0)
+            row.Children.Add(new Expander
+            {
+                Header = "Ver o que a IA aproveitou", HorizontalAlignment = HorizontalAlignment.Stretch,
+                Content = new SelectableTextBlock { Text = doc.Digest, TextWrapping = TextWrapping.Wrap, LineHeight = 21, Margin = new Avalonia.Thickness(0, 4) },
+            });
+        var use = new CheckBox { Content = "Usar na IA", IsChecked = doc.Enabled };
+        use.IsCheckedChanged += (_, _) => { var enabled = use.IsChecked == true; _ = RunAsync(() => new SupportDocActions(_database).SetEnabled(doc.Id, enabled)); };
+        var reanalyze = new Button { Content = "Reanalisar com IA" };
+        reanalyze.Click += (_, _) => _ = RunAsync(() => new SupportDocActions(_database).Reanalyze(doc.Id));
+        var remove = new Button { Content = "Remover" };
+        var confirmed = false;
+        remove.Click += (_, _) =>
+        {
+            if (!confirmed) { confirmed = true; remove.Content = "Confirmar remoção"; return; }
+            _ = RunAsync(() => new SupportDocActions(_database).Delete(doc.Id));
+        };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        buttons.Children.Add(use); buttons.Children.Add(reanalyze); buttons.Children.Add(remove);
+        row.Children.Add(buttons);
+        return row;
     }
 }
 

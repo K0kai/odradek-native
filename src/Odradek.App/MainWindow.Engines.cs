@@ -129,8 +129,9 @@ public partial class MainWindow
 
     // ---------- cotas ----------
 
-    private static string QuotaText(System.Text.Json.Nodes.JsonObject snapshot, out double percent)
+    private static string QuotaText(System.Text.Json.Nodes.JsonObject snapshot, out string value, out double percent)
     {
+        value = "";
         percent = 0;
         if (snapshot["configured"]?.GetValue<bool>() != true)
             return "Chave não configurada (Configurações › Contas e chaves).";
@@ -139,7 +140,10 @@ public partial class MainWindow
         percent = Convert.ToDouble(Text.PyStrRaw(snapshot[onPlan ? "plan_used_pct" : "used_pct"]), System.Globalization.CultureInfo.InvariantCulture);
         var exhausted = Text.Truthy(snapshot[onPlan ? "plan_exhausted" : "exhausted"]);
         var plan = Text.PyStr(snapshot["plan_name"]);
-        var lines = new List<string> { $"{(plan.Length > 0 ? $"Plano {plan} · " : "")}{percent:0}% usado{(exhausted ? " · esgotado" : "")}" };
+        value = $"{percent:0}%";
+        var lines = new List<string>();
+        var state = string.Join(" · ", new[] { plan.Length > 0 ? $"Plano {plan}" : "", exhausted ? "Cota esgotada" : "" }.Where(p => p.Length > 0));
+        if (state.Length > 0) lines.Add(state);
         if (Text.PyStr(snapshot["reset_at"]) is { Length: > 0 } reset) lines.Add($"Renova em {Format.Date(reset, true)}");
         var models = (snapshot["models"] as JsonArray)?.Count ?? 0;
         lines.Add(snapshot["models_enabled"]?.GetValue<bool>() == false ? "Modelos desativados no plano." : $"{models} modelo(s) disponível(is).");
@@ -149,18 +153,16 @@ public partial class MainWindow
     /// <summary>Consulta as cotas externas (com o cache do serviço) e, se algo mudou, redesenha a tela de uso.</summary>
     private async Task RefreshQuotasAsync()
     {
-        string harbor; double harborPercent;
+        string harbor, harborValue = ""; double harborPercent;
         try
         {
             var quotas = Program.Engines.Quotas;
             var running = Program.Engines.Collector.Snapshot().State != "stopped";
             await Task.Run(async () => await quotas.FreshApifyAsync(running));
-            harbor = QuotaText(await quotas.TokenHarborSnapshotAsync(), out harborPercent);
+            harbor = QuotaText(await quotas.TokenHarborSnapshotAsync(), out harborValue, out harborPercent);
         }
-        catch (Exception ex) { harbor = $"Não foi possível consultar a cota: {ex.Message}"; harborPercent = 0; }
+        catch (Exception ex) { harbor = $"Não foi possível consultar a cota: {ex.Message}"; harborValue = ""; harborPercent = 0; }
         TokenHarborText.Text = harbor;
-        TokenHarborBar.Value = harborPercent;
-        TokenHarborBar.Foreground = Palette.Brush(Palette.QuotaBrushKey(harborPercent));
-        TokenHarborBar.IsVisible = harborPercent > 0;
+        ShowQuota(TokenHarborFigure, TokenHarborValue, TokenHarborCaption, TokenHarborBar, harborValue, "usado", harborPercent);
     }
 }

@@ -49,6 +49,7 @@ public sealed class OdradekEngines : IDisposable
         Quotas = new QuotaService(db, apify, secret);
         Triage = new TriageService(db, Ai, secret);
         Resumes = new ResumeAnalyzer(db, Ai, secret);
+        var supportDocs = new SupportDocAnalyzer(db, Ai, secret);
         Worth = new WorthReverify(db, Http);
         Portfolio = new PortfolioSync(db, Http);
         Filters = new FilterGenerator(db, Ai, secret);
@@ -57,6 +58,7 @@ public sealed class OdradekEngines : IDisposable
         {
             [QueueEngine.KindApply] = Triage.ApplyHandler,
             [QueueEngine.KindResume] = Resumes.Handler,
+            [QueueEngine.KindSupportDoc] = supportDocs.Handler,
             [QueueEngine.KindWorthReverify] = Worth.Handler,
         }, queueOptions);
         var sources = new JobSources(db, apify, secret, Quotas.RefreshApifyQuietlyAsync);

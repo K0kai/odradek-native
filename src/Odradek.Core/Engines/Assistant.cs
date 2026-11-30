@@ -81,7 +81,7 @@ public sealed class Assistant(Database db, AiClient ai, Func<string, string>? se
     }
 
     /// <summary>Contexto do prompt: perfil do painel + fatos + dossiê dos currículos.</summary>
-    public static string BuildContext(IReadOnlyDictionary<string, string> cfg, Func<string, (string Summary, string AnalysisJson)?> resume)
+    public static string BuildContext(IReadOnlyDictionary<string, string> cfg, Func<string, (string Summary, string AnalysisJson)?> resume, string extra = "")
     {
         var parts = new List<string>();
         var profile = PanelProfileBlock(cfg);
@@ -97,6 +97,7 @@ public sealed class Assistant(Database db, AiClient ai, Func<string, string>? se
             var dossier = ResumeDossier(resume(lang), lang);
             if (dossier.Length > 0) parts.Add($"{title}:\n{dossier}");
         }
+        if (extra.Length > 0) parts.Add(extra);
         var context = string.Join("\n\n", parts).Trim();
         return context.Length > 0 ? context : "[no profile or resume data available]";
     }
@@ -184,8 +185,12 @@ Candidate context:
         using (var connection = db.Open())
             resumes = connection.Query<(string Language, string? Summary, string? Json)>("SELECT language, analysis_summary AS Summary, analysis_json AS Json FROM resumes")
                 .ToDictionary(r => r.Language, r => (r.Summary ?? "", r.Json ?? ""));
-        var context = BuildContext(cfg, lang => resumes.TryGetValue(lang, out var row) ? row : null);
-        var prompt = BuildPrompt(Text.Take(question, MaxQuestionChars), context, NormalizeHistory(history));
+        var turns = NormalizeHistory(history);
+        // Site currículo e documentos de apoio: só o que tem a ver com a pergunta (e com a anterior, para "e como você resolveu?").
+        var relevance = $"{question} {turns.LastOrDefault(t => t.Role == "user")?.Content}";
+        var extra = SupportDocs.ContextBlock(db, relevance, SupportDocs.AssistantBudget);
+        var context = BuildContext(cfg, lang => resumes.TryGetValue(lang, out var row) ? row : null, extra);
+        var prompt = BuildPrompt(Text.Take(question, MaxQuestionChars), context, turns);
         var answer = (await ai.TextAsync(prompt, new AiCall(provider, model, apiKey), maxOutputTokens: 800, temperature: 0.2, timeoutSeconds: 90, ct: ct) ?? "").Trim();
         if (answer.Length == 0) throw new ActionException("A IA não retornou resposta.");
         new EventLogStore(db).Add("info", "assistant", "Resposta gerada no Assistente.");

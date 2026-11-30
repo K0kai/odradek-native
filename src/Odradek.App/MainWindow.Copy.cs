@@ -6,13 +6,14 @@ using Odradek.Core.Data;
 
 namespace Odradek.App;
 
-/// <summary>Copiar para a área de transferência: linhas de log (as selecionadas ou o log inteiro) e a vaga aberta.</summary>
+/// <summary>Copiar para a área de transferência: linhas de log (as selecionadas ou o log inteiro), a vaga aberta e a carta dela.</summary>
 public partial class MainWindow
 {
     private void WireCopy()
     {
         LogsCopyButton.Click += async (_, _) => await CopyWholeLogAsync();
         CopyJobButton.Click += async (_, _) => await CopyJobAsync(_detailJob);
+        LetterCopyButton.Click += async (_, _) => await CopyLetterAsync(_detailJob);
 
         OnCopyKey(LogsList, () => _ = CopyLogLinesAsync(SelectedLogs()));
         OnCopyKey(JobsList, () => _ = CopyJobAsync(JobsList.SelectedItem as JobRecord));
@@ -108,6 +109,13 @@ public partial class MainWindow
             else await CopyLogLinesAsync(entries);
         }
         catch (Exception ex) { Notify($"Não foi possível ler o log: {ex.Message}", true); }
+    }
+
+    private async Task CopyLetterAsync(JobRecord? job)
+    {
+        if (job is not { HasCoverLetter: true }) return;
+        if (await Ui.CopyAsync(this, job.CoverLetter.Trim())) Notify("Carta copiada.", false);
+        else Notify("Não foi possível acessar a área de transferência.", true);
     }
 
     private async Task CopyJobAsync(JobRecord? job)

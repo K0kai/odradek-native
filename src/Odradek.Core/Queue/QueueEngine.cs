@@ -58,6 +58,7 @@ public sealed class QueueEngineOptions
 public sealed partial class QueueEngine : IDisposable
 {
     public const string KindResume = "resume_analysis";
+    public const string KindSupportDoc = "support_doc_analysis";
     public const string KindApply = "job_apply";
     public const string KindWorthReverify = "worth_reverify";
     public const int BackoffCapSeconds = 20 * 60;
