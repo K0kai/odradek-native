@@ -49,7 +49,8 @@ public class QueueEngineTests
         var progress = t.Scalar<string>("SELECT progress_log FROM queue_jobs WHERE id=@id", new { id });
         Assert.Matches(@"^\d\d:\d\d:\d\d iniciando \(job_apply\)\n\d\d:\d\d:\d\d avaliando com gemini\n\d\d:\d\d:\d\d concluído: nota 80$", progress);
         Assert.Contains(t.Changes, c => c is QueueChanged);
-        Assert.Contains(t.Scalar<string>("SELECT group_concat(message, '|') FROM event_logs").Split('|'), m => m == $"Job #{id} (job_apply) concluído.");
+        // o motor grava o status antes do log: ver "succeeded" não garante que a linha já existe
+        await WaitFor(() => t.Scalar<int>("SELECT COUNT(*) FROM event_logs WHERE message=@message", new { message = $"Job #{id} (job_apply) concluído." }) == 1);
     }
 
     [Fact]
