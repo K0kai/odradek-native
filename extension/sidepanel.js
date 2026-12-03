@@ -126,7 +126,7 @@ async function ensureSiteAccess(origin) {
 }
 
 async function load() {
-  const { profile = {}, fields = [], whitelist = [], backendUrl: savedBackendUrl = DEFAULT_BACKEND_URL, backendToken: savedBackendToken = "", resumeLanguage: savedResumeLanguage = "auto", phoneFormats: savedPhoneFormats = {} } = await chrome.storage.local.get(["profile", "fields", "whitelist", "backendUrl", "backendToken", "resumeLanguage", "phoneFormats"]);
+  const { profile = {}, educations = [], fields = [], whitelist = [], backendUrl: savedBackendUrl = DEFAULT_BACKEND_URL, backendToken: savedBackendToken = "", resumeLanguage: savedResumeLanguage = "auto", phoneFormats: savedPhoneFormats = {} } = await chrome.storage.local.get(["profile", "educations", "fields", "whitelist", "backendUrl", "backendToken", "resumeLanguage", "phoneFormats"]);
   backendToken = typeof savedBackendToken === "string" ? savedBackendToken : "";
   $("backend-token").value = backendToken;
   resumeLanguage = ["auto", "pt", "en"].includes(savedResumeLanguage) ? savedResumeLanguage : "auto";
@@ -145,7 +145,7 @@ async function load() {
   for (const [entry, format] of Object.entries(savedPhoneFormats && typeof savedPhoneFormats === "object" ? savedPhoneFormats : {})) {
     if (whitelistEntries.includes(entry) && ["international", "national"].includes(format)) phoneFormats[entry] = format;
   }
-  renderFields(profile);
+  renderFields(profile, Array.isArray(educations) ? educations : []);
   renderWhitelist();
 }
 
@@ -370,6 +370,12 @@ function readForm() {
   return profile;
 }
 
+function readEducations() {
+  return [...document.querySelectorAll(".education-card")].map((card) => Object.fromEntries(
+    [...card.querySelectorAll("[data-education-key]")].map((el) => [el.dataset.educationKey, el.value.trim()]),
+  ));
+}
+
 function aliasesFromText(text) {
   return [...new Set(String(text || "").split(/[\n,]/).map((alias) => alias.trim()).filter(Boolean))];
 }
@@ -398,74 +404,162 @@ const FIELD_GUIDE = {
     placeholder: "55",
     hint: "Digits only, such as 55. The + is optional: 55 and +55 work the same, and the extension adds the + only where the site’s code field expects it.",
   },
+  birthDate: {
+    inputType: "date",
+    hint: "Written the way each site asks: 15/03/1999, 03/15/1999, 1999-03-15, or separate day, month and year boxes.",
+  },
 };
 
-function renderFields(profile = readForm()) {
-  const root = $("fields");
-  root.replaceChildren();
-  for (const field of fieldDefinitions) {
-    const card = document.createElement("section");
-    card.className = "field-card";
-    card.dataset.fieldKey = field.key;
+const EDUCATION_STATUSES = [["in_progress", "In progress"], ["completed", "Completed"], ["paused", "Paused (trancado)"]];
+const DEGREE_SUGGESTIONS = ["Bacharelado", "Licenciatura", "Tecnólogo", "Pós-graduação / MBA", "Mestrado", "Doutorado",
+  "Ensino médio", "Bachelor's degree", "Associate degree", "Master's degree", "Doctorate (PhD)", "High school"];
+const EDUCATION_INPUTS = [
+  { key: "institution", label: "University / school", placeholder: "e.g. Universidade de São Paulo" },
+  { key: "course", label: "Course / field of study", placeholder: "e.g. Ciência da Computação" },
+  { key: "degree", label: "Degree level", placeholder: "e.g. Bacharelado", list: "degree-suggestions" },
+  { key: "status", label: "Status", options: EDUCATION_STATUSES },
+  { key: "semester", label: "Current semester", type: "number", placeholder: "e.g. 5" },
+  { key: "start", label: "Start (month and year)", type: "month" },
+  { key: "end", label: "End or expected graduation", type: "month" },
+];
 
-    const top = document.createElement("div");
-    top.className = "field-top";
+function makeButton(text, className, dataset = {}) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.textContent = text;
+  Object.assign(button.dataset, dataset);
+  return button;
+}
+
+function makeHint(text) {
+  const note = document.createElement("p");
+  note.className = "hint";
+  note.textContent = text;
+  return note;
+}
+
+// One field: its saved value (education matchers have none) and the editor for its label and website names.
+function makeFieldCard(field, profile) {
+  const card = document.createElement("section");
+  card.className = "field-card";
+  card.dataset.fieldKey = field.key;
+
+  const top = document.createElement("div");
+  top.className = "field-top";
+  const guide = FIELD_GUIDE[field.key];
+  if (field.source === "education") {
+    const name = document.createElement("span");
+    name.className = "field-name";
+    name.textContent = field.label;
+    top.appendChild(name);
+  } else {
     const value = document.createElement("input");
+    if (guide?.inputType) value.type = guide.inputType;
     value.dataset.profileKey = field.key;
     value.value = profile[field.key] || "";
     value.autocomplete = "off";
-    const guide = FIELD_GUIDE[field.key];
-    if (guide) value.placeholder = guide.placeholder;
-    const valueLabel = makeLabel(field.label, value);
-    top.appendChild(valueLabel);
-
-    const edit = document.createElement("button");
-    edit.type = "button";
-    edit.className = "field-edit";
-    edit.textContent = "Edit";
-    edit.dataset.action = "edit";
-    top.appendChild(edit);
-    card.appendChild(top);
-    if (guide) {
-      const note = document.createElement("p");
-      note.className = "hint";
-      note.textContent = guide.hint;
-      card.appendChild(note);
-    }
-
-    const editor = document.createElement("div");
-    editor.className = "field-editor";
-    editor.hidden = true;
-    const labelInput = document.createElement("input");
-    labelInput.value = field.label;
-    labelInput.dataset.editorLabel = "";
-    const aliasInput = document.createElement("textarea");
-    aliasInput.value = (field.aliases || []).join("\n");
-    aliasInput.placeholder = "One website name or ID per line";
-    aliasInput.dataset.editorAliases = "";
-    editor.appendChild(makeLabel("Field label", labelInput));
-    editor.appendChild(makeLabel("Website field names or IDs (one per line)", aliasInput));
-
-    const actions = document.createElement("div");
-    actions.className = "field-actions";
-    const done = document.createElement("button");
-    done.type = "button";
-    done.className = "small-button";
-    done.textContent = "Done";
-    done.dataset.action = "done";
-    actions.appendChild(done);
-    if (field.custom) {
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "small-button";
-      remove.textContent = "Remove field";
-      remove.dataset.action = "remove";
-      actions.appendChild(remove);
-    }
-    editor.appendChild(actions);
-    card.appendChild(editor);
-    root.appendChild(card);
+    if (guide?.placeholder) value.placeholder = guide.placeholder;
+    top.appendChild(makeLabel(field.label, value));
   }
+  top.appendChild(makeButton("Edit", "field-edit", { action: "edit" }));
+  card.appendChild(top);
+  if (guide) card.appendChild(makeHint(guide.hint));
+
+  const editor = document.createElement("div");
+  editor.className = "field-editor";
+  editor.hidden = true;
+  const labelInput = document.createElement("input");
+  labelInput.value = field.label;
+  labelInput.dataset.editorLabel = "";
+  const aliasInput = document.createElement("textarea");
+  aliasInput.value = (field.aliases || []).join("\n");
+  aliasInput.placeholder = "One website name or ID per line";
+  aliasInput.dataset.editorAliases = "";
+  editor.appendChild(makeLabel("Field label", labelInput));
+  editor.appendChild(makeLabel("Website field names or IDs (one per line)", aliasInput));
+
+  const actions = document.createElement("div");
+  actions.className = "field-actions";
+  actions.appendChild(makeButton("Done", "small-button", { action: "done" }));
+  if (field.custom) actions.appendChild(makeButton("Remove field", "small-button", { action: "remove" }));
+  editor.appendChild(actions);
+  card.appendChild(editor);
+  return card;
+}
+
+function makeEducationCard(entry, index) {
+  const card = document.createElement("section");
+  card.className = "education-card";
+  for (const spec of EDUCATION_INPUTS) {
+    const input = document.createElement(spec.options ? "select" : "input");
+    if (spec.options) {
+      for (const [value, text] of spec.options) input.add(new Option(text, value));
+      input.value = entry.status || "in_progress";
+    } else {
+      input.type = spec.type || "text";
+      if (spec.type === "number") input.min = "1";
+      if (spec.placeholder) input.placeholder = spec.placeholder;
+      if (spec.list) input.setAttribute("list", spec.list);
+      input.autocomplete = "off";
+      input.value = entry[spec.key] || "";
+    }
+    input.dataset.educationKey = spec.key;
+    const label = makeLabel(spec.label, input);
+    // A finished course has no current semester.
+    if (spec.key === "semester") label.hidden = entry.status === "completed";
+    card.appendChild(label);
+  }
+  const actions = document.createElement("div");
+  actions.className = "field-actions";
+  actions.appendChild(makeButton("Remove education", "small-button", { educationAction: "remove", index }));
+  card.appendChild(actions);
+  return card;
+}
+
+function makeEducationSection(educations, matchers, profile, matchersOpen) {
+  const section = document.createElement("section");
+  const title = document.createElement("h2");
+  title.className = "section-title";
+  title.textContent = "Education";
+  section.append(title, makeHint("Add your current studies and past ones. Saving puts studies in progress first, then the most recent. The first education section on a page gets the first entry, the second gets the next one, and so on."));
+  educations.forEach((entry, index) => section.appendChild(makeEducationCard(entry, index)));
+  section.appendChild(makeButton("+ Add education", "section-action", { educationAction: "add" }));
+
+  const suggestions = document.createElement("datalist");
+  suggestions.id = "degree-suggestions";
+  for (const value of DEGREE_SUGGESTIONS) suggestions.appendChild(new Option(value));
+  section.appendChild(suggestions);
+
+  const details = document.createElement("details");
+  details.className = "education-matchers";
+  details.open = matchersOpen;
+  const summary = document.createElement("summary");
+  summary.textContent = "Website field names for education";
+  details.appendChild(summary);
+  for (const field of matchers) details.appendChild(makeFieldCard(field, profile));
+  section.appendChild(details);
+  return section;
+}
+
+function renderFields(profile = readForm(), educations = readEducations()) {
+  const root = $("fields");
+  const matchersOpen = Boolean(root.querySelector(".education-matchers")?.open);
+  root.replaceChildren();
+  for (const field of fieldDefinitions.filter((item) => item.source !== "education")) {
+    root.appendChild(makeFieldCard(field, profile));
+  }
+  const matchers = fieldDefinitions.filter((item) => item.source === "education");
+  root.appendChild(makeEducationSection(educations, matchers, profile, matchersOpen));
+}
+
+// Save what the Fields view shows. Education entries are sorted, and empty ones are dropped.
+async function saveForm() {
+  commitOpenEditors();
+  const profile = readForm();
+  const educations = OdradekFill.sortEducations(readEducations());
+  renderFields(profile, educations);
+  await chrome.storage.local.set({ profile, educations, fields: fieldDefinitions });
 }
 
 function switchView(from, to, direction) {
@@ -660,7 +754,29 @@ $("whitelist-sites").addEventListener("click", async (event) => {
   status(`Removed the settings for ${button.dataset.entry}.`);
 });
 
+$("fields").addEventListener("change", (event) => {
+  const select = event.target.closest("select[data-education-key='status']");
+  if (!select) return;
+  const semester = select.closest(".education-card").querySelector("[data-education-key='semester']");
+  semester.parentElement.hidden = select.value === "completed";
+});
+
 $("fields").addEventListener("click", (event) => {
+  const educationButton = event.target.closest("button[data-education-action]");
+  if (educationButton) {
+    const educations = readEducations();
+    if (educationButton.dataset.educationAction === "add") {
+      const studying = educations.some((entry) => entry.status === "in_progress");
+      educations.push({ status: studying ? "completed" : "in_progress" });
+      renderFields(readForm(), educations);
+      [...document.querySelectorAll(".education-card")].pop()?.querySelector("input")?.focus();
+    } else {
+      educations.splice(Number(educationButton.dataset.index), 1);
+      renderFields(readForm(), educations);
+      status("Education removed. Click Save to keep this change.");
+    }
+    return;
+  }
   const button = event.target.closest("button[data-action]");
   if (!button) return;
   const card = button.closest(".field-card");
@@ -714,10 +830,7 @@ $("create-field").onclick = () => {
 };
 
 $("save").onclick = async () => {
-  commitOpenEditors();
-  const profile = readForm();
-  renderFields(profile);
-  await chrome.storage.local.set({ profile, fields: fieldDefinitions });
+  await saveForm();
   status("Saved.");
 };
 
@@ -726,10 +839,7 @@ async function fillCurrentPage() {
   button.disabled = true;
   status("Filling the current page…");
   try {
-    commitOpenEditors();
-    const profile = readForm();
-    renderFields(profile);
-    await chrome.storage.local.set({ profile, fields: fieldDefinitions });
+    await saveForm();
     const { tab, origin } = await getActiveTabAndOrigin();
     await ensureSiteAccess(origin);
     const { filled, skipped, frameNote, resumeNote } = await OdradekFill.fillTab(tab.id, {
@@ -1317,11 +1427,18 @@ chrome.tabs.onActivated.addListener(refreshJobImportButtons);
 chrome.tabs.onUpdated.addListener((_tabId, change) => { if (change.url || change.status === "complete") refreshJobImportButtons(); });
 refreshJobImportButtons();
 
-function appendAssistantMessage(role, text, isError = false) {
+function appendAssistantMessage(role, text, isError = false, model = "") {
   $("assistant-empty").hidden = true;
   const bubble = document.createElement("div");
   bubble.className = `assistant-message ${role}${isError ? " error" : ""}`;
   bubble.textContent = text;
+  if (model) {
+    // Which model wrote the answer ("gemini/…", or "tokenharbor/…" when a fallback replied).
+    const tag = document.createElement("div");
+    tag.className = "assistant-model";
+    tag.textContent = `Model: ${model}`;
+    bubble.appendChild(tag);
+  }
   $("assistant-messages").appendChild(bubble);
   $("assistant-messages").scrollTop = $("assistant-messages").scrollHeight;
 }
@@ -1387,8 +1504,8 @@ async function sendAssistantQuestion(question) {
     assistantHistory.push({ role: "user", content: message }, { role: "assistant", content: payload.answer });
     setStep(2, "done", "question sent", "assistant-steps", ASSISTANT_STEP_LABELS);
     setStep(3, "done", "answer received", "assistant-steps", ASSISTANT_STEP_LABELS);
-    appendAssistantMessage("assistant", payload.answer);
-    status("Answer received.");
+    appendAssistantMessage("assistant", payload.answer, false, typeof payload.model === "string" ? payload.model : "");
+    status(payload.model ? `Answer received (${payload.model}).` : "Answer received.");
     input.value = "";
   } catch (error) {
     const message = error.name === "AbortError"

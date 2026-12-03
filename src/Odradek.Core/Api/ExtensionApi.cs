@@ -35,8 +35,8 @@ public sealed class ExtensionApi(Database db, Func<Assistant> assistant, Func<Ht
     {
         try
         {
-            var answer = await assistant().AnswerAsync((message ?? "").Trim(), JsonValue.Create(string.IsNullOrEmpty(history) ? "[]" : history), ct).ConfigureAwait(false);
-            return ApiResult.Ok(new JsonObject { ["ok"] = true, ["answer"] = answer });
+            var answer = await assistant().AnswerWithModelAsync((message ?? "").Trim(), JsonValue.Create(string.IsNullOrEmpty(history) ? "[]" : history), ct).ConfigureAwait(false);
+            return ApiResult.Ok(new JsonObject { ["ok"] = true, ["answer"] = answer.Text, ["model"] = answer.Model });
         }
         catch (AiUnavailableException ex) { return ApiResult.Error(ex.Message, 503); }
         catch (ActionException ex) { return ApiResult.Error(ex.Message); }

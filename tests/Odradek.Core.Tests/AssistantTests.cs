@@ -96,6 +96,24 @@ public class AssistantTests : IDisposable
     }
 
     [Fact]
+    public async Task Answer_reports_which_model_wrote_it_including_a_fallback()
+    {
+        var (client, _) = Ai(h => h.Gemini("Ana"));
+        var main = await new Assistant(_temp.Db, client, _ => "k").AnswerWithModelAsync("Qual é o seu nome?");
+        Assert.Equal(new Assistant.Answer("Ana", "gemini/gemini-3.5-flash-lite"), main);
+        Assert.Contains(_temp.Changes, c => c is Data.LogAppended);
+        Assert.Contains("(gemini/gemini-3.5-flash-lite)", _temp.Scalar<string>("SELECT message FROM event_logs ORDER BY id DESC LIMIT 1"));
+
+        // O Gemini cai e o último recurso (TokenHarbor) responde: o rótulo precisa dizer isso.
+        var handler = new FakeAiHandler().Reply(503, "{}")
+            .Reply(200, """{"choices":[{"message":{"content":"Ana"},"finish_reason":"stop"}]}""");
+        var fallback = new AiClient(new HttpClient(handler), null, () => ("TH-KEY", ["deepseek-v4.1-flash:free"]),
+            new AiClientOptions { FallbackModels = [], RetryDelays = [], Pause = (_, _) => Task.CompletedTask });
+        var reply = await new Assistant(_temp.Db, fallback, _ => "k").AnswerWithModelAsync("Qual é o seu nome?");
+        Assert.Equal("tokenharbor/deepseek-v4.1-flash:free", reply.Model);
+    }
+
+    [Fact]
     public async Task Answer_validates_the_question_and_the_key_before_calling_the_ai()
     {
         var (client, handler) = Ai(_ => { });

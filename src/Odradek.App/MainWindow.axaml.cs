@@ -105,11 +105,6 @@ public partial class MainWindow : Window
         ReviewedButton.IsVisible = _status == "triage:discarded";
         PurgeIgnoredButton.IsVisible = _status == "ignored";
         ResetConfirmations(); // uma confirmação armada não sobrevive à troca de aba
-        // A busca por texto só existe nas abas de triagem (o filtro das outras listas não a usa): nas demais o campo fica apagado.
-        var searchable = _status.StartsWith("triage:", StringComparison.Ordinal);
-        SearchField.Opacity = searchable ? 1 : 0.45;
-        SearchBox.IsEnabled = searchable;
-        ToolTip.SetTip(SearchField, searchable ? null : "A busca por texto vale nas abas de Não selecionadas.");
         UpdateFilterChrome();
     }
 
@@ -127,7 +122,7 @@ public partial class MainWindow : Window
             {
                 if (!_status.StartsWith("triage:", StringComparison.Ordinal))
                 {
-                    var j = queries.Jobs(_pageNumber, 50, _status, _minMatch, _sort, _dateFrom, _dateTo);
+                    var j = queries.Jobs(_pageNumber, 50, _status, _minMatch, _sort, _dateFrom, _dateTo, _query);
                     return (Items: j.Items, Total: j.Total, Page: j.Page, Pages: j.Pages);
                 }
                 var t = queries.Triage(_status["triage:".Length..], _pageNumber, 50, _minMatch, _sort, _dateFrom, _dateTo, _query);

@@ -225,6 +225,42 @@ public class SupportDocTests : IDisposable
         Assert.DoesNotContain("Relatório de impacto na Acme.", letter);
     }
 
+    // Regressão: o assistente respondeu "construí com IA" usando um projeto da Archer, onde nenhuma IA foi usada.
+    // O documento de apoio traz o projeto certo e a ressalva; os dois precisam chegar ao prompt, junto com as regras.
+    private const string AiProjectText = """
+        Odradek is a desktop app and Chrome extension that automates my job search. I built it with Claude Code.
+        The form-filling engine matched fields by keywords, and look-alike fields broke it first: a question about the full name of the employee who referred me received my own name, and Place of birth received a date.
+        I fixed it by limiting identity fields to short labels and added a test case for each failure.
+        The utilities I built at Acme were written by hand, without any AI tool.
+        """;
+
+    private static JsonObject AiProjectRaw() => new()
+    {
+        ["summary"] = "Odradek, an AI-built job search automation.",
+        ["projects"] = new JsonArray(Fact("Odradek, job search automation built with Claude Code", "I built it with Claude Code")),
+        ["stories"] = new JsonArray(Story("Odradek form-filling engine broke on look-alike fields",
+            "The automation matched fields by keywords and look-alike fields broke it first.", "look-alike fields broke it first")),
+        ["do_not_claim"] = new JsonArray(Fact("The utilities built at Acme did not use AI tools", "were written by hand, without any AI tool")),
+    };
+
+    [Fact]
+    public async Task Assistant_gets_the_ai_project_and_the_no_ai_caveat_for_the_question_that_once_hallucinated()
+    {
+        AddResume();
+        AddDoc(AiProjectRaw(), AiProjectText);
+        var handler = new FakeAiHandler();
+        handler.Gemini("ok");
+        await new Assistant(_temp.Db, Client(handler), _ => "k").AnswerAsync(
+            "Describe one AI agent, automation, or app you built using AI tools. What business workflow did it solve, and what broke first?");
+        var prompt = PromptOf(handler);
+        Assert.Contains("Odradek form-filling engine broke on look-alike fields", prompt);
+        Assert.Contains("The utilities built at Acme did not use AI tools", prompt);
+        Assert.Contains("Never claim", prompt);
+        Assert.Contains("does not imply any condition the question asks about", prompt);
+        Assert.Contains("\"in similar scenarios\"", prompt);
+        Assert.Contains("reply FALTA/MISSING", prompt);
+    }
+
     [Fact]
     public void Requirement_covered_only_by_a_document_is_flagged_without_being_downgraded()
     {

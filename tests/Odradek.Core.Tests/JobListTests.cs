@@ -25,4 +25,22 @@ public class JobListTests
         Assert.Equal(1, queries.Jobs(1, 50, "applied").Total); // um status específico continua filtrando
         Assert.Equal(1, queries.Jobs(1, 50, "não existe").Total); // inválido continua caindo em "Vale a pena olhar"
     }
+
+    [Fact]
+    public void Text_search_matches_every_word_across_title_company_and_location()
+    {
+        using var t = new TempDb();
+        var dotnet = t.AddJob("worth", title: "Senior .NET Developer", location: "Lisbon, Portugal");
+        var java = t.AddJob("worth", title: "Java Developer", location: "Remote - Brazil");
+        var applied = t.AddJob("applied", title: "Senior .NET Developer");
+        var queries = new PanelQueries(t.Db);
+
+        Assert.Equal([dotnet], queries.Jobs(1, 50, "worth", q: "lisbon").Items.Select(j => j.Id)); // local, sem diferenciar maiúsculas
+        Assert.Equal(2, queries.Jobs(1, 50, "worth", q: "ACME developer").Total); // empresa + título: todas as palavras
+        Assert.Equal([java], queries.Jobs(1, 50, "worth", q: "java brazil").Items.Select(j => j.Id));
+        Assert.Equal(0, queries.Jobs(1, 50, "worth", q: "java lisbon").Total); // uma palavra que não casa elimina a vaga
+        Assert.Equal(0, queries.Jobs(1, 50, "worth", q: "100%").Total); // % e _ valem como texto, não como curinga
+        Assert.Equal([applied], queries.Jobs(1, 50, "applied", q: "senior").Items.Select(j => j.Id)); // continua respeitando o status
+        Assert.Equal("java brazil", queries.Jobs(1, 50, "worth", q: "  Java   BRAZIL ").Filters.Query);
+    }
 }

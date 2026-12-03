@@ -138,6 +138,8 @@ For anything about the candidate, use ONLY the candidate context below. Never in
 
 First decide what kind of question this is:
 A) A question about the candidate (personal data, history, experience, availability, preferences). If the context is insufficient, reply with a single short sentence starting with "FALTA:" (or "MISSING:" if the question is in English) naming exactly what is missing — do not invent a guess.
+- A project, employer or skill appearing in the context does not imply any condition the question asks about: that it was built with AI or with a given tool, that the candidate led it, its scale, its results. Attach such a condition only when the context states it for that very item. Otherwise it is missing: a different project or employer that merely fits the question is not an answer.
+- Never fill a gap in the candidate's own experience with generic wording such as "in similar scenarios", "typically", "in projects like this" or "what usually breaks". Either the context says what happened, or reply FALTA/MISSING.
 B) A hypothetical, technical, or case question that asks how the candidate WOULD solve, design, verify, debug, prioritize, or decide something, or what they know or think about a technical topic. It tests reasoning, so answer it:
 - Use sound general professional knowledge, in the first person ("Eu verificaria…" / "I would check…"). It does not need to be in the candidate context.
 - Not knowing the company's or product's internals is NEVER a reason to reply FALTA or MISSING. Do not claim to know them: state a brief assumption, or say what you would confirm first, and still give the approach.
@@ -169,8 +171,15 @@ Candidate context:
 """;
     }
 
+    /// <summary>Resposta pronta para colar e o modelo que a escreveu, como "provedor/modelo" (ex.: "gemini/gemini-3.5-flash-lite").</summary>
+    public sealed record Answer(string Text, string Model);
+
     /// <summary>Gera a resposta pronta para colar. Lança <see cref="ActionException"/> (validação) ou <see cref="AiUnavailableException"/>.</summary>
-    public async Task<string> AnswerAsync(string message, JsonNode? history = null, CancellationToken ct = default)
+    public async Task<string> AnswerAsync(string message, JsonNode? history = null, CancellationToken ct = default) =>
+        (await AnswerWithModelAsync(message, history, ct)).Text;
+
+    /// <summary>Como <see cref="AnswerAsync"/>, mas diz também qual modelo respondeu (o principal ou, se ele falhou, um reserva).</summary>
+    public async Task<Answer> AnswerWithModelAsync(string message, JsonNode? history = null, CancellationToken ct = default)
     {
         var question = (message ?? "").Trim();
         if (question.Length == 0) throw new ActionException("Cole a pergunta do formulário.");
@@ -191,9 +200,13 @@ Candidate context:
         var extra = SupportDocs.ContextBlock(db, relevance, SupportDocs.AssistantBudget);
         var context = BuildContext(cfg, lang => resumes.TryGetValue(lang, out var row) ? row : null, extra);
         var prompt = BuildPrompt(Text.Take(question, MaxQuestionChars), context, turns);
-        var answer = (await ai.TextAsync(prompt, new AiCall(provider, model, apiKey), maxOutputTokens: 800, temperature: 0.2, timeoutSeconds: 90, ct: ct) ?? "").Trim();
+        var used = model;
+        var answer = (await ai.TextAsync(prompt, new AiCall(provider, model, apiKey), maxOutputTokens: 800, temperature: 0.2, timeoutSeconds: 90, onModel: reported => used = reported, ct: ct) ?? "").Trim();
         if (answer.Length == 0) throw new ActionException("A IA não retornou resposta.");
-        new EventLogStore(db).Add("info", "assistant", "Resposta gerada no Assistente.");
-        return Text.Take(answer, MaxAnswerChars);
+        // O rótulo é o nome do modelo ou "tokenharbor/modelo" quando um reserva respondeu.
+        var (usedProvider, usedModel) = AiClient.SplitModelLabel(provider, used);
+        var label = $"{usedProvider}/{usedModel}";
+        new EventLogStore(db).Add("info", "assistant", $"Resposta gerada no Assistente ({label}).");
+        return new Answer(Text.Take(answer, MaxAnswerChars), label);
     }
 }

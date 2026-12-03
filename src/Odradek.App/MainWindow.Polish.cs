@@ -92,7 +92,7 @@ public partial class MainWindow
     private static IBrush Veil(string key, double opacity) =>
         Palette.Brush(key) is ISolidColorBrush solid ? new SolidColorBrush(solid.Color, opacity) : Palette.Brush(key);
 
-    /// <summary>Ctrl+1…9 e Ctrl+0 abrem a tela do menu (na ordem), F5 relê a tela atual, Ctrl+F vai para a busca de "Não selecionadas".</summary>
+    /// <summary>Ctrl+1…9 e Ctrl+0 abrem a tela do menu (na ordem), F5 relê a tela atual, Ctrl+F vai para a busca das vagas.</summary>
     private void OnShortcut(object? sender, KeyEventArgs e)
     {
         if (e.KeyModifiers == KeyModifiers.Control && e.Key is >= Key.D0 and <= Key.D9)
@@ -103,7 +103,7 @@ public partial class MainWindow
         else if (e.KeyModifiers == KeyModifiers.None && e.Key == Key.F5) { Navigate(_page); e.Handled = true; }
         else if (e.KeyModifiers == KeyModifiers.Control && e.Key == Key.F)
         {
-            NavList.SelectedIndex = Array.FindIndex(Pages, p => p.Page == Page.Triage); // a busca por texto só vale nas abas de triagem
+            if (_page is not (Page.Jobs or Page.Triage)) NavList.SelectedIndex = Array.FindIndex(Pages, p => p.Page == Page.Jobs); // a busca vive nas telas de vagas
             SearchBox.Focus();
             e.Handled = true;
         }

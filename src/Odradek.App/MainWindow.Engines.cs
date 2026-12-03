@@ -75,13 +75,15 @@ public partial class MainWindow
         AssistantState.Text = "";
     }
 
-    private Border Bubble(string role, string text)
+    private Border Bubble(string role, string text, string? model = null)
     {
         var body = new StackPanel { Spacing = 4 };
         body.Children.Add(new TextBlock { Text = role == "user" ? "Você" : "Odradek", Classes = { "muted" }, FontWeight = FontWeight.SemiBold });
         body.Children.Add(new SelectableTextBlock { Text = text, TextWrapping = TextWrapping.Wrap });
         if (role == "assistant")
         {
+            if (!string.IsNullOrEmpty(model))
+                body.Children.Add(new SelectableTextBlock { Text = $"Modelo: {model}", Classes = { "muted" }, FontSize = 12 });
             var copy = Ui.Button("Copiar resposta", () => { });
             copy.Click += async (_, _) =>
             {
@@ -110,10 +112,10 @@ public partial class MainWindow
         var history = JsonNode.Parse(_assistantHistory.ToJsonString()); // o que veio antes desta pergunta
         try
         {
-            var answer = await Task.Run(() => Program.Engines.Assistant.AnswerAsync(question, history));
+            var reply = await Task.Run(() => Program.Engines.Assistant.AnswerWithModelAsync(question, history));
             _assistantHistory.Add(new JsonObject { ["role"] = "user", ["content"] = question });
-            _assistantHistory.Add(new JsonObject { ["role"] = "assistant", ["content"] = answer });
-            AssistantHost.Children.Add(Bubble("assistant", answer));
+            _assistantHistory.Add(new JsonObject { ["role"] = "assistant", ["content"] = reply.Text });
+            AssistantHost.Children.Add(Bubble("assistant", reply.Text, reply.Model));
             AssistantInput.Text = "";
             AssistantState.Text = "";
         }

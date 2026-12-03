@@ -66,7 +66,7 @@ public sealed partial class PanelQueries(Database db)
     /// <summary>Valor de <c>status</c> que lista as vagas de todos os status (a tela de vagas; nenhuma rota da API o usa).</summary>
     public const string AllStatuses = "all";
 
-    public JobPage Jobs(int page = 1, int pageSize = 15, string status = "worth", int minMatch = 0, string sort = "", string dateFrom = "", string dateTo = "")
+    public JobPage Jobs(int page = 1, int pageSize = 15, string status = "worth", int minMatch = 0, string sort = "", string dateFrom = "", string dateTo = "", string q = "")
     {
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 5, 50);
@@ -76,12 +76,14 @@ public sealed partial class PanelQueries(Database db)
         if (dateFrom.Length > 0 && dateTo.Length > 0 && string.CompareOrdinal(dateFrom, dateTo) > 0) (dateFrom, dateTo) = (dateTo, dateFrom);
         var (lo, hi) = JobSort.DateBoundsUtc(dateFrom, dateTo);
 
-        var where = status == AllStatuses ? "1 = 1" : "jobs.status = @status";
+        var clauses = new List<string> { status == AllStatuses ? "1 = 1" : "jobs.status = @status" };
         var parameters = new DynamicParameters();
         parameters.Add("status", status);
-        if (minMatch > 0) { where += $" AND COALESCE({JobSort.MatchExpr}, 0) >= @minMatch"; parameters.Add("minMatch", minMatch); }
-        if (lo is not null) { where += " AND jobs.first_seen_at >= @lo"; parameters.Add("lo", lo); }
-        if (hi is not null) { where += " AND jobs.first_seen_at < @hi"; parameters.Add("hi", hi); }
+        if (minMatch > 0) { clauses.Add($"COALESCE({JobSort.MatchExpr}, 0) >= @minMatch"); parameters.Add("minMatch", minMatch); }
+        if (lo is not null) { clauses.Add("jobs.first_seen_at >= @lo"); parameters.Add("lo", lo); }
+        if (hi is not null) { clauses.Add("jobs.first_seen_at < @hi"); parameters.Add("hi", hi); }
+        var terms = AddSearchTerms(q, clauses, parameters);
+        var where = string.Join(" AND ", clauses);
 
         using var connection = db.Open();
         var total = connection.ExecuteScalar<long>($"SELECT COUNT(*) n FROM jobs WHERE {where}", parameters);
@@ -90,7 +92,7 @@ public sealed partial class PanelQueries(Database db)
         parameters.Add("limit", pageSize);
         parameters.Add("offset", (page - 1) * pageSize);
         var rows = connection.Query<JobRow>(JobSelect + $"WHERE {where} ORDER BY {JobSort.OrderSql(sort)} LIMIT @limit OFFSET @offset", parameters);
-        return new JobPage(rows.Select(ToRecord).ToList(), total, page, pages, pageSize, new JobFilters(status, minMatch, sort, dateFrom, dateTo));
+        return new JobPage(rows.Select(ToRecord).ToList(), total, page, pages, pageSize, new JobFilters(status, minMatch, sort, dateFrom, dateTo, string.Join(' ', terms)));
     }
 
     /// <summary>Uma vaga só, no mesmo formato das listas (a lista é paginada: quem vem de outra tela pode não estar na página aberta).</summary>
@@ -116,6 +118,18 @@ public sealed partial class PanelQueries(Database db)
     [GeneratedRegex(@"\s+")]
     private static partial Regex Spaces();
 
+    /// <summary>Busca por texto: cada palavra tem de aparecer no título, na empresa ou no local (sem diferenciar maiúsculas). Devolve as palavras usadas.</summary>
+    private static List<string> AddSearchTerms(string? q, List<string> clauses, DynamicParameters parameters)
+    {
+        var terms = Spaces().Split(Text.Take((q ?? "").Trim().ToLowerInvariant(), 100)).Where(t => t.Length > 0).Take(6).ToList();
+        for (var i = 0; i < terms.Count; i++)
+        {
+            clauses.Add($"LOWER(COALESCE(jobs.title, '') || ' ' || COALESCE(jobs.company, '') || ' ' || COALESCE(jobs.location, '')) LIKE @term{i} ESCAPE '!'");
+            parameters.Add($"term{i}", "%" + terms[i].Replace("!", "!!").Replace("%", "!%").Replace("_", "!_") + "%");
+        }
+        return terms;
+    }
+
     public TriagePage Triage(string tab = "discarded", int page = 1, int pageSize = 15, int minMatch = 0, string sort = "",
         string dateFrom = "", string dateTo = "", string q = "")
     {
@@ -134,12 +148,7 @@ public sealed partial class PanelQueries(Database db)
         if (lo is not null) { clauses.Add("jobs.first_seen_at >= @lo"); parameters.Add("lo", lo); }
         if (hi is not null) { clauses.Add("jobs.first_seen_at < @hi"); parameters.Add("hi", hi); }
 
-        var terms = Spaces().Split(Text.Take((q ?? "").Trim().ToLowerInvariant(), 100)).Where(t => t.Length > 0).Take(6).ToList();
-        for (var i = 0; i < terms.Count; i++)
-        {
-            clauses.Add($"LOWER(COALESCE(jobs.title, '') || ' ' || COALESCE(jobs.company, '') || ' ' || COALESCE(jobs.location, '')) LIKE @term{i} ESCAPE '!'");
-            parameters.Add($"term{i}", "%" + terms[i].Replace("!", "!!").Replace("%", "!%").Replace("_", "!_") + "%");
-        }
+        var terms = AddSearchTerms(q, clauses, parameters);
         var filtered = string.Join(" AND ", clauses);
         var order = sort.Length > 0 ? JobSort.OrderSql(sort) : defaultOrder;
 

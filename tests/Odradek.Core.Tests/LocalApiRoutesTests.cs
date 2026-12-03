@@ -138,7 +138,9 @@ public class ExtensionApiTests
         new SettingsStore(api.Temp.Db).Set("candidate_name", "Ana Exemplo");
         api.Ai.Gemini("Ana Exemplo");
         var (status, json) = await Post(api, token, Form("Qual é o seu nome?", "[{\"role\":\"user\",\"content\":\"oi\"}]"));
-        Assert.Equal((HttpStatusCode.OK, "{\"ok\":true,\"answer\":\"Ana Exemplo\"}"), (status, json.ToJsonString()));
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("Ana Exemplo", json["answer"]!.GetValue<string>());
+        Assert.Equal("gemini/gemini-3.5-flash-lite", json["model"]!.GetValue<string>()); // as extensões mostram quem respondeu
         Assert.Contains("User: oi", api.Ai.Requests[0].Body["contents"]![0]!["parts"]![0]!["text"]!.GetValue<string>());
 
         var multipart = new MultipartFormDataContent { { new StringContent("Qual é o seu nome?"), "message" } };

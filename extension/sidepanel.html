@@ -55,6 +55,12 @@
     .field-actions { display: flex; gap: 7px; margin-top: 8px; }
     .section-action { width: 100%; margin-top: 10px; background: var(--panel2); color: var(--ink); border: 1px solid var(--line2); }
     .section-action:hover { border-color: var(--accent); }
+    .section-title { margin: 20px 0 0; font-size: 14px; }
+    .education-card { margin-top: 9px; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+    .education-card label:first-child { margin-top: 0; }
+    .education-matchers { margin-top: 10px; }
+    .education-matchers summary { color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer; }
+    .field-name { flex: 1; align-self: center; font-size: 12px; font-weight: 600; }
     .create-editor { padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
     .whitelist-list { display: grid; gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; }
     .whitelist-list:empty { display: none; }
@@ -70,6 +76,7 @@
     .assistant-message { max-width: 92%; padding: 8px 10px; border: 1px solid var(--line2); border-radius: 10px; background: var(--panel2); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
     .assistant-message.user { align-self: flex-end; border-color: #5a3034; background: #241719; }
     .assistant-message.assistant { align-self: flex-start; }
+    .assistant-model { margin-top: 6px; color: var(--muted); font-size: 12px; user-select: text; }
     .assistant-compose { display: grid; gap: 8px; margin-top: 10px; }
     .assistant-compose textarea { min-height: 72px; }
     .assistant-compose button, .assistant-select { width: 100%; }

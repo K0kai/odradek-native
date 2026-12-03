@@ -74,7 +74,13 @@ public class FilterGeneratorTests
             else
             {
                 var result = await generator.GenerateWithAsync(Profile, cfg, slot, nowIso: "2026-06-01T12:00:00+00:00");
-                Assert.True(item["result"]!.GetValue<string>() == PyJson.Serialize(result), $"{name}\n{item["result"]}\n{PyJson.Serialize(result)}");
+                // career_months cresce com o relógio (o fixture guarda o valor do mês em que foi gravado): fica fora da comparação e é conferido à parte.
+                static string WithoutMonths(string json) => System.Text.RegularExpressions.Regex.Replace(json, "\"career_months\": \\d+", "\"career_months\": N");
+                var expected = item["result"]!.GetValue<string>();
+                var actual = PyJson.Serialize(result);
+                Assert.True(WithoutMonths(expected) == WithoutMonths(actual), $"{name}\n{expected}\n{actual}");
+                var anchors = result["anchor_roles"]!.AsArray().Select(r => r!["id"]!.GetValue<string>()).ToList();
+                Assert.Equal(Odradek.Core.Candidate.ResumeProfile.MonthsForRoles(Profile, anchors), result["career_months"]!.GetValue<int>());
             }
             var request = handler.Requests.Single();
             var call = item["call"]!.AsObject();

@@ -74,6 +74,16 @@ Many sites split the phone into a calling-code field and a number field. The **P
 
 A code field that already shows the same code is skipped; a different one (usually the site's default, often `+1`) is replaced. Labels such as "Country code", "Calling code", "Dial code", "Código do país" and "DDI" are recognised; add more aliases under **Fields**.
 
+## Birthday and education
+**Date of birth** is picked once under **Fields**. It is written the way each field asks: native date inputs, separate day, month and year boxes or lists, or a text field following its pattern (`dd/mm/aaaa`, `MM/DD/YYYY`, `YYYY-MM-DD`…). With no pattern, pages in `en` or `en-US` get `mm/dd/yyyy` and every other page `dd/mm/yyyy`. "Place of birth" and similar fields are not given the date.
+
+**Education** is a list at the bottom of **Fields**: university or school, course, degree level, status (in progress, completed, paused), current semester, and start and end (or expected graduation) month. **Save** puts studies in progress first, then the most recently finished. The first school field on a page gets the first entry, the second gets the second, and so on; the same applies to each other education field. When there are more entries than sections, the result says so: add a section on the page and fill again (the extension does not press the site's "Add another" button, and keeps what is already filled).
+
+- Degree lists are matched by level (e.g. `Bacharelado` picks `Bachelor's Degree`). In an **Escolaridade** list, the status decides between options such as `Ensino superior cursando` and `Ensino superior completo`.
+- The current semester is matched by its number (`5º semestre`, `5th`) and left out for completed studies.
+- Start and end dates are filled only when the field, or the nearest heading or section around it, is about studies, so "Available start date" and work-experience dates are left alone.
+- To recognise another site's wording, open **Website field names for education** and edit the aliases.
+
 ## Add or edit a field
 Use **+ Add a field** in the side panel to create one, or select **Edit** beside an existing field to change its label and website aliases.
 

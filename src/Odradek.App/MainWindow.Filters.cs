@@ -54,5 +54,5 @@ public partial class MainWindow
     }
 
     private void UpdateFilterChrome() =>
-        ClearFiltersButton.IsVisible = _minMatch > 0 || _dateFrom != "" || _dateTo != "" || (_query != "" && _status.StartsWith("triage:", StringComparison.Ordinal));
+        ClearFiltersButton.IsVisible = _minMatch > 0 || _dateFrom != "" || _dateTo != "" || _query != "";
 }

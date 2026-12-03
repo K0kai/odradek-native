@@ -33,7 +33,7 @@ public sealed record RunRecord(long Id, string StartedAt, string? FinishedAt, st
 
 public sealed record DashboardData(IReadOnlyDictionary<string, long> Counts, IReadOnlyList<JobRecord> Jobs, IReadOnlyList<RunRecord> Runs);
 
-public sealed record JobFilters(string Status, int MinMatch, string Sort, string DateFrom, string DateTo);
+public sealed record JobFilters(string Status, int MinMatch, string Sort, string DateFrom, string DateTo, string Query = "");
 
 public sealed record JobPage(IReadOnlyList<JobRecord> Items, long Total, int Page, int Pages, int PageSize, JobFilters Filters);
 

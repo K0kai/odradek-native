@@ -5,6 +5,15 @@ globalThis.__JOB_AUTOFILL_CONTENT_READY__ = true;
 const RULES = [
   // Calling code field (DDI). Must come before "phone" (its label usually says "phone country code") and "country".
   { key: "phoneCountryCode", re: /(country|calling|dial)[\s_-]*code|c[oó]digo[\s_-]*(do[\s_-]*)?pa[ií]s|\bddi\b|\bprefixo\b/i },
+  // Birthday and education, before "city", "state" and "country". allowsKey() rejects the look-alikes.
+  { key: "birthDate", re: /birth[\s_-]*(date|day|month|year)|date[\s_-]*of[\s_-]*birth|\bd\.?o\.?b\b|\bbday|nascimento|anivers[aá]rio/i },
+  { key: "educationStatus", re: /(course|education|degree|enrollment)[\s_-]*status|status[\s_-]*do[\s_-]*curso|situa[cç][aã]o[\s_-]*(do[\s_-]*curso|acad[eê]mica)/i },
+  { key: "educationSemester", re: /semest(er|re)/i },
+  { key: "educationStart", re: /start[\s_-]*(date|month|year)|(data|ano|m[eê]s)[\s_-]*de[\s_-]*in[ií]cio/i },
+  { key: "educationEnd", re: /end[\s_-]*(date|month|year)|graduation[\s_-]*(date|month|year)|(data|ano|m[eê]s)[\s_-]*de[\s_-]*(conclus[aã]o|formatura)|previs[aã]o[\s_-]*de[\s_-]*(conclus[aã]o|formatura)/i },
+  { key: "educationDegree", re: /escolaridade|\bdegree\b|education[\s_-]*level|level[\s_-]*of[\s_-]*education/i },
+  { key: "educationCourse", re: /field[\s_-]*of[\s_-]*study|area[\s_-]*of[\s_-]*study|nome[\s_-]*do[\s_-]*curso|\bcurso\b|[aá]rea[\s_-]*de[\s_-]*forma[cç][aã]o/i },
+  { key: "educationInstitution", re: /universi(ty|dade)|faculdade|institui[cç][aã]o[\s_-]*de[\s_-]*ensino|\bschool\b|\bcollege\b/i },
   { key: "email",     re: /e-?mail/i },
   { key: "linkedin",  re: /linkedin/i },
   { key: "github",    re: /github/i },
@@ -126,11 +135,58 @@ function optionMatches(option, wanted) {
     || candidate.includes(` ${target} `)));
 }
 
+// Each education matcher reads one property of the saved education entries.
+const EDUCATION_PROPERTIES = {
+  educationInstitution: "institution", educationCourse: "course", educationDegree: "degree",
+  educationSemester: "semester", educationStatus: "status", educationStart: "start", educationEnd: "end",
+};
+const DATE_KEYS = new Set(["birthDate", "educationStart", "educationEnd"]);
+
 // Data about the applicant. A long sentence that merely mentions one of these ("what is the full name of the employee who
 // referred you?") is a question about something else, so only short hints may match them partially.
-const IDENTITY_KEYS = new Set(["firstName", "lastName", "fullName", "email", "phone", "cpf"]);
-const MAX_IDENTITY_HINT_WORDS = 8;
-const fitsKey = (key, hint) => !IDENTITY_KEYS.has(key) || normalizeHint(hint).split(" ").length <= MAX_IDENTITY_HINT_WORDS;
+const SHORT_HINT_KEYS = new Set(["firstName", "lastName", "fullName", "email", "phone", "cpf", "birthDate",
+  ...Object.keys(EDUCATION_PROPERTIES)]);
+const MAX_SHORT_HINT_WORDS = 8;
+const fitsKey = (key, hint) => !SHORT_HINT_KEYS.has(key) || normalizeHint(hint).split(" ").length <= MAX_SHORT_HINT_WORDS;
+
+// Matched against folded text (lower case, no accents or punctuation).
+const BIRTH_PLACE_RE = /\b(place|city|town|country|state|cidade|local|pais|naturalidade|estado)\b/;
+const CONTACT_RE = /\b(e ?mail|linkedin|url|phone|telefone)\b/;
+const SCHOOL_PLACE_RE = /\b(city|cidade|country|pais|state|estado|address|endereco|location|localizacao)\b/;
+const NOT_STUDY_DATE_RE = /\b(available|availability|disponibilidade|disponivel|employment|company|job|work|empresa|trabalho|emprego|experience|experiencia)\b/;
+const EDUCATION_CONTEXT_RE = /educat|educacao|\bformacao|escolaridade|academic|\bschool|universi|faculdade|degree|graduat|graduacao/;
+
+// "Start date" alone could be about a job or about availability. The field's own hints, or the nearest heading or
+// named container above it, must be about studies.
+function inEducationContext(el) {
+  if (EDUCATION_CONTEXT_RE.test(foldText(hints(el).join(" ")))) return true;
+  let node = el.parentElement;
+  for (let depth = 0; depth < 8 && node && !node.matches("body, html"); depth++, node = node.parentElement) {
+    const heading = [...node.querySelectorAll("legend, h1, h2, h3, h4, h5, h6, [role='heading']")]
+      .filter((item) => item.textContent.trim() && item.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
+      // A legend, or anything else inside a fieldset, only describes that fieldset's own fields.
+      .filter((item) => item.closest("fieldset")?.contains(el) !== false)
+      .pop();
+    if (heading) return EDUCATION_CONTEXT_RE.test(foldText(heading.textContent));
+    const marker = [node.id, node.getAttribute("class"), node.getAttribute("data-testid"),
+      node.getAttribute("data-automation-id"), node.getAttribute("aria-label")].filter(Boolean).join(" ");
+    if (EDUCATION_CONTEXT_RE.test(foldText(marker))) return true;
+  }
+  return false;
+}
+
+// A key that is not allowed is passed over, and matching goes on with the next alias or rule.
+function allowsKey(key, el) {
+  const education = Object.hasOwn(EDUCATION_PROPERTIES, key);
+  if (key !== "birthDate" && !education) return true;
+  if (["email", "url"].includes(el.type)) return false;
+  const text = foldText(hints(el).join(" "));
+  if (key === "birthDate") return !BIRTH_PLACE_RE.test(text);
+  if (CONTACT_RE.test(text)) return false;
+  if (key === "educationInstitution") return !SCHOOL_PLACE_RE.test(text);
+  if (key === "educationStart" || key === "educationEnd") return !NOT_STUDY_DATE_RE.test(text) && inEducationContext(el);
+  return true;
+}
 
 function matchKey(el, fields = []) {
   const parts = hints(el).map(normalizeHint).filter(Boolean);
@@ -139,7 +195,7 @@ function matchKey(el, fields = []) {
     { key: field.key, alias: field.key },
     ...(field.aliases || []).map((alias) => ({ key: field.key, alias })),
   ]).map((item) => ({ ...item, normalized: normalizeHint(item.alias) }))
-    .filter((item) => item.normalized)
+    .filter((item) => item.normalized && allowsKey(item.key, el))
     .sort((a, b) => b.normalized.length - a.normalized.length);
 
   // Prefer exact name/id/label matches before checking for aliases within longer hints.
@@ -151,7 +207,7 @@ function matchKey(el, fields = []) {
   }
 
   for (const rule of RULES) {
-    if (hints(el).some((part) => fitsKey(rule.key, part) && rule.re.test(part))) return rule.key;
+    if (hints(el).some((part) => fitsKey(rule.key, part) && rule.re.test(part)) && allowsKey(rule.key, el)) return rule.key;
   }
   return null;
 }
@@ -268,8 +324,8 @@ function formatBrazilNational(national) {
 // Wording near a phone field that says the number must already carry the country code ("+55", "DDI", "international format"...).
 const INTERNATIONAL_PHONE_CUE_RE = /\+\s*\d|\bddi\b|country\s*code|c[oó]digo\s*(do\s*)?pa[ií]s|internacional|international|e\.?\s?164|com\s+(o\s+)?(ddi|c[oó]digo)|with\s+(the\s+)?(country|calling)/i;
 
-// Text around the field (not its name or id, which are too noisy) used to spot that cue.
-function phoneCueText(el) {
+// Text around the field (not its name or id, which are too noisy), used to spot that cue and date patterns.
+function fieldCueText(el) {
   const parts = [el.placeholder, el.getAttribute("aria-label"), el.getAttribute("aria-description"), el.title, el.getAttribute("pattern")];
   if (el.labels) parts.push(...[...el.labels].map((l) => l.innerText));
   const described = el.getAttribute("aria-describedby");
@@ -319,6 +375,169 @@ function isPlaceholderValue(text, key) {
   const compact = String(text || "").replace(/[\s_()\-.]/g, "");
   if (!compact.replace(/\+/g, "")) return true;
   return key === "phone" && /^\+?\d{1,3}$/.test(compact);
+}
+
+// ---- Dates (birthday, education start and end) -------------------------------------------
+const MONTH_NAMES = {
+  en: ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
+  pt: ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"],
+};
+const pageLanguage = () => (/^en/i.test(document.documentElement.lang || "") ? "en" : "pt");
+
+// 0-11 for "March", "mar" or "03 - Março"; -1 when the text is not a month name.
+function monthIndex(text) {
+  const word = foldText(text).replace(/\b\d+\b/g, "").trim();
+  if (word.length < 3) return -1;
+  for (const names of Object.values(MONTH_NAMES)) {
+    const index = names.map(foldText).findIndex((name) => word === name || word === name.slice(0, 3));
+    if (index >= 0) return index;
+  }
+  return -1;
+}
+
+// Saved dates are "YYYY-MM-DD" (birthday) or "YYYY-MM" (education).
+function isoParts(value) {
+  const match = /^(\d{4})-(\d{2})(?:-(\d{2}))?$/.exec(String(value || ""));
+  return match ? { year: match[1], month: match[2], day: match[3] || "" } : null;
+}
+
+const DATE_PATTERN_RE = /(?<![a-z])(dd|mm|yyyy|aaaa|yy|aa)\s*([/.-])\s*(dd|mm|yyyy|aaaa|yy|aa)(?:\s*\2\s*(dd|mm|yyyy|aaaa|yy|aa))?(?![a-z])/i;
+
+// Which piece of a date this control takes: "day", "month", "year" or "full"; "unknown" when it cannot be told.
+function datePart(el) {
+  const auto = /bday-(day|month|year)/.exec(el.getAttribute("autocomplete") || "");
+  if (auto) return auto[1];
+  if (el.type === "date" || el.type === "month") return "full";
+  if (el instanceof HTMLSelectElement) {
+    const labels = [...el.options].map((option) => (option.label || option.textContent || "").trim()).filter(Boolean);
+    if (labels.filter((label) => monthIndex(label) >= 0).length >= 12) return "month";
+    const years = labels.filter((label) => /^(19|20)\d\d$/.test(label)).length;
+    if (years >= 3 && years >= labels.length - 2) return "year";
+    const numbers = labels.filter((label) => /^\d{1,2}$/.test(label)).length;
+    if (numbers >= 28 && numbers <= 31) return "day";
+    if (numbers === 12) return "month";
+  }
+  // Only the field's own wording counts: a shared legend such as "Date of birth" says nothing about the piece.
+  const own = [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"),
+    ...[...(el.labels || [])].map((label) => label.innerText),
+    hasLinkedLabel(el) ? "" : nearbyLabel(el)?.innerText].filter(Boolean);
+  if (own.some((text) => DATE_PATTERN_RE.test(text))) return "full";
+  const words = foldText(own.map((text) => String(text).replace(/([a-z])([A-Z])/g, "$1 $2")).join(" "))
+    // A two-character box named "birthDay" holds the day; elsewhere the two words mean the whole birthday.
+    .replace(/\bbirth day\b/g, el.maxLength === 2 ? "birth day" : "birthday");
+  const found = [["day", /\b(day|dia|dd)\b/], ["month", /\b(month|mes|mm)\b/], ["year", /\b(year|ano|yyyy|aaaa)\b/]]
+    .filter(([, re]) => re.test(words)).map(([part]) => part);
+  if (found.length === 1) return found[0];
+  if (!found.length && el.maxLength === 4) return "year";
+  if (!found.length && el.maxLength === 2) return "unknown";
+  return "full";
+}
+
+// What to write for a saved date: the format the field asks for, otherwise the page language decides.
+function dateValueFor(el, value, part) {
+  const date = isoParts(value);
+  if (!date) return String(value);
+  const { year, month, day } = date;
+  if (part === "day" || part === "month" || part === "year") return date[part];
+  if (el.type === "date") return `${year}-${month}-${day || "01"}`;
+  if (el.type === "month") return `${year}-${month}`;
+  const pattern = DATE_PATTERN_RE.exec(`${el.getAttribute("placeholder") || ""} ${fieldCueText(el)}`);
+  if (pattern) {
+    const [, first, separator, second, third] = pattern;
+    return [first, second, third].filter(Boolean).map((token) => {
+      const kind = token.toLowerCase();
+      if (kind === "dd") return day || "01";
+      if (kind === "mm") return month;
+      return kind.length === 4 ? year : year.slice(2);
+    }).join(separator);
+  }
+  if (!day) return `${month}/${year}`;
+  return /^en(-us)?$/i.test(document.documentElement.lang || "") ? `${month}/${day}/${year}` : `${day}/${month}/${year}`;
+}
+
+// ---- Picking an option (selects, radio buttons and suggestion lists) ---------------------
+// Checked in order: "incompleto" contains "completo", and a "currently on hold" course is on hold.
+const STUDY_STATES = [
+  ["incomplete", /\bincomplet/],
+  ["paused", /trancad|on hold|paused|interrompid|suspended/],
+  ["in_progress", /cursando|em andamento|\bem curso\b|in progress|currently|\benrolled\b|ongoing|studying|\battending\b/],
+  ["completed", /\b(concluid[oa]|complet[oa]|completed?|graduated|formad[oa]|finished)\b/],
+];
+const ACCEPTED_STATES = {
+  in_progress: ["in_progress", "incomplete"], completed: ["completed"], paused: ["paused", "incomplete"],
+};
+const STATUS_TEXT = {
+  en: { in_progress: "In progress", completed: "Completed", paused: "On hold" },
+  pt: { in_progress: "Cursando", completed: "Concluído", paused: "Trancado" },
+};
+// Also checked in order: "pós-graduação" contains "graduação".
+const DEGREE_LEVELS = [
+  ["highSchool", /high school|ensino medio|secondary|segundo grau/],
+  ["postgraduate", /\bmba\b|pos graduacao|especializacao|post ?graduat/],
+  ["master", /master|mestrado/],
+  ["doctorate", /doctor|doutorado|\bph ?d\b/],
+  ["technologist", /tecnolog|technolog|associate/],
+  ["licentiate", /licenciatura/],
+  ["bachelor", /bachelor|bacharel|graduacao|undergraduate|superior|higher education/],
+];
+const classify = (table, text) => table.find(([, re]) => re.test(foldText(text)))?.[0] || "";
+
+function pickStatus(options, status) {
+  for (const state of ACCEPTED_STATES[status] || []) {
+    const found = options.find((option) => classify(STUDY_STATES, option.label) === state);
+    if (found) return found;
+  }
+  return null;
+}
+
+// "options" is a list of { item, label, value, texts }. Returns the matching item, or undefined.
+function pickOption(key, wanted, { part, entry } = {}, options = []) {
+  const matchesText = (option) => option.texts.some((text) => optionMatches(text, wanted));
+
+  if (DATE_KEYS.has(key) && ["day", "month", "year"].includes(part)) {
+    const date = isoParts(wanted);
+    if (!date?.[part]) return undefined;
+    const number = Number(date[part]);
+    const isNumber = (text) => /^\s*\d+\s*$/.test(text || "") && Number(text) === number;
+    // Names and visible numbers come before values: some month lists use the values 0-11.
+    return ((part === "month" && options.find((option) => monthIndex(option.label) === number - 1))
+      || options.find((option) => isNumber(option.label))
+      || options.find((option) => isNumber(option.value)))?.item;
+  }
+
+  if (key === "educationSemester") {
+    const number = (text) => Number(/\d+/.exec(text || "")?.[0] ?? NaN);
+    return options.find((option) => number(option.label || option.value) === number(wanted))?.item;
+  }
+
+  if (key === "educationStatus") return (pickStatus(options, wanted) || options.find(matchesText))?.item;
+
+  if (key === "educationDegree") {
+    const level = classify(DEGREE_LEVELS, wanted);
+    if (!level) return options.find(matchesText)?.item;
+    let candidates = options.filter((option) => classify(DEGREE_LEVELS, option.label) === level);
+    // Brazilian "Escolaridade" lists often have only "Ensino superior" for every undergraduate degree.
+    if (!candidates.length && ["technologist", "licentiate"].includes(level)) {
+      candidates = options.filter((option) => classify(DEGREE_LEVELS, option.label) === "bachelor"
+        && !/bacharel|bachelor/.test(foldText(option.label)));
+    }
+    if (!candidates.length) return options.find(matchesText)?.item;
+    candidates.sort((a, b) => Number(matchesText(b)) - Number(matchesText(a)));
+    // Never pick "completed" for a course still in progress, or the other way around.
+    return (pickStatus(candidates, entry?.status)
+      || candidates.find((option) => !classify(STUDY_STATES, option.label)))?.item;
+  }
+
+  return options.find(matchesText)?.item;
+}
+
+// What to type into a text field or suggestion list.
+function textValueFor(el, { key, value, part }, autocomplete) {
+  if (key === "educationStatus") return STATUS_TEXT[pageLanguage()][value] || value;
+  if (!DATE_KEYS.has(key)) return value;
+  const month = isoParts(value)?.month;
+  if (part === "month" && autocomplete && month) return MONTH_NAMES[pageLanguage()][Number(month) - 1];
+  return dateValueFor(el, value, part);
 }
 
 // ---- Custom dropdown helper (react-dropdown-select and similar) -------------------------
@@ -382,6 +601,9 @@ function attachResume({ base64, mimeType = "application/pdf", fileName = "resume
 
 async function fill(profile, fields = [], options = {}) {
   rootCache = null;
+  const educations = Array.isArray(options.educations) ? options.educations : [];
+  // How many times each education field has appeared so far: the first one takes entry 1, the next one entry 2.
+  const educationSeen = new Map();
   const phoneFormat = ["international", "national"].includes(options.phoneFormat) ? options.phoneFormat : "auto";
   const filled = [];
   const skipped = [];
@@ -395,10 +617,22 @@ async function fill(profile, fields = [], options = {}) {
     const style = getComputedStyle(el);
     return style.display !== "none" && style.visibility !== "hidden";
   };
+  // Call once per field, in page order: education fields are counted as they come.
   const matchProfile = (el) => {
     const key = matchKey(el, fields);
-    const value = key == null ? "" : String(profile[key] ?? "").trim();
-    return key ? { key, value } : null;
+    if (!key) return null;
+    const part = DATE_KEYS.has(key) ? datePart(el) : null;
+    const property = EDUCATION_PROPERTIES[key];
+    if (!property) return { key, part, value: String(profile[key] ?? "").trim() };
+    if (el.getAttribute("aria-hidden") === "true") return null; // helper inputs would count as another section
+    // Split dates: month and year of one section share an entry. Radios are filled in a later pass, so they count apart.
+    const choice = ["radio", "checkbox"].includes(el.type || el.getAttribute("role")) ? "choice" : "";
+    const slot = `${key}:${part || ""}:${choice}`;
+    const index = educationSeen.get(slot) || 0;
+    educationSeen.set(slot, index + 1);
+    const entry = educations[index];
+    const finished = property === "semester" && entry?.status === "completed";
+    return { key, part, entry, value: finished ? "" : String(entry?.[property] ?? "").trim() };
   };
   const phoneWidget = ".PhoneInput, .react-tel-input, .iti"; // calling code + number in one widget: the phone field handles both
   const wantedCode = String(profile.phoneCountryCode || "").replace(/\D/g, "");
@@ -417,6 +651,7 @@ async function fill(profile, fields = [], options = {}) {
     if (el instanceof HTMLSelectElement) return Boolean(el.value);
     if (el.matches("input, textarea") || el.isContentEditable) {
       const text = String(el.value || el.textContent || "").trim();
+      if (DATE_KEYS.has(key) && !/\d/.test(text)) return false; // empty masks such as __/__/____
       return Boolean(text) && !isPlaceholderValue(text, key);
     }
     return Boolean(el.getAttribute("aria-valuetext") || el.getAttribute("data-value"));
@@ -436,13 +671,15 @@ async function fill(profile, fields = [], options = {}) {
       skipped.push({ label: describe(el, match.key), reason: "already filled" });
       continue;
     }
+    if (match.part === "unknown") {
+      skipped.push({ label: describe(el, match.key), reason: "unclear which part of the date goes here" });
+      continue;
+    }
     if (el instanceof HTMLSelectElement) {
-      const wanted = normalizeHint(match.value);
-      const option = [...el.options].find((item) => {
-        const label = normalizeHint(item.label || item.textContent || "");
-        const value = normalizeHint(item.value);
-        return optionMatches(label, wanted) || optionMatches(value, wanted);
-      });
+      const option = pickOption(match.key, match.value, match, [...el.options].map((item) => {
+        const label = item.label || item.textContent || "";
+        return { item, label, value: item.value, texts: [label, item.value] };
+      }));
       if (!option || option.disabled || !option.value) {
         skipped.push({ label: describe(el, match.key), reason: "no matching option" });
         continue;
@@ -460,7 +697,7 @@ async function fill(profile, fields = [], options = {}) {
       }
       const phone = hasSeparateCode && parts && !el.closest(phoneWidget)
         ? (parts.cc === "55" || !parts.cc ? formatBrazilNational(parts.national) : parts.national)
-        : phoneValueFor(el, match.value, profile.phoneCountryCode, phoneFormat, phoneCueText(el));
+        : phoneValueFor(el, match.value, profile.phoneCountryCode, phoneFormat, fieldCueText(el));
       setValue(el, phone);
       written.push({ el, value: phone, label: describe(el, match.key) });
     } else {
@@ -472,10 +709,11 @@ async function fill(profile, fields = [], options = {}) {
         el.click();
         await sleep(150);
       }
-      setValue(el, match.value, { keepFocus: Boolean(autocomplete) });
+      const text = textValueFor(el, match, Boolean(autocomplete));
+      if (!text) continue;
+      setValue(el, text, { keepFocus: Boolean(autocomplete) });
       // Custom autocomplete widgets often publish a matching option after typing.
       if (autocomplete) {
-        const target = normalizeHint(match.value);
         const optionSelector = "[role='option'], [role='radio'], [role='menuitem'], li[aria-selected]";
         const findOption = () => {
           rootCache = null;
@@ -483,8 +721,13 @@ async function fill(profile, fields = [], options = {}) {
           const local = el.closest("[role='combobox'], [role='listbox'], .select, [class*='select']");
           const scope = ids.map(byId).find(Boolean) || local || el.closest("form") || el.parentElement;
           const options = [...(scope.matches?.(optionSelector) ? [scope] : []), ...scope.querySelectorAll(optionSelector)];
-          return options.find((item) => item.getClientRects().length && optionMatches(
-            [item.innerText, item.textContent, item.getAttribute("aria-label")].filter(Boolean).join(" "), target));
+          return pickOption(match.key, match.value, match, options.filter((item) => item.getClientRects().length)
+            .map((item) => ({
+              item,
+              label: item.innerText || item.getAttribute("aria-label") || "",
+              value: item.getAttribute("data-value") || "",
+              texts: [[item.innerText, item.textContent, item.getAttribute("aria-label")].filter(Boolean).join(" ")],
+            })));
         };
         await sleep(180);
         const option = await waitFor(findOption, 1500);
@@ -497,7 +740,7 @@ async function fill(profile, fields = [], options = {}) {
           continue;
         }
       } else if (el.matches("input, textarea")) {
-        written.push({ el, value: match.value, label: describe(el, match.key) });
+        written.push({ el, value: text, label: describe(el, match.key) });
       }
     }
     filled.push(describe(el, match.key));
@@ -523,13 +766,11 @@ async function fill(profile, fields = [], options = {}) {
     }
     const match = matchProfile(first);
     if (!match?.value) continue;
-    const wanted = normalizeHint(match.value);
-    const choice = group.find((el) => {
+    const choice = pickOption(match.key, match.value, match, group.map((el) => {
       const label = (el.id ? byId(el.id)?.labels?.[0]?.innerText : "")
         || el.closest("label")?.innerText || el.getAttribute("aria-label") || el.innerText || "";
-      const option = normalizeHint([label, el.value].filter(Boolean).join(" "));
-      return optionMatches(option, wanted);
-    });
+      return { item: el, label, value: el.value || "", texts: [[label, el.value].filter(Boolean).join(" ")] };
+    }));
     if (!choice) {
       skipped.push({ label: question || first.name || match.key, reason: "no matching choice" });
       continue;
@@ -568,10 +809,18 @@ async function fill(profile, fields = [], options = {}) {
     }
   }
 
+  // Only school and course fields tell how many education sections the page has.
+  const sections = Math.max(0, ...[...educationSeen]
+    .filter(([slot]) => /^education(Institution|Course):/.test(slot)).map(([, count]) => count));
+  const note = sections && educations.length > sections
+    ? `Education: ${sections} of ${educations.length} entries fit this page — add a section and fill again.`
+    : "";
+
   console.log(`[Odradek Autofill] filled ${filled.length} control(s); ${skipped.length} left unchanged`);
   return {
     filled,
     skipped,
+    note,
     resumeInputs: findResumeInputs().length,
     pageLang: document.documentElement.lang || "",
   };
@@ -726,7 +975,9 @@ globalThis.__odradekFill = async (message = {}) => {
   // Tiny embedded frames are trackers or widgets, not application forms: never hand them personal data.
   if (window !== window.top && (window.innerWidth < 200 || window.innerHeight < 100)) return null;
   try {
-    const result = await fill(message.profile || {}, message.fields || [], { phoneFormat: message.phoneFormat });
+    const result = await fill(message.profile || {}, message.fields || [], {
+      phoneFormat: message.phoneFormat, educations: message.educations,
+    });
     return { ...result, host: location.hostname };
   } catch (error) {
     return { filled: [], skipped: [{ label: "page", reason: error.message || "fill failed" }], resumeInputs: 0, host: location.hostname };

@@ -19,6 +19,15 @@ globalThis.OdradekFill = (() => {
     { key: "linkedin", label: "LinkedIn URL", aliases: ["linkedin", "linkedin url", "linkedin_url", "linkedin profile"] },
     { key: "github", label: "GitHub URL", aliases: ["github", "github url", "github_url", "github profile"] },
     { key: "website", label: "Website / portfolio", aliases: ["website", "portfolio", "personal site", "homepage", "website url"] },
+    { key: "birthDate", label: "Date of birth", aliases: ["date of birth", "birth date", "birthdate", "birthday", "dob", "bday", "data de nascimento", "data nascimento", "nascimento", "data de aniversário", "data de aniversario"] },
+    // Education matchers have no value of their own: each reads one property of the saved education entries.
+    { key: "educationInstitution", label: "Institution", source: "education", aliases: ["institution", "university", "university name", "school", "school name", "college", "universidade", "faculdade", "instituição", "instituicao", "instituição de ensino", "instituicao de ensino"] },
+    { key: "educationCourse", label: "Course / field of study", source: "education", aliases: ["course", "course name", "field of study", "major", "college major", "discipline", "area of study", "curso", "nome do curso", "área de formação", "area de formacao"] },
+    { key: "educationDegree", label: "Degree level", source: "education", aliases: ["degree", "university degree", "degree level", "education level", "level of education", "escolaridade", "grau de escolaridade", "nível de escolaridade", "nivel de escolaridade", "nível de formação", "nivel de formacao"] },
+    { key: "educationSemester", label: "Current semester", source: "education", aliases: ["semester", "current semester", "semestre", "semestre atual", "período atual", "periodo atual"] },
+    { key: "educationStatus", label: "Course status", source: "education", aliases: ["education status", "course status", "degree status", "enrollment status", "situação do curso", "situacao do curso", "status do curso", "situação acadêmica", "situacao academica"] },
+    { key: "educationStart", label: "Education start date", source: "education", aliases: ["start date", "start month", "start year", "data de início", "data de inicio", "ano de início", "ano de inicio", "mês de início", "mes de inicio"] },
+    { key: "educationEnd", label: "Education end / graduation date", source: "education", aliases: ["end date", "end month", "end year", "graduation date", "graduation month", "graduation year", "expected graduation", "data de conclusão", "data de conclusao", "ano de conclusão", "ano de conclusao", "mês de conclusão", "mes de conclusao", "previsão de formatura", "previsao de formatura", "previsão de conclusão", "previsao de conclusao"] },
   ];
   const WILDCARD_PREFIX = "*.";
   const HEALTH_TIMEOUT_MS = 12000;
@@ -53,6 +62,15 @@ globalThis.OdradekFill = (() => {
     if (formats[origin]) return formats[origin];
     const covering = entries.find((entry) => formats[entry] && entryCovers(entry, origin));
     return covering ? formats[covering] : "auto";
+  }
+
+  // Studies in progress come first, then the most recently finished: the order application forms expect.
+  // Entries with nothing typed in them are dropped.
+  function sortEducations(entries = []) {
+    const used = ["institution", "course", "degree", "semester", "start", "end"];
+    const rank = (entry) => (entry.status === "in_progress" ? 0 : 1);
+    return entries.filter((entry) => used.some((property) => entry[property]))
+      .sort((a, b) => rank(a) - rank(b) || String(b.end || "").localeCompare(String(a.end || "")));
   }
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -148,7 +166,7 @@ globalThis.OdradekFill = (() => {
 
   // Fill every frame of the tab with the saved profile, then attach the resume to the first frame that asks for one.
   async function fillTab(tabId, { ready = waitForPanel } = {}) {
-    const stored = await chrome.storage.local.get(["profile", "fields", "whitelist", "phoneFormats", "backendUrl", "backendToken", "resumeLanguage"]);
+    const stored = await chrome.storage.local.get(["profile", "educations", "fields", "whitelist", "phoneFormats", "backendUrl", "backendToken", "resumeLanguage"]);
     const profile = stored.profile || {};
     const tab = await chrome.tabs.get(tabId);
     let origin = "";
@@ -159,7 +177,7 @@ globalThis.OdradekFill = (() => {
     const injected = await chrome.scripting.executeScript({
       target,
       func: (message) => globalThis.__odradekFill?.(message),
-      args: [{ profile, fields: fieldDefinitionsFrom(stored.fields || []), phoneFormat: phoneFormatFor(origin, stored.whitelist || [], stored.phoneFormats || {}) }],
+      args: [{ profile, educations: stored.educations || [], fields: fieldDefinitionsFrom(stored.fields || []), phoneFormat: phoneFormatFor(origin, stored.whitelist || [], stored.phoneFormats || {}) }],
     });
     const frames = injected.filter((item) => item.result).map((item) => ({ frameId: item.frameId, ...item.result }))
       .sort((a, b) => a.frameId - b.frameId);
@@ -169,7 +187,8 @@ globalThis.OdradekFill = (() => {
     const skipped = frames.flatMap((frame) => frame.skipped || []);
     // Name the embedded sites that received data, so it never happens unnoticed.
     const embedded = [...new Set(frames.filter((frame) => frame.frameId !== 0 && frame.filled?.length).map((frame) => frame.host).filter(Boolean))];
-    const frameNote = embedded.length ? ` Includes embedded form(s) from ${embedded.join(", ")}.` : "";
+    const notes = [...new Set(frames.map((frame) => frame.note).filter(Boolean))].map((note) => ` ${note}`).join("");
+    const frameNote = `${embedded.length ? ` Includes embedded form(s) from ${embedded.join(", ")}.` : ""}${notes}`;
 
     const resumeFrame = frames.find((frame) => frame.resumeInputs > 0);
     const resumeNote = resumeFrame
@@ -180,5 +199,5 @@ globalThis.OdradekFill = (() => {
     return { filled, skipped, frameNote, resumeNote };
   }
 
-  return { DEFAULT_FIELDS, WILDCARD_PREFIX, fieldDefinitionsFrom, isWildcardEntry, entryCovers, phoneFormatFor, fillTab, waitForPanel };
+  return { DEFAULT_FIELDS, WILDCARD_PREFIX, fieldDefinitionsFrom, sortEducations, isWildcardEntry, entryCovers, phoneFormatFor, fillTab, waitForPanel };
 })();
