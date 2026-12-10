@@ -158,7 +158,9 @@ public class LinkedInImportTests
     public async Task Triage_runs_only_with_auto_apply_on()
     {
         using var t = new TempDb();
-        var http = new RouteHandler().On("GET", "jobPosting/", Guest);
+        var http = new RouteHandler()
+            .On("GET", "jobPosting/4000000030", Guest)
+            .On("GET", "jobPosting/4000000031", Guest.Replace("</div>", " Outra vaga.</div>")); // outro texto: não é a mesma vaga repostada
         var calls = 0;
         string Evaluate() { calls++; return "1 vaga(s) enfileirada(s)"; }
 

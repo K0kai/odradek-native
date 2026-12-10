@@ -31,14 +31,14 @@ internal static class Guides
             "Para a triagem por IA e a coleta no LinkedIn, cada passo depende do anterior. Siga nesta ordem.",
             [
                 new("Crie a chave de IA", "Sem ela o app não analisa currículos, não gera filtros e não faz a triagem. Escolha um provedor: Gemini ou OpenAI.") { Next = Gemini },
-                new("Envie o seu currículo", "Em Currículos, clique em “Enviar currículo” e espere a análise terminar (acompanhe em Filas). Preencha também a cidade e o país em Configurações › Perfil."),
+                new("Envie o seu currículo", "Em Currículos, clique em “Enviar currículo” e espere a análise terminar (acompanhe em Atividade). Preencha também a cidade e o país em Configurações › Perfil."),
                 new("Se quiser, envie documentos de apoio", "Também em Currículos: relatórios de impacto, histórico de projetos ou avaliações completam o que não coube no currículo. A IA guarda só um resumo de fatos conferidos no texto. A triagem avisa quando um requisito só é atendido por eles, porque o recrutador não os vê. Tire antes o que for confidencial."),
                 new("Gere o filtro principal", "Em Configurações › Busca, use “Gerar com IA” no Filtro principal.") { Next = Filters },
                 new("Configure o Apify (para o LinkedIn)", "É o serviço que faz as buscas no LinkedIn e no Indeed.") { Next = Apify },
                 new("Inicie a coleta", "Clique em “Iniciar coleta”, no menu lateral. O andamento aparece em Logs."),
             ])
         {
-            Warnings = ["Quer só experimentar a coleta? Remotive e RemoteOK já vêm marcados em “Onde buscar” e não pedem chave."],
+            Warnings = ["Quer só experimentar a coleta? Remotive e RemoteOK já vêm marcados em “Onde buscar” e não pedem chave; Himalayas, Jobicy, We Work Remotely, Working Nomads, Arbeitnow e Hacker News também não, é só marcá-los."],
         },
 
         new(Gemini, "Chave do Gemini",
@@ -59,7 +59,7 @@ internal static class Guides
             Troubleshooting =
             [
                 ("Erro com HTTP 400 ou 403 e “API key not valid” ou “permission”", "A chave está errada, bloqueada ou sem permissão. Crie outra e cole de novo. Com a chave recusada, o app não passa para os modelos reserva."),
-                ("“IA indisponível: nenhum modelo respondeu” com HTTP 429", "O limite foi atingido. Espere ele renovar ou configure o TokenHarbor como último recurso."),
+                ("“IA indisponível: nenhum modelo respondeu” com HTTP 429", "O limite foi atingido. Espere ele renovar ou ligue provedores gratuitos de reserva em Configurações › Contas e chaves (Mistral, NVIDIA, Groq, OpenRouter, TokenHarbor)."),
                 ("“Configure a chave da API de IA…”", "Não há chave salva para o provedor escolhido. Confira o campo “Provedor” e salve a chave."),
             ],
         },
@@ -79,7 +79,7 @@ internal static class Guides
             Warnings =
             [
                 "Cada análise, filtro, triagem e resposta do assistente consome crédito. O crédito comprado vence e não é reembolsável.",
-                "Com a OpenAI não há um segundo modelo reserva: quando ela falha por limite ou instabilidade, a única alternativa é o TokenHarbor.",
+                "Com a OpenAI não há um segundo modelo reserva: quando ela falha por limite ou instabilidade, as únicas alternativas são os provedores gratuitos de reserva (Configurações › Contas e chaves).",
             ],
             Troubleshooting =
             [
@@ -102,7 +102,7 @@ internal static class Guides
                     Link = ("Ver os modelos do TokenHarbor", "https://tokenharbor.ai/models"),
                     Copy = ("Copiar os modelos padrão", "deepseek-v4.1-flash:free, mimo-v2.6-flash:free"),
                 },
-                new("Acompanhe a cota", "Em Uso e cotas aparecem o quanto da cota gratuita já foi usado e quando ela renova. O período é de 7 dias, contados a partir do primeiro uso."),
+                new("Acompanhe a cota", "Em Atividade › Uso e cotas aparecem o quanto da cota gratuita já foi usado e quando ela renova. O período é de 7 dias, contados a partir do primeiro uso."),
             ])
         {
             Warnings =
@@ -111,8 +111,8 @@ internal static class Guides
             ],
             Troubleshooting =
             [
-                ("Uso e cotas mostra “Modelos desativados no plano.”", "Ative os modelos gratuitos no painel do TokenHarbor."),
-                ("Uso e cotas mostra “Falha ao consultar o TokenHarbor”", "Confira a chave e a sua conexão."),
+                ("Atividade › Uso e cotas mostra “Modelos desativados no plano.”", "Ative os modelos gratuitos no painel do TokenHarbor."),
+                ("Atividade › Uso e cotas mostra “Falha ao consultar o TokenHarbor”", "Confira a chave e a sua conexão."),
                 ("O erro continua mostrando o Gemini ou a OpenAI", "É esperado quando o TokenHarbor também falha ou quando o problema é a chave principal. Corrija a chave principal primeiro."),
             ],
         },
@@ -126,8 +126,9 @@ internal static class Guides
                 new("Cole no app", "Em Configurações › Contas e chaves › Apify e Adzuna, cole em “Apify token” e clique em “Salvar”. As chaves da Adzuna são opcionais e só valem para a fonte Adzuna."),
                 new("Ligue a fonte", "Em Configurações › Busca › Fontes de vagas, marque “Apify (LinkedIn e Indeed)”. Ela não vem marcada. Essa opção liga todos os actors ativos; para desligar um só, ponha \"enabled\": false nele, em “Actors do Apify (JSON)”."),
                 new("Defina o teto de gasto", "“Limite mensal do Apify (USD)” começa em 5. O valor é comparado com o gasto do ciclo da sua conta inteira, não só o do Odradek. Ao chegar nele, o app para de iniciar buscas; com 0, não usa o Apify. A busca que já está rodando pode passar um pouco do teto."),
+                new("O limite de vagas vale só para o Apify", "“Vagas por busca (padrão)” e o limite de vagas por coleta (o parâmetro max_apply da API local) contam apenas as vagas vindas do Apify, a única fonte com cota mensal. As outras fontes não são limitadas, e a triagem avalia todas as vagas novas da coleta."),
                 new("Prepare a busca", "O LinkedIn precisa do filtro principal. Preencha também a cidade em Configurações › Perfil: sem ela, a busca de vagas presenciais e híbridas na sua cidade é pulada.") { Next = Filters },
-                new("Colete e confira", "Clique em “Iniciar coleta”. Veja o andamento em Logs e o gasto do ciclo em Uso e cotas."),
+                new("Colete e confira", "Clique em “Iniciar coleta”. Veja o andamento em Atividade › Logs e o gasto do ciclo em Atividade › Uso e cotas."),
             ])
         {
             Warnings =
@@ -160,7 +161,7 @@ internal static class Guides
         {
             Troubleshooting =
             [
-                ("“Analise um currículo antes de gerar o filtro…”", "Envie o currículo em Currículos. Se já enviou, espere a análise terminar em Filas."),
+                ("“Analise um currículo antes de gerar o filtro…”", "Envie o currículo em Currículos. Se já enviou, espere a análise terminar em Atividade."),
                 ("“Configure a chave da API de IA para gerar o filtro…”", "Salve a chave do provedor escolhido em Contas e chaves."),
                 ("“A IA não retornou uma frase com evidência válida no currículo”", "Gere de novo. Se repetir, veja em Logs por que as frases foram descartadas e confira se o currículo descreve os seus cargos."),
             ],
@@ -169,18 +170,18 @@ internal static class Guides
         new(Actors, "Actors do Apify (avançado)",
             "A lista em Configurações › Busca › Avançado › “Actors do Apify (JSON)” diz quais actors rodam e o que cada um recebe. O padrão já funciona: só mexa para ajustar quantidades, desligar um actor ou adicionar outro.",
             [
-                new("Os dois que vêm prontos", "LinkedIn Jobs (curious_coder~linkedin-jobs-scraper) e Indeed (misceres~indeed-scraper). Copie o padrão para voltar a ele quando quiser: cole no campo, no lugar do texto atual, e salve.")
+                new("Os que vêm prontos", "LinkedIn Jobs (curious_coder~linkedin-jobs-scraper), Indeed (misceres~indeed-scraper) e quatro sites do Brasil pelo viralanalyzer~brazil-jobs-scraper: InfoJobs, Vagas.com, Gupy e APInfo, um actor por site (“sources”), cada um com a sua quantidade. O LinkedIn desse actor fica de fora, porque o actor do LinkedIn já o coleta. Copie o padrão para voltar a ele quando quiser: cole no campo, no lugar do texto atual, e salve.")
                     { Copy = ("Copiar a lista padrão", ApifyActors.DefaultsJson()) },
-                new("Campos de cada actor", "“id”: dono~nome (dono/nome também vale).\n“label”: o nome que aparece nos Logs.\n“enabled”: false desliga sem apagar.\n“count”: vagas desse actor por coleta, de 1 a 100. Sem ele, vale “Vagas por busca (padrão)”.\n“input_mode”: linkedin_search ou custom.\n“input_template”: só no modo custom."),
+                new("Campos de cada actor", "“id”: dono~nome (dono/nome também vale).\n“label”: o nome que aparece nos Logs.\n“enabled”: false desliga sem apagar.\n“count”: vagas desse actor por coleta, de 1 a 100. Sem ele, vale “Vagas por busca (padrão)”. Cada entrada da lista tem a sua, mesmo repetindo o id.\n“input_mode”: linkedin_search ou custom.\n“input_template”: só no modo custom."),
                 new("Modo linkedin_search", "O app monta os endereços de busca a partir dos filtros e os envia em “urls”. Use só com actors que aceitam endereços de busca do LinkedIn nesse formato."),
-                new("Modo custom", "Você escreve a entrada do actor em “input_template”, e o app troca os marcadores abaixo:\n{{keyword}} e {{location}}: o cargo e o local da execução.\n{{country_code}}: o país em duas letras (BR, US…).\n{{count_number}}: a quantidade como número; precisa ser o valor inteiro do campo.\n{{count}}: a quantidade como texto.\n{{keywords}} e {{locations}}: até 3 itens dos campos “Palavras-chave” e “Locais extras”, separados por vírgula.\n{{max_age_days}}: a idade máxima em dias."),
+                new("Modo custom", "Você escreve a entrada do actor em “input_template”, e o app troca os marcadores abaixo:\n{{keyword}} e {{location}}: o cargo e o local da execução.\n{{country_code}}: o país em duas letras (BR, US…).\n{{city}} e {{work_modality}}: para actors com cidade e modelo de trabalho em campos separados. Local remote dá cidade vazia e \"remote\"; outro local é a cidade, com \"all\". O país inteiro só é buscado quando não há local remoto nem cidade, porque conteria as outras buscas.\n{{count_number}}: a quantidade como número; precisa ser o valor inteiro do campo.\n{{count}}: a quantidade como texto.\n{{keywords}} e {{locations}}: até 3 itens dos campos “Palavras-chave” e “Locais extras”, separados por vírgula.\n{{max_age_days}}: a idade máxima em dias."),
                 new("Quantas vezes um actor custom roda", "Se o modelo usa {{keyword}} ou {{location}}, há uma execução para cada cargo em cada local, no máximo 6, e o “count” é dividido entre elas. Sem esses marcadores, ele roda uma vez. Os cargos vêm dos filtros (sem filtro, de “Palavras-chave”). São até 3 locais, nesta ordem: “Locais extras dos actors personalizados”, remote, país e cidade."),
                 new("Adicionar um actor", "Escolha um na Apify Store e veja o preço. Na aba Input, mude para JSON para ver os nomes exatos dos campos. Copie o modelo abaixo para a lista (separando os actors por vírgula) e ajuste o id e os nomes dos campos.")
                 {
                     Link = ("Abrir a Apify Store", "https://apify.com/store"),
                     Copy = ("Copiar um modelo de actor", "{\"id\": \"dono~nome-do-actor\", \"label\": \"Meu actor\", \"enabled\": true, \"input_mode\": \"custom\", \"count\": 5, \"input_template\": {\"position\": \"{{keyword}}\", \"location\": \"{{location}}\", \"maxItems\": \"{{count_number}}\"}}"),
                 },
-                new("Teste com pouco", "Comece com um “count” baixo, salve, inicie a coleta e confira em Logs se vieram vagas úteis e, em Uso e cotas, quanto custou. Um actor que devolve os dados num formato que o app não reconhece pode cobrar e não gerar nenhuma vaga."),
+                new("Teste com pouco", "Comece com um “count” baixo, salve, inicie a coleta e confira em Atividade › Logs se vieram vagas úteis e, em Atividade › Uso e cotas, quanto custou. Um actor que devolve os dados num formato que o app não reconhece pode cobrar e não gerar nenhuma vaga."),
             ])
         {
             Troubleshooting =

@@ -36,6 +36,7 @@ public partial class MainWindow
         ("light", "Claro", Avalonia.Styling.ThemeVariant.Light),
         ("dark", "Escuro", Avalonia.Styling.ThemeVariant.Dark),
         ("dracula", "Dracula", Palette.Dracula),
+        ("midnight", "Midnight", Palette.Midnight),
     ];
 
     /// <summary>Seletor de tema na lateral; a escolha fica em <c>ui_theme</c> (tabela settings). <c>ODRADEK_THEME</c> (testes) tem prioridade.</summary>
@@ -92,7 +93,7 @@ public partial class MainWindow
     private static IBrush Veil(string key, double opacity) =>
         Palette.Brush(key) is ISolidColorBrush solid ? new SolidColorBrush(solid.Color, opacity) : Palette.Brush(key);
 
-    /// <summary>Ctrl+1…9 e Ctrl+0 abrem a tela do menu (na ordem), F5 relê a tela atual, Ctrl+F vai para a busca das vagas.</summary>
+    /// <summary>Ctrl+1…9 e Ctrl+0 abrem a tela do menu (na ordem), F5 relê a tela atual, Ctrl+F vai para a busca das vagas. Em Vagas, com uma vaga aberta: O abre, C marca candidatada, S salva, I (ou Delete) ignora, R volta para revisão.</summary>
     private void OnShortcut(object? sender, KeyEventArgs e)
     {
         if (e.KeyModifiers == KeyModifiers.Control && e.Key is >= Key.D0 and <= Key.D9)
@@ -101,9 +102,16 @@ public partial class MainWindow
             if (index < Pages.Length) { NavList.SelectedIndex = index; e.Handled = true; }
         }
         else if (e.KeyModifiers == KeyModifiers.None && e.Key == Key.F5) { Navigate(_page); e.Handled = true; }
+        else if (e.KeyModifiers == KeyModifiers.None && _page == Page.Jobs && _detailJob is { } job && TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement() is not (TextBox or ComboBox or CalendarDatePicker))
+        {
+            // Triagem pelo teclado: o detalhe é da vaga selecionada (setas sobem e descem a lista) e, ao decidir, a seguinte já vem aberta.
+            string? status = e.Key switch { Key.I or Key.Delete => "ignored", Key.S => "saved", Key.C => "applied", Key.R => "worth", _ => null };
+            if (e.Key == Key.O) { Format.OpenInBrowser(job.Url); e.Handled = true; }
+            else if (status is not null && status != job.Status) { _ = SetJobStatusAsync(job, status); e.Handled = true; }
+        }
         else if (e.KeyModifiers == KeyModifiers.Control && e.Key == Key.F)
         {
-            if (_page is not (Page.Jobs or Page.Triage)) NavList.SelectedIndex = Array.FindIndex(Pages, p => p.Page == Page.Jobs); // a busca vive nas telas de vagas
+            if (_page != Page.Jobs) NavList.SelectedIndex = Array.FindIndex(Pages, p => p.Page == Page.Jobs); // a busca vive nas telas de vagas
             SearchBox.Focus();
             e.Handled = true;
         }

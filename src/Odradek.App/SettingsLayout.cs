@@ -3,7 +3,7 @@ using Odradek.Core;
 namespace Odradek.App;
 
 /// <summary>Como um valor é mostrado: texto, ligado/desligado, segredo (só "configurada") ou opção de lista.</summary>
-public enum FieldKind { Text, Toggle, Secret, Select, Filter, Sources }
+public enum FieldKind { Text, Toggle, Secret, Select, Filter, Sources, Providers }
 
 public sealed record SettingField(string Key, string Label, FieldKind Kind = FieldKind.Text, string Secret = "", (string Value, string Label)[]? Options = null, string Help = "");
 
@@ -34,7 +34,7 @@ public static class SettingsLayout
                 [new("linkedin_secondary_filter_json", "", FieldKind.Filter), new("secondary_area_hint", "Dica da área para a IA")]) { Guide = Guides.Filters },
             new("Fontes de vagas", "",
                 [new("sources", "Onde buscar", FieldKind.Sources), new("apify_monthly_credit_limit_usd", "Limite mensal do Apify (USD)"),
-                 new("keywords", "Palavras-chave"), new("adzuna_countries", "Países do Adzuna")]),
+                 new("keywords", "Palavras-chave"), new("title_blocklist", "Ignorar vagas cujo título contém (sem gastar IA)"), new("adzuna_countries", "Países do Adzuna")]),
             new("Alcance", "",
                 [new("linkedin_max_age_days", "Idade máxima das vagas do LinkedIn (dias)"), new("linkedin_preferred_countries", "Países preferidos (até 5)"),
                  new("geo_eligibility_enabled", "Respeitar elegibilidade geográfica", FieldKind.Toggle,
@@ -47,18 +47,45 @@ public static class SettingsLayout
             new("Avançado", "",
                 [new("locations", "Locais extras dos actors personalizados"),
                  new("linkedin_main_share", "Fatia do filtro principal (%)", Help: "Quanto da busca no LinkedIn vai para o filtro principal (50 a 95). O resto vai para o secundário."),
-                 new("apify_job_count", "Vagas por busca (padrão)"), new("apify_actors_json", "Actors do Apify (JSON)"),
+                 new("apify_job_count", "Vagas por busca (padrão)", Help: "Vale só para os actors do Apify (LinkedIn e Indeed), a única fonte com cota mensal paga. Remotive, RemoteOK, Adzuna, Himalayas, Jobicy, We Work Remotely, Working Nomads, Arbeitnow e Hacker News trazem tudo o que o feed oferece, sem esse limite."), new("apify_actors_json", "Actors do Apify (JSON)"),
                  new("linkedin_filter_prompt", "Instruções da IA — filtro principal"), new("transferable_prompt", "Instruções da IA — filtro secundário")]) { Guide = Guides.Actors },
         ]),
         new("Triagem",
         [
             new("Decisão da IA", "",
                 [new("auto_apply", "Triar vagas novas automaticamente após cada coleta", FieldKind.Toggle),
-                 new("minimum_match_score", "Score mínimo — área principal (%)"), new("transferable_minimum_score", "Score mínimo — área secundária (%)"),
+                 new("auto_cover_letter", "Gerar a carta ao aprovar (uma chamada de IA a mais por vaga)", FieldKind.Toggle),
+                 new("minimum_match_score", "Nota mínima — área principal (%)"), new("transferable_minimum_score", "Nota mínima — área secundária (%)"),
                  new("job_selection_optimism", "Tolerância da seleção (0 rígido a 100 flexível)")]),
             new("Avançado", "",
                 [new("job_selection_prompt", "Instruções da seleção"), new("queue_max_workers", "Triagens simultâneas"),
+                 new("triage_reserve_final_below", "Descarte de reserva é definitivo abaixo da nota",
+                     Help: "Um descarte feito por modelo de reserva espera o provedor principal confirmar. Abaixo desta nota (padrão 40) ele já vale: confirmar um 12 só gastaria cota. 0 deixa todos esperando."),
+                 new("ai_shadow_providers", "Medir provedores de reserva em segundo plano (ids)",
+                     Help: "Ex.: codex, openrouter. Nas horas ociosas, cada provedor listado avalia vagas que o principal já decidiu, e só a decisão é gravada para comparar (nada muda nas vagas). Serve para ajustar a nota de corte de cada reserva. O resultado aparece em Atividade › Logs a cada 10 vagas. Vazio desliga."),
+                 new("ai_shadow_daily_limit", "Vagas medidas por dia, por provedor", Help: "Protege a cota gratuita do provedor medido (padrão 20)."),
                  new("queue_max_attempts", "Tentativas por vaga"), new("queue_ttl_hours", "Validade na fila (horas)", Help: "Um item que ficar esperando além desse prazo expira e é marcado como falha.")]),
+            new("Candidatura automática",
+                "Cada vaga que vai para “Para revisar” é aberta num navegador em segundo plano e preenchida só com os seus dados e respostas. O andamento fica em Candidaturas.",
+                [new("auto_apply_browser", "Candidatar-se automaticamente às vagas aprovadas", FieldKind.Toggle,
+                     Help: "Usa o Edge (ou o navegador escolhido abaixo) com um perfil só do Odradek, fora da tela. Logins vêm do seu navegador pela extensão; captcha ou travamento voltam para você, no seu navegador padrão."),
+                 new("apply_confirm_submit", "Pedir minha aprovação antes de enviar", FieldKind.Toggle,
+                     Help: "Ligado: a candidatura para no botão de envio e mostra o que foi preenchido e uma captura da página. Desligue quando confiar no resultado."),
+                 new("apply_accept_consent", "Marcar consentimentos padrão de privacidade", FieldKind.Toggle,
+                     Help: "Ligado: o Assistente responde as perguntas de consentimento (política de privacidade, termos, LGPD) e marca as caixas padrão. Desligado: elas viram uma pergunta para você (e a resposta fica salva)."),
+                 new("apply_captcha_ai", "Tentar resolver captchas com a IA", FieldKind.Toggle,
+                     Help: "Usa o modelo configurado (Gemini ou OpenAI) e, se ele falhar, os provedores de reserva que aceitarem imagem (Configurações › Contas e chaves). A IA vê o captcha e clica ou digita, no máximo 2 tentativas por candidatura. Costuma passar caixas \"não sou um robô\" e texto distorcido; grades de imagens às vezes; quebra-cabeças quase nunca. Resolver captcha automaticamente viola os termos de muitos sites e pode marcar a sua conta (LinkedIn, Indeed). O que a IA não resolver continua voltando para você."),
+                 new("apply_rescue_ai", "Resgate com a IA quando a candidatura travar", FieldKind.Toggle,
+                     Help: "Quando a página para de avançar, a IA olha a captura da tela e tenta destravar com uma ação por vez (clicar, rolar, apertar uma tecla, escolher na lista aberta), no máximo 12 ações e 2 resgates por candidatura. Ela só digita ou escolhe valores do seu perfil ou respostas que você já deu; o que não souber vira pergunta para você, e o envio continua passando pela sua aprovação. Gasta mais chamadas de IA, mas só nas candidaturas que travariam."),
+                 new("apply_recipes", "Aprender com as candidaturas (receitas)", FieldKind.Toggle,
+                     Help: "Anota, por site e por campo, o que funcionou nas candidaturas que chegaram à aprovação ou ao envio (nunca o valor digitado nem o envio). Uma receita só conta depois de 2 vagas diferentes. O resto só é comparado com o que a IA decide, no log de cada candidatura (\"Receitas (sombra)\"). A única coisa executada por receita é o clique de navegação numa página de vaga (\"Candidatar-se\"), sem chamar a IA; se a página não mudar, a IA decide o passo e a receita perde confiança (3 falhas a desligam)."),
+                 new("apply_daily_cap", "Limite diário de candidaturas"),
+                 new("apply_daily_cap_linkedin", "Limite diário no LinkedIn", Help: "O LinkedIn e o Indeed restringem contas que se candidatam rápido demais; mantenha baixo."),
+                 new("apply_daily_cap_indeed", "Limite diário no Indeed"),
+                 new("apply_min_gap_minutes", "Intervalo mínimo entre candidaturas (min)"),
+                 new("apply_browser_headless", "Sem janela (headless)", FieldKind.Toggle,
+                     Help: "Alguns sites bloqueiam navegadores sem janela. Desligado, a janela fica fora da tela e nunca aparece."),
+                 new("apply_browser_path", "Navegador da automação (caminho do .exe)", Help: "Vazio = Microsoft Edge. Ex.: C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")]),
         ]),
         new("Perfil",
         [
@@ -88,8 +115,15 @@ public static class SettingsLayout
         [
             new("Inteligência artificial", "",
                 [new("ai_provider", "Provedor", FieldKind.Select, Options: [("gemini", "Gemini"), ("openai", "OpenAI")]),
-                 new("ai_model", "Modelo"), new("api_key", "Chave da IA", FieldKind.Secret, Secret: "@provider")]) { Guide = AiGuide },
-            new("TokenHarbor", "Último recurso: usado só quando todos os modelos do provedor acima falham.",
+                 new("ai_model", "Modelo"), new("api_key", "Chave da IA", FieldKind.Secret, Secret: "@provider"),
+                 new("ai_primary_decisions", "Usar na triagem e no resgate", FieldKind.Toggle,
+                     Help: "A triagem decide quais vagas valem a pena e o resgate destrava candidaturas. Valem já na próxima chamada, sem reiniciar."),
+                 new("ai_primary_general", "Usar nas demais funções", FieldKind.Toggle,
+                     Help: "Assistente, cartas, filtros, análise de currículo e preenchimento de formulários. Desligue para guardar a cota deste provedor para a triagem.")]) { Guide = AiGuide },
+            new("Provedores gratuitos de reserva",
+                "Quando o provedor acima falha ou chega ao limite, o app tenta estes, de cima para baixo. Cada um tem duas caixas: triagem e resgate, e demais funções. Ele pula sozinho o que não cabe no limite gratuito de cada um (por minuto, por dia e tamanho do pedido) e mostra o uso de cada um em Uso e cotas. Cada um só entra com a chave salva. Planos gratuitos podem usar o que você envia para treinar modelos, e isso inclui trechos do currículo e das respostas de formulário.",
+                [new("ai_providers_json", "", FieldKind.Providers)]),
+            new("TokenHarbor", "Chave e modelos do TokenHarbor, que também entra na lista de reserva acima.",
                 [new("tokenharbor_api_key", "Chave do TokenHarbor", FieldKind.Secret, Secret: "tokenharbor"),
                  new("tokenharbor_fallback_models", "Modelos (em ordem)")]) { Guide = Guides.TokenHarbor },
             new("Apify e Adzuna", "",
@@ -117,7 +151,7 @@ public static class SettingsLayout
 
     public static readonly HashSet<string> MultiLine =
     [
-        "keywords", "locations", "apify_actors_json", "linkedin_filter_prompt", "transferable_prompt", "job_selection_prompt",
+        "keywords", "title_blocklist", "locations", "apify_actors_json", "linkedin_filter_prompt", "transferable_prompt", "job_selection_prompt",
         "candidate_facts_pt", "candidate_facts_en", "candidate_diversity_note",
     ];
 
@@ -128,7 +162,9 @@ public static class SettingsLayout
     };
 
     public static readonly (string Id, string Label)[] SourceOptions =
-        [("apify", "Apify (LinkedIn e Indeed)"), ("remotive", "Remotive"), ("remoteok", "RemoteOK"), ("adzuna", "Adzuna")];
+        [("apify", "Apify (LinkedIn e Indeed)"), ("remotive", "Remotive"), ("remoteok", "RemoteOK"), ("adzuna", "Adzuna"),
+         ("himalayas", "Himalayas"), ("jobicy", "Jobicy"), ("weworkremotely", "We Work Remotely"), ("workingnomads", "Working Nomads"),
+         ("arbeitnow", "Arbeitnow"), ("hn_hiring", "Hacker News: Who is hiring?")];
 
     /// <summary>Quanto dos requisitos obrigatórios a vaga precisa cobrir para a tolerância dada (curva por trechos de <c>Settings.tsx</c>).</summary>
     public static int Coverage(int value)
@@ -139,7 +175,8 @@ public static class SettingsLayout
         return curve[^1].Y;
     }
 
-    private static readonly string[] SourceLabels = ["apify=Apify (LinkedIn e Indeed)", "remotive=Remotive", "remoteok=RemoteOK", "adzuna=Adzuna"];
+    private static readonly string[] SourceLabels = ["apify=Apify (LinkedIn e Indeed)", "remotive=Remotive", "remoteok=RemoteOK", "adzuna=Adzuna",
+        "himalayas=Himalayas", "jobicy=Jobicy", "weworkremotely=We Work Remotely", "workingnomads=Working Nomads", "arbeitnow=Arbeitnow", "hn_hiring=Hacker News: Who is hiring?"];
 
     /// <summary>Nome e palavras-chave do filtro gerado; se o JSON não for lido, só o tamanho.</summary>
     private static string FilterSummary(string raw)
@@ -183,6 +220,8 @@ public static class SettingsLayout
                 return ids.Count == 0 ? "—" : string.Join(", ", ids.Select(id => SourceLabels.FirstOrDefault(l => l.StartsWith(id + "=", StringComparison.Ordinal))?.Split('=')[1] ?? id));
             case FieldKind.Filter:
                 return raw.Trim().Length == 0 ? "não gerado" : FilterSummary(raw);
+            case FieldKind.Providers:
+                return "";
             default:
                 if (raw.Length == 0) return "—";
                 return raw.Length > 240 ? Text.Take(raw, 240) + $"… ({raw.Length} caracteres)" : raw;

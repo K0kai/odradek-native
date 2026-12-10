@@ -150,13 +150,14 @@ public sealed partial class JobCollector
         var keywordTerms = LinkedInSearch.Terms(cfg.GetValueOrDefault("keywords"));
         var sources = (cfg.GetValueOrDefault("sources") ?? "").Split(',').Select(s => s.Trim().ToLowerInvariant()).Where(s => s.Length > 0).ToList();
         var found = 0;
-        var limitReached = false;
+        var apifyFound = 0;
+        var apifyLimitReached = false;
         var errors = new List<string>();
         var maxApply = _maxApply;
         SetProgress("Buscando vagas…", 0);
         foreach (var source in sources)
         {
-            if (stop.IsCancellationRequested || limitReached) break;
+            if (stop.IsCancellationRequested) break;
             if (!_providers.TryGetValue(source, out var provider))
             {
                 errors.Add($"Fonte desconhecida: {source}");
@@ -164,6 +165,8 @@ public sealed partial class JobCollector
             }
             SetProgress($"Aguardando vagas de {source}… {found} vaga(s) nova(s) salva(s) nesta execução.", found);
             _log.Add("info", "collector", $"Consultando fonte {source}…");
+            // O limite por execução vale só para o Apify, a única fonte com cota mensal paga; as demais trazem tudo.
+            var capped = source == "apify" ? maxApply : null;
             try
             {
                 var received = 0;
@@ -171,14 +174,15 @@ public sealed partial class JobCollector
                 {
                     received++;
                     if (stop.IsCancellationRequested) break;
-                    if (maxApply is { } cap && found >= cap) { limitReached = true; break; }
+                    if (capped is { } cap && apifyFound >= cap) { apifyLimitReached = true; break; }
                     if (!MatchesPreferences(job, keywordTerms)) continue;
                     if (job.Url.Length == 0 || job.Title.Length == 0) continue;
                     if (JobStore.Insert(_db, job) is not { } id) continue;
                     found++;
+                    if (source == "apify") apifyFound++;
                     _db.Bus.Publish(new JobsChanged([id]));
                     SetProgress($"Consultando {source}… {found} vaga(s) nova(s) salva(s) nesta execução.", found);
-                    if (maxApply is { } limit && found >= limit) { limitReached = true; break; }
+                    if (capped is { } limit && apifyFound >= limit) { apifyLimitReached = true; break; }
                 }
                 _log.Add("info", "collector", $"{source}: {received} anúncio(s) recebidos antes dos filtros.");
             }
@@ -193,13 +197,13 @@ public sealed partial class JobCollector
         {
             SetProgress($"Triagem/candidatura automática… {found} vaga(s) nova(s).", found);
             _log.Add("info", "auto-apply", "Iniciando triagem/candidatura automática do ciclo.");
-            applyNote = _evaluateNew(maxApply);
+            applyNote = _evaluateNew(null); // o limite é só do Apify; toda vaga nova do ciclo entra na triagem
             _log.Add("info", "auto-apply", applyNote.Length > 0 ? applyNote : "Batch concluído sem mensagens.");
         }
         else if (!stop.IsCancellationRequested) _log.Add("info", "auto-apply", "auto_apply desligado; triagem automática ignorada neste ciclo.");
         var finished = Clock.NowIso();
         var message = $"Busca concluída: {found} vaga(s) nova(s)."
-            + (limitReached ? $" Limite de {maxApply} atingido; coleta encerrada." : "")
+            + (apifyLimitReached ? $" Limite de {maxApply} vaga(s) do Apify atingido; Apify encerrado." : "")
             + (errors.Count > 0 ? " Avisos: " + string.Join("; ", errors) : "");
         if (applyNote.Length > 0) message += $" Auto-apply: {applyNote}";
         _log.Add(errors.Count == 0 ? "success" : "warning", "collector", message);

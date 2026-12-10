@@ -77,7 +77,7 @@ public sealed partial class QpidApi(Database db, JobCollector collector, Func<Ht
         return ApiResult.Ok(new JsonObject { ["items"] = new JsonArray(rows.ToArray<JsonNode?>()) });
     }
 
-    /// <summary>Inicia ou para a coleta. No <c>start</c> o corpo opcional pode trazer <c>max_apply</c> (inteiro de 1 a 500).</summary>
+    /// <summary>Inicia ou para a coleta. No <c>start</c> o corpo opcional pode trazer <c>max_apply</c> (inteiro de 1 a 500): o máximo de vagas novas do Apify por execução; as outras fontes não são limitadas.</summary>
     public ApiResult CollectorAction(string action, string? rawBody)
     {
         int? maxApply = null;

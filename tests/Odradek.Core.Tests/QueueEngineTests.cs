@@ -54,6 +54,94 @@ public class QueueEngineTests
     }
 
     [Fact]
+    public async Task Stopping_the_queue_returns_the_running_item_to_pending_and_resume_runs_it()
+    {
+        using var t = new TempDb();
+        var calls = 0;
+        using var engine = new QueueEngine(t.Db, Handlers(async (_, ct) =>
+        {
+            if (Interlocked.Increment(ref calls) == 1) await Task.Delay(Timeout.Infinite, ct); // a primeira fica "pensando" até ser parada
+            return "ok";
+        }));
+        engine.Start();
+        var running = Enqueue(t, jobId: 1);
+        await WaitFor(() => Volatile.Read(ref calls) == 1);
+
+        var actions = new QueueActions(t.Db);
+        actions.Pause();
+        await WaitFor(() => Status(t, running) == "pending");
+        var waiting = Enqueue(t, jobId: 2);
+        using (var connection = t.Db.Open()) connection.Execute("UPDATE queue_jobs SET expires_at='2000-01-01T00:00:00' WHERE id=@waiting", new { waiting });
+        await Task.Delay(300);
+        Assert.Equal(("pending", "pending"), (Status(t, running), Status(t, waiting)));
+        Assert.Equal(1, calls); // parada: nada começa
+
+        actions.Resume(); // o tempo parado não conta na validade
+        await WaitFor(() => Status(t, running) == "succeeded" && Status(t, waiting) == "succeeded");
+        Assert.Equal(1, t.Scalar<int>("SELECT attempts FROM queue_jobs WHERE id=@running", new { running }));
+    }
+
+    [Fact]
+    public async Task Resuming_one_item_runs_only_it_and_expires_nothing_while_the_queue_stays_stopped()
+    {
+        using var t = new TempDb();
+        using var engine = new QueueEngine(t.Db, Handlers((_, _) => Task.FromResult("ok")));
+        var actions = new QueueActions(t.Db);
+        actions.Pause();
+        engine.Start();
+        var (waiting, chosen) = (Enqueue(t, jobId: 1), Enqueue(t, jobId: 2));
+        using (var connection = t.Db.Open()) connection.Execute("UPDATE queue_jobs SET expires_at='2000-01-01T00:00:00'");
+
+        Assert.True(actions.ResumeOne(chosen));
+        await WaitFor(() => Status(t, chosen) == "succeeded");
+        await Task.Delay(300);
+        Assert.Equal("pending", Status(t, waiting));
+        Assert.False(actions.ResumeOne(chosen)); // já terminou
+        Assert.False(QueueRuntime.IsReleased(t.Db, chosen));
+    }
+
+    [Fact]
+    public async Task Stopping_one_item_holds_it_while_the_others_run_until_it_is_resumed()
+    {
+        using var t = new TempDb();
+        var calls = 0;
+        using var engine = new QueueEngine(t.Db, Handlers(async (job, ct) =>
+        {
+            if (job.Payload["job_id"]!.GetValue<long>() == 1 && Interlocked.Increment(ref calls) == 1) await Task.Delay(Timeout.Infinite, ct);
+            return "ok";
+        }));
+        var actions = new QueueActions(t.Db);
+        engine.Start();
+        var running = Enqueue(t, jobId: 1);
+        await WaitFor(() => Volatile.Read(ref calls) == 1);
+        Assert.True(actions.StopOne(running));
+        await WaitFor(() => Status(t, running) == "pending" && !QueueRuntime.IsRunning(t.Db, running));
+
+        var other = Enqueue(t, jobId: 2);
+        await WaitFor(() => Status(t, other) == "succeeded");
+        Assert.Equal("pending", Status(t, running));
+        Assert.True(QueuePause.IsHeld(t.Scalar<string>("SELECT next_run_at FROM queue_jobs WHERE id=@running", new { running })));
+
+        Assert.True(actions.ResumeOne(running));
+        await WaitFor(() => Status(t, running) == "succeeded");
+    }
+
+    [Fact]
+    public void Bulk_cancel_takes_only_the_marked_situations_and_kind()
+    {
+        using var t = new TempDb();
+        var actions = new QueueActions(t.Db);
+        var (pending, stopped, resume) = (Enqueue(t, jobId: 1), Enqueue(t, jobId: 2), Enqueue(t, "resume_analysis", 3));
+        Assert.True(actions.StopOne(stopped));
+        Assert.Equal((1, 1), (actions.CancelCounts("job_apply")["pending"], actions.CancelCounts("job_apply")["stopped"]));
+
+        Assert.Equal(1, actions.CancelMany(["pending"], "job_apply"));
+        Assert.Equal(("cancelled", "pending", "pending"), (Status(t, pending), Status(t, stopped), Status(t, resume)));
+        Assert.Equal(2, actions.CancelMany(QueueActions.CancelOptions.Select(o => o.Key).ToArray()));
+        Assert.Equal(("cancelled", "cancelled"), (Status(t, stopped), Status(t, resume)));
+    }
+
+    [Fact]
     public async Task Ai_outage_goes_to_retry_wait_with_backoff_and_pauses_the_kind_but_not_others()
     {
         using var t = new TempDb();
@@ -75,6 +163,57 @@ public class QueueEngineTests
         Assert.True(secondRan);
         await Task.Delay(300);
         Assert.Equal("pending", Status(t, sameKind));
+    }
+
+    [Fact]
+    public async Task An_item_that_only_waits_for_the_primary_provider_does_not_pause_the_other_jobs_of_its_kind()
+    {
+        using var t = new TempDb();
+        var ran = new List<long>();
+        using var engine = new QueueEngine(t.Db, Handlers((job, _) =>
+        {
+            var id = job.Payload["job_id"]!.GetValue<long>();
+            lock (ran) ran.Add(id);
+            if (id == 1) throw new AiUnavailableException("Descarte provisório de openrouter: aguardando o gemini confirmar.") { PausesQueue = false };
+            return Task.FromResult("ok");
+        }));
+        engine.Start();
+        var waiting = Enqueue(t, "job_apply", 1);
+        await WaitFor(() => Status(t, waiting) == "retry_wait");
+        var fresh = Enqueue(t, "job_apply", 2); // vaga nova do mesmo tipo: ainda tem os modelos de reserva
+        await WaitFor(() => Status(t, fresh) == "succeeded");
+        Assert.Equal("retry_wait", Status(t, waiting));
+    }
+
+    // Confirmação de descarte com o Gemini sem cota até a meia-noite do Pacífico: o item fica guardado até lá, sem gastar tentativa nem expirar,
+    // e não volta a cada poucos minutos ocupando vaga dos outros.
+    [Fact]
+    public async Task An_item_waiting_for_a_provider_out_of_quota_is_parked_until_it_returns_without_spending_attempts()
+    {
+        using var t = new TempDb();
+        using var engine = new QueueEngine(t.Db, Handlers((_, _) =>
+            throw new AiUnavailableException("Aguardando o gemini (sem cota) para confirmar o descarte.") { PausesQueue = false, RetryAfter = TimeSpan.FromHours(2) }));
+        engine.Start();
+        var waiting = Enqueue(t, "job_apply", 1);
+        await WaitFor(() => Status(t, waiting) == "retry_wait");
+        Assert.Equal(0, t.Scalar<long>("SELECT attempts FROM queue_jobs WHERE id=@id", new { id = waiting }));
+        var nextRun = t.Scalar<string>("SELECT next_run_at FROM queue_jobs WHERE id=@id", new { id = waiting });
+        var next = DateTime.Parse(nextRun, null, System.Globalization.DateTimeStyles.AdjustToUniversal) - DateTime.UtcNow;
+        Assert.InRange(next.TotalMinutes, 120, 131); // 2 h mais até 10 min aleatórios
+        Assert.True(string.CompareOrdinal(t.Scalar<string>("SELECT expires_at FROM queue_jobs WHERE id=@id", new { id = waiting }), nextRun) > 0);
+        Assert.Contains("guardado até", t.Scalar<string>("SELECT progress_log FROM queue_jobs WHERE id=@id", new { id = waiting }));
+    }
+
+    [Fact]
+    public async Task A_short_wait_for_the_provider_still_uses_the_normal_retry()
+    {
+        using var t = new TempDb();
+        using var engine = new QueueEngine(t.Db, Handlers((_, _) =>
+            throw new AiUnavailableException("Aguardando o gemini.") { PausesQueue = false, RetryAfter = TimeSpan.FromSeconds(30) }));
+        engine.Start();
+        var waiting = Enqueue(t, "job_apply", 1);
+        await WaitFor(() => Status(t, waiting) == "retry_wait");
+        Assert.Equal(1, t.Scalar<long>("SELECT attempts FROM queue_jobs WHERE id=@id", new { id = waiting }));
     }
 
     [Fact]

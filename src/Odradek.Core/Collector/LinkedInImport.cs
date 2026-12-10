@@ -84,7 +84,7 @@ public static partial class LinkedInImport
     {
         var known = new HashSet<string>(StringComparer.Ordinal);
         using var connection = db.Open();
-        foreach (var (url, sourceId) in connection.Query<(string? Url, string? SourceId)>("SELECT url, source_id FROM jobs WHERE url LIKE '%linkedin.com%'"))
+        foreach (var (url, sourceId) in connection.Query<(string? Url, string? SourceId)>("SELECT url, source_id FROM jobs WHERE url LIKE '%linkedin.com%' UNION ALL SELECT url, source_id FROM job_aliases WHERE url LIKE '%linkedin.com%'"))
         {
             if (WorthReverify.ExtractLinkedInJobId(url) is { } fromUrl) known.Add(fromUrl);
             if (IsValidId(sourceId)) known.Add(sourceId!);
@@ -103,6 +103,7 @@ public static partial class LinkedInImport
     {
         pause ??= RandomPauseAsync;
         var known = KnownIds(db);
+        var blockedTitles = TitleFilter.Terms(new SettingsStore(db).Get(TitleFilter.SettingKey));
         var seen = new HashSet<string>(StringComparer.Ordinal);
         int duplicates = 0, inserted = 0, dropped = 0, failed = 0, pending = 0;
         var inserts = new List<long>();
@@ -123,6 +124,7 @@ public static partial class LinkedInImport
         {
             if (title.Length == 0) { Done(card, ImportResult.Failed, "a página veio sem o título da vaga"); return; }
             if (RegionFilter.ExcludedReason(location, title, Text.CleanJobHtml(description)) is { Length: > 0 } excluded) { Done(card, ImportResult.Dropped, excluded, title: title); return; }
+            if (TitleFilter.BlockedTerm(title, blockedTitles) is { Length: > 0 } blockedTitle) { Done(card, ImportResult.Dropped, $"título bloqueado: {blockedTitle}", title: title); return; }
             var job = new CollectedJob(Source, card.Id, title, company, location, description, $"https://www.linkedin.com/jobs/view/{card.Id}/", posted, FilterId);
             if (JobStore.Insert(db, job) is { } id) { inserts.Add(id); Done(card, ImportResult.Inserted, jobId: id, title: title); }
             else Done(card, ImportResult.Duplicate, title: title);

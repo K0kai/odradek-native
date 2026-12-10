@@ -7,7 +7,7 @@ using Odradek.Core.Data;
 namespace Odradek.Core.Collector;
 
 /// <summary>Fontes de vagas (<c>app.py:758-830, 2027-2137</c>). Cada fonte devolve as vagas no formato comum; as do Apify chegam lote a lote.</summary>
-public sealed class JobSources(Database db, ApifyClient client, Func<string, string>? secret = null, Func<double, Task>? refreshApifyQuota = null,
+public sealed partial class JobSources(Database db, ApifyClient client, Func<string, string>? secret = null, Func<double, Task>? refreshApifyQuota = null,
     ApifyClient.Options? apifyOptions = null)
 {
     public delegate IAsyncEnumerable<CollectedJob> Provider(CancellationToken stop);
@@ -20,6 +20,8 @@ public sealed class JobSources(Database db, ApifyClient client, Func<string, str
     public IReadOnlyDictionary<string, Provider> Providers() => new Dictionary<string, Provider>
     {
         ["remotive"] = Remotive, ["remoteok"] = RemoteOk, ["adzuna"] = Adzuna, ["apify"] = Apify,
+        ["himalayas"] = Himalayas, ["jobicy"] = Jobicy, ["weworkremotely"] = WeWorkRemotely, ["workingnomads"] = WorkingNomads,
+        ["arbeitnow"] = Arbeitnow, ["hn_hiring"] = HackerNewsHiring,
     };
 
     private static string Str(JsonObject item, string key, string fallback = "") =>
@@ -106,7 +108,8 @@ public sealed class JobSources(Database db, ApifyClient client, Func<string, str
         if (used >= limit)
             throw CollectorException.Value($"Limite mensal de créditos Apify atingido ({ApifyClient.FormatMoney(used, 2)} USD de {ApifyClient.FormatMoney(limit, 2)} USD no ciclo {cycleLabel}).");
 
-        var actors = ApifyActors.Load(cfg).Where(a => a["enabled"] is null || Text.Truthy(a["enabled"])).ToList();
+        // _slot: a posição na lista, para que cada entrada tenha a sua quantidade mesmo com o mesmo id (os sites do Brasil).
+        var actors = ApifyActors.Load(cfg).Select((a, slot) => { a["_slot"] = slot; return a; }).Where(a => a["enabled"] is null || Text.Truthy(a["enabled"])).ToList();
         if (actors.Count == 0) throw CollectorException.Value("Nenhum actor Apify habilitado em apify_actors_json.");
         JsonObject? mainFilter = null, secondaryFilter = null;
         var scope = new List<ScopeItem>();
@@ -154,14 +157,14 @@ public sealed class JobSources(Database db, ApifyClient client, Func<string, str
         var attempted = 0;
         // As buscas do LinkedIn se repetem por janela (24h, 7d, teto) e por lote, cada uma pedindo "count": o total do actor é o seu count,
         // não a soma das execuções. Cada execução pede só o que ainda falta e, esgotado o saldo, as demais nem começam (nada é cobrado).
-        var budget = actors.GroupBy(a => Text.PyStr(a["id"])).ToDictionary(g => g.Key, g => g.Sum(a => ApifyClient.RunLimit(a)));
+        var budget = actors.GroupBy(LinkedInSearch.ActorKey).ToDictionary(g => g.Key, g => g.Sum(a => ApifyClient.RunLimit(a)));
         var spent = new Dictionary<string, int>();
         var exhausted = new HashSet<string>();
         foreach (var plannedRun in planned)
         {
             var (runActor, linkedinFilter, linkedinUrls) = plannedRun;
             if (stop.IsCancellationRequested) break;
-            var actorId = Text.PyStr(runActor["id"]);
+            var actorId = LinkedInSearch.ActorKey(runActor);
             if (budget.TryGetValue(actorId, out var total))
             {
                 var remaining = total - spent.GetValueOrDefault(actorId);
@@ -198,8 +201,8 @@ public sealed class JobSources(Database db, ApifyClient client, Func<string, str
                 if (linkedinFilter is not null)
                 {
                     int dropped;
-                    (batch, dropped) = ApifyItems.DropExcludedRegion(batch);
-                    if (dropped > 0) Log("info", $"{runLabel}: {dropped} vaga(s) da Índia descartada(s) antes de entrar na coleta.");
+                    (batch, dropped) = ApifyItems.DropExcludedRegion(batch, cfg.GetValueOrDefault(TitleFilter.SettingKey));
+                    if (dropped > 0) Log("info", $"{runLabel}: {dropped} vaga(s) da Índia ou de título bloqueado descartada(s) antes de entrar na coleta.");
                     var remoteSearch = Text.Truthy(runActor["_search_remote"]) ? "1" : "";
                     batch = batch.Select(job => job with { FilterId = Text.PyStrRaw(linkedinFilter["id"]), SearchRemote = remoteSearch }).ToList();
                 }

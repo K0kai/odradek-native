@@ -1,0 +1,671 @@
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Playwright;
+using Odradek.Core.Apply;
+
+namespace Odradek.Apply;
+
+/// <summary>
+/// Abre o Edge/Chrome instalado (nada é baixado) com um perfil só das candidaturas, numa janela fora da tela: some como um navegador sem
+/// interface, mas os sites o tratam como um navegador comum. Ela nunca vem para a tela: o que precisa de você (captcha, travamento)
+/// continua no seu navegador padrão, com a extensão e os seus logins.
+/// </summary>
+public sealed class PlaywrightApplyBrowser : IApplyBrowserFactory
+{
+    public async Task<IApplySession> OpenAsync(ApplyBrowserOptions options, CancellationToken ct)
+    {
+        Directory.CreateDirectory(options.ProfileDir);
+        var playwright = await Playwright.CreateAsync();
+        try
+        {
+            var launch = new BrowserTypeLaunchPersistentContextOptions
+            {
+                Headless = options.Headless && !options.Visible,
+                ViewportSize = ViewportSize.NoViewport,
+                IgnoreDefaultArgs = ["--enable-automation"],
+                Args = options.Headless && !options.Visible
+                    ? ["--disable-blink-features=AutomationControlled", "--window-size=1366,900"]
+                    : ["--disable-blink-features=AutomationControlled",
+                       options.Visible ? "--window-position=80,40" : $"--window-position={PlaywrightApplySession.OffScreen},{PlaywrightApplySession.OffScreen}",
+                       "--window-size=1366,900", "--no-first-run", "--no-default-browser-check"],
+                AcceptDownloads = false,
+                Timeout = 60_000,
+            };
+            if (options.ExecutablePath is { Length: > 0 } path && File.Exists(path)) launch.ExecutablePath = path;
+            else launch.Channel = "msedge"; // sempre presente no Windows 11
+            var context = await playwright.Chromium.LaunchPersistentContextAsync(options.ProfileDir, launch);
+            var page = context.Pages.Count > 0 ? context.Pages[0] : await context.NewPageAsync();
+            return new PlaywrightApplySession(playwright, context, page, options.Headless);
+        }
+        catch
+        {
+            playwright.Dispose();
+            throw;
+        }
+    }
+}
+
+internal sealed class PlaywrightApplySession : IApplySession
+{
+    public const int OffScreen = -32000;
+    private const int MinFrameWidth = 200, MinFrameHeight = 100, MinChallengeSize = 30;
+
+    private static readonly string SnapshotScript = Resource("snapshot.js");
+    // O content.js da extensão chama chrome.runtime só no seletor de elementos; aqui ele roda com um "chrome" local de mentira.
+    private static readonly string ContentScript =
+        "(() => { const chrome = { runtime: { onMessage: { addListener() {} }, sendMessage() { return Promise.resolve(); } } };\n" + Resource("content.js") + "\n})();";
+
+    private readonly IPlaywright _playwright;
+    private readonly IBrowserContext _context;
+    private IPage _page;
+    private readonly Dictionary<int, IFrame> _frames = [];
+
+    private readonly bool _headless;
+
+    public PlaywrightApplySession(IPlaywright playwright, IBrowserContext context, IPage page, bool headless)
+    {
+        _headless = headless;
+        _playwright = playwright;
+        _context = context;
+        _page = page;
+        // "Candidatar-se no site da empresa" costuma abrir outra aba: o agente segue a mais nova e, se ela fechar (janela de login
+        // do Google, aba que se fecha sozinha), volta para a anterior que continua aberta.
+        _context.Page += (_, opened) =>
+        {
+            _page = opened;
+            opened.Close += (_, closed) =>
+            {
+                if (ReferenceEquals(_page, closed) && _context.Pages.LastOrDefault(p => !p.IsClosed) is { } previous) _page = previous;
+            };
+        };
+        _context.Close += (_, _) => _closed.TrySetResult();
+    }
+
+    private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static readonly string ChallengeScript = Resource("challenge.js");
+
+    // O que o próprio site lê para saber que o captcha passou: o token preenchido (reCAPTCHA, hCaptcha, Turnstile) ou a caixa do reCAPTCHA marcada.
+    private const string SolvedScript = """
+        () => {
+          const filled = (selector) => [...document.querySelectorAll(selector)].some((el) => String(el.value || "").length > 20);
+          return filled('textarea[name="g-recaptcha-response"]') || filled('textarea[name="h-captcha-response"]')
+            || filled('input[name="cf-turnstile-response"]') || filled('[name$="-captcha-response"]')
+            || document.querySelector('#recaptcha-anchor[aria-checked="true"]') !== null;
+        }
+        """;
+
+    /// <summary>Algum quadro da página tem o captcha resolvido.</summary>
+    private async Task<bool> ChallengeSolvedAsync()
+    {
+        foreach (var frame in _page.Frames)
+        {
+            if (frame.IsDetached) continue;
+            try { if (await frame.EvaluateAsync<bool>(SolvedScript)) return true; }
+            catch (PlaywrightException) { }
+        }
+        return false;
+    }
+    private (IFrame Frame, IElementHandle Element)? _challenge;
+
+    public async Task<ChallengeView?> CaptureChallengeAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        (IFrame Frame, IElementHandle Element, float Area)? best = null;
+        foreach (var frame in _page.Frames)
+        {
+            if (frame == _page.MainFrame || frame.IsDetached || !PageDetectors.IsChallengeFrame(frame.Url)) continue;
+            try
+            {
+                var element = await frame.FrameElementAsync();
+                var box = await element.BoundingBoxAsync();
+                if (box is null || box.Width < MinChallengeSize || box.Height < MinChallengeSize || !await element.IsVisibleAsync()) continue;
+                var area = box.Width * box.Height;
+                if (best is null || area > best.Value.Area) best = (frame, element, area); // o reCAPTCHA de imagens (bframe) é maior que a caixa
+            }
+            catch (PlaywrightException) { }
+        }
+        if (best is not { } chosen || await ChallengeSolvedAsync()) { _challenge = null; return null; }
+        _challenge = (chosen.Frame, chosen.Element);
+        var marks = new List<ChallengeMark>();
+        var instruction = "";
+        try
+        {
+            await chosen.Frame.EvaluateAsync(ChallengeScript);
+            if (JsonNode.Parse(await chosen.Frame.EvaluateAsync<string>("() => JSON.stringify(window.__odrChallenge.mark())")) is JsonObject data)
+            {
+                instruction = Str(data["instruction"]);
+                foreach (var node in data["marks"] as JsonArray ?? [])
+                    if (node is JsonObject m) marks.Add(new ChallengeMark(Str(m["id"]), Str(m["kind"]), Str(m["label"])));
+            }
+        }
+        catch (PlaywrightException) { /* widget fechado (Turnstile): sem marcas, a IA clica por coordenada */ }
+        byte[] png;
+        try { png = await chosen.Element.ScreenshotAsync(new ElementHandleScreenshotOptions { Timeout = 10_000 }); }
+        finally
+        {
+            try { await chosen.Frame.EvaluateAsync("() => window.__odrChallenge && window.__odrChallenge.unmark()"); } catch (PlaywrightException) { }
+        }
+        return new ChallengeView(PageDetectors.HostOf(chosen.Frame.Url), instruction, png, marks);
+    }
+
+    public async Task<ActionOutcome> ChallengeActAsync(ChallengeAction action, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_challenge is not { } challenge) return new ActionOutcome(false, "nenhum captcha capturado");
+        try
+        {
+            var box = await challenge.Element.BoundingBoxAsync();
+            if (box is null) return new ActionOutcome(false, "o captcha sumiu");
+            switch (action.Op)
+            {
+                case "click_point":
+                    await HumanClickAsync(box.X + (float)(action.X / 1000 * box.Width), box.Y + (float)(action.Y / 1000 * box.Height), ct);
+                    break;
+                case "click":
+                case "type":
+                    var target = challenge.Frame.Locator($"[data-odr-mark=\"{action.Mark}\"]").First;
+                    var inner = await target.BoundingBoxAsync(new LocatorBoundingBoxOptions { Timeout = 5000 });
+                    if (inner is null) return new ActionOutcome(false, $"marca {action.Mark} sumiu");
+                    await HumanClickAsync(inner.X + inner.Width / 2, inner.Y + inner.Height / 2, ct);
+                    if (action.Op == "type") await target.PressSequentiallyAsync(action.Text, new LocatorPressSequentiallyOptions { Delay = Random.Shared.Next(60, 140) });
+                    break;
+                default:
+                    return new ActionOutcome(false, $"ação desconhecida {action.Op}");
+            }
+            return new ActionOutcome(true);
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+            return new ActionOutcome(false, Odradek.Core.Text.Take(ex.Message.Split('\n')[0], 200));
+        }
+    }
+
+    /// <summary>Clique com o mouse indo até o ponto (coordenadas da página), não um clique sintético.</summary>
+    private async Task HumanClickAsync(float x, float y, CancellationToken ct)
+    {
+        await _page.Mouse.MoveAsync(x + Random.Shared.Next(-3, 4), y + Random.Shared.Next(-3, 4), new MouseMoveOptions { Steps = Random.Shared.Next(8, 18) });
+        await Task.Delay(Random.Shared.Next(80, 220), ct);
+        await _page.Mouse.ClickAsync(x, y, new MouseClickOptions { Delay = Random.Shared.Next(40, 120) });
+    }
+
+    public async Task<IReadOnlyList<string>> CookieNamesAsync(string domain, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var cookies = await _context.CookiesAsync();
+        return cookies.Where(c => ApplyRuntime.DomainMatches(c.Domain, domain)).Select(c => c.Name).Distinct().ToList();
+    }
+
+    public async Task WaitForCloseAsync(TimeSpan max, CancellationToken ct)
+    {
+        // A janela pode ser fechada pelo X (fecha o contexto) ou ficar só sem abas.
+        var until = DateTime.UtcNow + max;
+        while (DateTime.UtcNow < until && !_closed.Task.IsCompleted && _context.Pages.Any(p => !p.IsClosed))
+            await Task.WhenAny(_closed.Task, Task.Delay(1000, ct));
+        ct.ThrowIfCancellationRequested();
+    }
+
+    public string CurrentUrl => _page.Url;
+
+    private static string Resource(string name)
+    {
+        using var stream = typeof(PlaywrightApplySession).Assembly.GetManifestResourceStream(name) ?? throw new InvalidOperationException($"Recurso {name} ausente");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    public async Task GotoAsync(string url, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_page.IsClosed) _page = _context.Pages.LastOrDefault(p => !p.IsClosed) ?? await _context.NewPageAsync();
+        await _page.GotoAsync(url, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 60_000 });
+    }
+
+    public async Task SettleAsync(TimeSpan max, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        try { await _page.WaitForLoadStateAsync(LoadState.DOMContentLoaded, new PageWaitForLoadStateOptions { Timeout = (float)max.TotalMilliseconds }); } catch (TimeoutException) { }
+        try { await _page.WaitForLoadStateAsync(LoadState.NetworkIdle, new PageWaitForLoadStateOptions { Timeout = (float)Math.Min(max.TotalMilliseconds, 5000) }); } catch (TimeoutException) { }
+        await Task.Delay(600, ct); // formulários montados por script depois do carregamento
+    }
+
+    /// <summary>Quadros que contam: o principal e os embutidos grandes o bastante para um formulário (ou para um desafio, quando <paramref name="minWidth"/> é pequeno).</summary>
+    private async Task<List<(int Index, IFrame Frame)>> FramesAsync(int minWidth, int minHeight)
+    {
+        var list = new List<(int, IFrame)>();
+        var index = 0;
+        foreach (var frame in _page.Frames)
+        {
+            var current = index++;
+            if (frame == _page.MainFrame) { list.Add((current, frame)); continue; }
+            if (frame.IsDetached) continue;
+            try
+            {
+                var element = await frame.FrameElementAsync();
+                var box = await element.BoundingBoxAsync();
+                if (box is not null && box.Width >= minWidth && box.Height >= minHeight && await element.IsVisibleAsync()) list.Add((current, frame));
+            }
+            catch (PlaywrightException) { /* quadro sumiu no meio do caminho */ }
+        }
+        return list;
+    }
+
+    public async Task<PageSnapshot> SnapshotAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_page.IsClosed) _page = _context.Pages.LastOrDefault(p => !p.IsClosed) ?? await _context.NewPageAsync();
+        _frames.Clear();
+        var elements = new List<PageElement>();
+        var text = "";
+        var title = "";
+        var overlay = "";
+        var hasPassword = false;
+        foreach (var (index, frame) in await FramesAsync(MinFrameWidth, MinFrameHeight))
+        {
+            JsonObject? data;
+            try
+            {
+                await frame.EvaluateAsync(SnapshotScript);
+                var json = await frame.EvaluateAsync<string>("(f) => JSON.stringify(window.__odr.snapshot(f))", index);
+                data = JsonNode.Parse(json) as JsonObject;
+            }
+            catch (PlaywrightException) { continue; }
+            if (data is null) continue;
+            _frames[index] = frame;
+            if (frame == _page.MainFrame) { title = Str(data["title"]); text = Str(data["text"]); overlay = Str(data["overlay"]); }
+            else if (Str(data["text"]) is { Length: > 0 } inner) text += $"\n[embedded form {new Uri(frame.Url).Host}]\n{Odradek.Core.Text.Take(inner, 2500)}";
+            hasPassword |= data["hasPassword"] is JsonValue p && p.GetValue<bool>();
+            foreach (var node in data["elements"] as JsonArray ?? [])
+            {
+                if (node is not JsonObject e) continue;
+                elements.Add(new PageElement(
+                    Str(e["id"]), Str(e["kind"]), Str(e["label"]), Str(e["type"]), Bool(e["required"]), Str(e["value"]),
+                    (e["options"] as JsonArray)?.Select(o => Str(o)).Where(o => o.Length > 0).ToList(), ActionValidator.RealError(Str(e["error"]), Str(e["value"])), Bool(e["checked"]), Bool(e["disabled"]),
+                    Bool(e["covered"]), Str(e["placeholder"]), Str(e["prefix"])));
+            }
+        }
+        var challengeFrames = (await FramesAsync(MinChallengeSize, MinChallengeSize)).Select(f => f.Frame.Url).ToList();
+        var solved = challengeFrames.Any(PageDetectors.IsChallengeFrame) && await ChallengeSolvedAsync();
+        return new PageSnapshot(_page.Url, title, text, elements, challengeFrames, hasPassword, solved, overlay);
+    }
+
+    private static string Str(JsonNode? node) => node is JsonValue v && v.TryGetValue<string>(out var s) ? s : node?.ToString() ?? "";
+    private static bool Bool(JsonNode? node) => node is JsonValue v && v.TryGetValue<bool>(out var b) && b;
+
+    public async Task<int> PrefillAsync(JsonObject message, CancellationToken ct)
+    {
+        var total = 0;
+        var payload = message.ToJsonString();
+        foreach (var (_, frame) in await FramesAsync(MinFrameWidth, MinFrameHeight))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                await frame.EvaluateAsync(ContentScript);
+                var json = await frame.EvaluateAsync<string>("async (m) => JSON.stringify(await globalThis.__odradekFill(JSON.parse(m)) || {})", payload);
+                if (JsonNode.Parse(json) is JsonObject result && result["filled"] is JsonArray filled) total += filled.Count;
+            }
+            catch (PlaywrightException) { }
+        }
+        return total;
+    }
+
+    private (IFrame Frame, ILocator Locator)? Locate(string id)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(id, @"^f(\d+)e\d+$");
+        if (!match.Success || !_frames.TryGetValue(int.Parse(match.Groups[1].Value), out var frame)) return null;
+        return (frame, frame.Locator($"[data-odr-id=\"{id}\"]").First);
+    }
+
+    public async Task<ActionOutcome> ExecuteAsync(ApplyAction action, ApplyFiles files, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (action.Op == "wait") { await Task.Delay(2000, ct); return new ActionOutcome(true); }
+        if (Locate(action.Id) is not { } target) return new ActionOutcome(false, "elemento não encontrado");
+        var (frame, locator) = target;
+        try
+        {
+            switch (action.Op)
+            {
+                case "fill":
+                    await locator.ScrollIntoViewIfNeededAsync(new LocatorScrollIntoViewIfNeededOptions { Timeout = 5000 });
+                    await locator.FillAsync(action.Value, new LocatorFillOptions { Timeout = 10_000 });
+                    await locator.DispatchEventAsync("blur");
+                    break;
+                case "choose":
+                    await ChooseAsync(frame, locator, action, ct);
+                    break;
+                case "check":
+                case "uncheck":
+                    try { await locator.SetCheckedAsync(action.Op == "check", new LocatorSetCheckedOptions { Timeout = 6000 }); }
+                    catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+                    {
+                        // Caixa desenhada por CSS (a de verdade fica escondida ou coberta): clica o próprio controle por script, sem esperar o mouse
+                        // chegar, e só se o estado ainda não é o pedido.
+                        var want = action.Op == "check";
+                        await locator.EvaluateAsync("(el, want) => { if (el.checked !== want) el.click(); }", want, new LocatorEvaluateOptions { Timeout = 4000 });
+                        if (await locator.IsCheckedAsync(new LocatorIsCheckedOptions { Timeout = 4000 }) != want) throw;
+                    }
+                    break;
+                case "upload":
+                    var file = action.Value == "cover_letter" ? files.CoverLetterPath : files.ResumePath;
+                    if (file is null || !File.Exists(file)) return new ActionOutcome(false, action.Value == "cover_letter" ? "sem carta para anexar" : "sem currículo cadastrado");
+                    await locator.SetInputFilesAsync(file, new LocatorSetInputFilesOptions { Timeout = 10_000 });
+                    break;
+                case "click":
+                case "submit":
+                    await locator.ScrollIntoViewIfNeededAsync(new LocatorScrollIntoViewIfNeededOptions { Timeout = 5000 });
+                    try { await locator.ClickAsync(new LocatorClickOptions { Timeout = 8000 }); }
+                    catch (TimeoutException) { await locator.EvaluateAsync("(el) => el.click()"); }
+                    break;
+                default:
+                    return new ActionOutcome(false, $"ação desconhecida {action.Op}");
+            }
+            return new ActionOutcome(true);
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+            return new ActionOutcome(false, Odradek.Core.Text.Take(ex.Message.Split('\n')[0], 200));
+        }
+    }
+
+    private async Task ChooseAsync(IFrame frame, ILocator locator, ApplyAction action, CancellationToken ct)
+    {
+        var tag = await locator.EvaluateAsync<string>("(el) => el.dataset.odrGroup ? 'group|radio' : el.tagName.toLowerCase() + '|' + (el.getAttribute('type') || el.getAttribute('role') || '')");
+        if (tag.StartsWith("select|", StringComparison.Ordinal))
+        {
+            var labels = await locator.EvaluateAsync<string[]>("(el) => [...el.options].map((o) => o.text.replace(/\\s+/g, ' ').trim())");
+            var label = ActionValidator.PickOption(labels, action.Value) ?? throw new PlaywrightException($"opção \"{action.Value}\" não está na lista");
+            await locator.SelectOptionAsync(new SelectOptionValue { Label = label }, new LocatorSelectOptionOptions { Timeout = 8000 });
+            return;
+        }
+        if (tag.EndsWith("|radio", StringComparison.Ordinal))
+        {
+            var radioId = "";
+            foreach (var wanted in ActionValidator.Aliases(action.Value))
+                if ((radioId = await frame.EvaluateAsync<string>("([id, wanted]) => window.__odr.radioFor(id, wanted)", new object[] { action.Id, wanted })).Length > 0) break;
+            if (radioId.Length == 0) throw new PlaywrightException($"opção \"{action.Value}\" não encontrada");
+            var radio = frame.Locator($"[data-odr-id=\"{radioId}\"]").First;
+            try { await radio.ClickAsync(new LocatorClickOptions { Timeout = 6000 }); }
+            catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+            {
+                // Botão de rádio desenhado por CSS, com outro elemento por cima: o clique por script chega nele do mesmo jeito.
+                await radio.EvaluateAsync("(el) => el.click()", null, new LocatorEvaluateOptions { Timeout = 4000 });
+            }
+            return;
+        }
+        await ChooseFromListAsync(frame, locator, action, tag.StartsWith("input|", StringComparison.Ordinal), ct);
+    }
+
+    /// <summary>
+    /// Lista personalizada (react-select, Workday, Gupy...): abre, digita cada grafia do valor e clica na opção que corresponde. Sem
+    /// opção correspondente é falha (nada de Enter às cegas), e o que foi digitado sai do campo para não passar por preenchido.
+    /// </summary>
+    private async Task ChooseFromListAsync(IFrame frame, ILocator locator, ApplyAction action, bool typeable, CancellationToken ct)
+    {
+        await locator.ClickAsync(new LocatorClickOptions { Timeout = 6000 });
+        var offered = false;
+        // Campo que não aceita texto, mas cuja lista abre com uma busca própria: digita nela.
+        var search = typeable ? locator : await ListSearchAsync(frame, action.Id, ct);
+        if (search is not null)
+            foreach (var wanted in ActionValidator.Aliases(action.Value))
+            {
+                await search.FillAsync(wanted, new LocatorFillOptions { Timeout = 6000 });
+                await Task.Delay(900, ct);
+                var filtered = await OpenOptionsAsync(frame, action.Id);
+                offered |= filtered.Count > 0;
+                if (await ClickOptionAsync(frame, locator, filtered, wanted)) return;
+            }
+        // A busca do site não achou pelo texto (ou o campo não aceita texto): olha a lista inteira.
+        if (search is not null) await search.FillAsync("", new LocatorFillOptions { Timeout = 6000 });
+        await Task.Delay(700, ct);
+        var all = await OpenOptionsAsync(frame, action.Id);
+        offered |= all.Count > 0;
+        if (await ClickOptionAsync(frame, locator, all, action.Value)) return;
+        // Campo de busca que não mostra lista nenhuma (valor livre): vale só se o site guardar o texto depois do Enter e de sair do campo.
+        if (typeable && !offered)
+        {
+            await locator.FillAsync(action.Value, new LocatorFillOptions { Timeout = 6000 });
+            await locator.PressAsync("Enter");
+            await CloseListAsync(frame, locator, action.Id);
+            if ((await frame.EvaluateAsync<string>("(id) => window.__odr.chosen(id)", action.Id)).Length > 0) return;
+        }
+        if (typeable) await locator.FillAsync("", new LocatorFillOptions { Timeout = 6000 });
+        await CloseListAsync(frame, locator, action.Id);
+        throw new PlaywrightException($"opção \"{action.Value}\" não está na lista");
+    }
+
+    /// <summary>A caixa de busca que a lista aberta trouxe (com o foco), ou <c>null</c>.</summary>
+    private static async Task<ILocator?> ListSearchAsync(IFrame frame, string id, CancellationToken ct)
+    {
+        await Task.Delay(400, ct);
+        try { return (await frame.EvaluateAsync<string>("(id) => window.__odr.listSearch(id)", id)).Length > 0 ? frame.Locator("[data-odr-search=\"1\"]").First : null; }
+        catch (PlaywrightException) { return null; }
+    }
+
+    private async Task<List<(string Id, string Label)>> OpenOptionsAsync(IFrame frame, string id)
+    {
+        var frameIndex = _frames.First(kv => kv.Value == frame).Key;
+        var json = await frame.EvaluateAsync<string>("([f, id]) => JSON.stringify(window.__odr.openOptions(f, id))", new object[] { frameIndex, id });
+        return (JsonNode.Parse(json) as JsonArray ?? []).OfType<JsonObject>().Select(o => (Str(o["id"]), Str(o["label"]))).ToList();
+    }
+
+    private static async Task<bool> ClickOptionAsync(IFrame frame, ILocator locator, List<(string Id, string Label)> options, string wanted)
+    {
+        if (ActionValidator.PickOption(options.Select(o => o.Label).ToList(), wanted) is not { } label) return false;
+        await frame.Locator($"[data-odr-id=\"{options.First(o => o.Label == label).Id}\"]").First.ClickAsync(new LocatorClickOptions { Timeout = 6000 });
+        // O site pode mostrar só um pedaço da opção ("+55"): a opção inteira fica anotada no campo para a próxima leitura.
+        try { await locator.EvaluateAsync("(el, label) => { el.dataset.odrChosen = label; }", label, new LocatorEvaluateOptions { Timeout = 2000 }); }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException) { /* o campo foi trocado depois da escolha */ }
+        return true;
+    }
+
+    /// <summary>Fecha a lista saindo do campo; Esc só se ela continuar aberta (numa candidatura em janela, Esc pode fechar a janela).</summary>
+    private static async Task CloseListAsync(IFrame frame, ILocator locator, string id)
+    {
+        await locator.EvaluateAsync("(el) => el.blur()");
+        if (await frame.EvaluateAsync<bool>("(id) => window.__odr.isOpen(id)", id)) await locator.PressAsync("Escape");
+    }
+
+    public async Task<IReadOnlyList<string>> OptionsAsync(string id, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (Locate(id) is not { } target) return [];
+        var (frame, locator) = target;
+        try
+        {
+            await locator.ClickAsync(new LocatorClickOptions { Timeout = 6000 });
+            await Task.Delay(700, ct);
+            // Lista com busca própria só desenha o começo (as 10 primeiras de 5 570 cidades): esse pedaço não é a lista. Sem opções, quem
+            // responde escreve o valor e a escolha digita na busca.
+            var searchable = await ListSearchAsync(frame, id, ct) is not null;
+            var options = searchable ? [] : await OpenOptionsAsync(frame, id);
+            await CloseListAsync(frame, locator, id);
+            return options.Select(o => o.Label).Distinct().ToList();
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException) { return []; }
+    }
+
+    public async Task<byte[]> ScreenshotAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return await _page.ScreenshotAsync(new PageScreenshotOptions { FullPage = true, Timeout = 20_000 });
+    }
+
+    public async Task<bool> ShowWindowAsync(bool visible, CancellationToken ct)
+    {
+        if (_headless) return false;
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            // A janela nasce fora da tela (-32000): o CDP a traz para perto do canto e a devolve depois.
+            var cdp = await _context.NewCDPSessionAsync(_page);
+            var window = await cdp.SendAsync("Browser.getWindowForTarget");
+            var id = window?.GetProperty("windowId").GetInt32() ?? 0;
+            await cdp.SendAsync("Browser.setWindowBounds", new Dictionary<string, object>
+            {
+                ["windowId"] = id,
+                ["bounds"] = visible
+                    ? new Dictionary<string, object> { ["left"] = 80, ["top"] = 40, ["width"] = 1366, ["height"] = 900, ["windowState"] = "normal" }
+                    : new Dictionary<string, object> { ["left"] = OffScreen, ["top"] = OffScreen },
+            });
+            await cdp.DetachAsync();
+            if (visible) await _page.BringToFrontAsync();
+            return true;
+        }
+        catch (PlaywrightException) { return false; }
+    }
+
+    public async Task<string> PageHtmlAsync(CancellationToken ct)
+    {
+        const int Max = 3_000_000;
+        var builder = new System.Text.StringBuilder();
+        foreach (var frame in _page.Frames)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var html = await frame.EvaluateAsync<string>("() => document.documentElement ? document.documentElement.outerHTML : ''");
+                builder.Append($"\n<!-- ===== quadro: {frame.Url} ===== -->\n").Append(html);
+            }
+            catch (PlaywrightException) { }
+            if (builder.Length > Max) break;
+        }
+        return builder.Length > Max ? builder.ToString(0, Max) : builder.ToString();
+    }
+
+    public async Task<byte[]> ViewportScreenshotAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return await _page.ScreenshotAsync(new PageScreenshotOptions { FullPage = false, Timeout = 20_000 });
+    }
+
+    // O que há num ponto da página: o controle clicável mais próximo, para o resgate recusar o que ele não pode apertar.
+    private const string HitScript = """
+        ([x, y]) => {
+          const el = document.elementFromPoint(x, y);
+          if (!el) return null;
+          const hit = el.closest('button,a,input,select,textarea,label,[role=button],[role=radio],[role=checkbox],[role=option],[role=menuitemradio],[role=menuitemcheckbox],[role=switch]') || el;
+          const control = hit.tagName === 'LABEL' ? hit.control : null;
+          return {
+            tag: hit.tagName.toLowerCase(),
+            type: ((control || hit).getAttribute('type') || '').toLowerCase(),
+            role: (hit.getAttribute('role') || '').toLowerCase(),
+            text: String(hit.innerText || hit.value || hit.getAttribute('aria-label') || '').trim().slice(0, 120),
+          };
+        }
+        """;
+
+    private const string FocusScript = """
+        () => {
+          let a = document.activeElement;
+          try { while (a && a.tagName === 'IFRAME' && a.contentDocument) a = a.contentDocument.activeElement; } catch (e) { return { known: false }; }
+          if (!a || a === document.body) return { known: true, editable: false, password: false };
+          const tag = a.tagName.toLowerCase();
+          const type = (a.getAttribute('type') || '').toLowerCase();
+          return { known: tag !== 'iframe', editable: tag === 'textarea' || tag === 'input' || a.isContentEditable === true || a.getAttribute('role') === 'combobox', password: type === 'password' };
+        }
+        """;
+
+    public async Task<ActionOutcome> RescueActAsync(RescueAction action, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            switch (action.Op)
+            {
+                case "click_point":
+                {
+                    var size = await _page.EvaluateAsync<double[]>("() => [window.innerWidth, window.innerHeight]");
+                    var x = (float)(Math.Clamp(action.X, 0, 1000) / 1000 * size[0]);
+                    var y = (float)(Math.Clamp(action.Y, 0, 1000) / 1000 * size[1]);
+                    var hit = await _page.EvaluateAsync<JsonElement?>(HitScript, new[] { x, y });
+                    if (hit is not { ValueKind: JsonValueKind.Object } found) return new ActionOutcome(false, "não há nada nesse ponto");
+                    string Field(string name) => found.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+                    var (tag, type, role, text) = (Field("tag"), Field("type"), Field("role"), Field("text"));
+                    if (tag == "iframe") return new ActionOutcome(false, "o ponto está num quadro embutido: use o id do elemento");
+                    if (type is "radio" or "checkbox" || role is "radio" or "checkbox" or "option" or "menuitemradio" or "menuitemcheckbox" or "switch" || tag == "option")
+                        return new ActionOutcome(false, $"\"{Odradek.Core.Text.Take(text, 40)}\" responde uma pergunta: pergunte ao usuário");
+                    if (ApplyRescue.LooksLikeSend(text))
+                        return new ActionOutcome(false, $"\"{Odradek.Core.Text.Take(text, 40)}\" envia a candidatura: o resgate não envia");
+                    await HumanClickAsync(x, y, ct);
+                    return new ActionOutcome(true);
+                }
+                case "type":
+                {
+                    var focus = await _page.EvaluateAsync<JsonElement?>(FocusScript);
+                    if (focus is { ValueKind: JsonValueKind.Object } state)
+                    {
+                        bool Flag(string name) => state.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+                        if (Flag("password")) return new ActionOutcome(false, "o foco está num campo de senha");
+                        if (Flag("known") && !Flag("editable")) return new ActionOutcome(false, "nenhum campo de texto em foco");
+                    }
+                    await _page.Keyboard.TypeAsync(action.Text, new KeyboardTypeOptions { Delay = Random.Shared.Next(60, 140) });
+                    return new ActionOutcome(true);
+                }
+                case "press":
+                    if (!ApplyRescue.Keys.Contains(action.Text, StringComparer.Ordinal)) return new ActionOutcome(false, $"tecla {action.Text} não permitida");
+                    await _page.Keyboard.PressAsync(action.Text);
+                    return new ActionOutcome(true);
+                case "scroll":
+                {
+                    var height = await _page.EvaluateAsync<double>("() => window.innerHeight");
+                    await _page.Mouse.WheelAsync(0, (float)(action.Text == "up" ? -height * 0.7 : height * 0.7));
+                    return new ActionOutcome(true);
+                }
+                case "pick_option":
+                    foreach (var frame in _page.Frames.Where(f => !f.IsDetached))
+                    {
+                        var candidates = new[]
+                        {
+                            frame.GetByRole(AriaRole.Option, new FrameGetByRoleOptions { Name = action.Text }),
+                            frame.GetByRole(AriaRole.Menuitem, new FrameGetByRoleOptions { Name = action.Text }),
+                            frame.GetByText(action.Text, new FrameGetByTextOptions { Exact = true }),
+                        };
+                        foreach (var candidate in candidates)
+                        {
+                            var first = candidate.First;
+                            if (await candidate.CountAsync() == 0 || !await first.IsVisibleAsync()) continue;
+                            await first.ClickAsync(new LocatorClickOptions { Timeout = 4000 });
+                            return new ActionOutcome(true);
+                        }
+                    }
+                    return new ActionOutcome(false, $"não achei a opção \"{Odradek.Core.Text.Take(action.Text, 40)}\" visível");
+                default:
+                    return new ActionOutcome(false, $"ação desconhecida {action.Op}");
+            }
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+            return new ActionOutcome(false, Odradek.Core.Text.Take(ex.Message.Split('\n')[0], 200));
+        }
+    }
+
+    public async Task AddCookiesAsync(IReadOnlyList<BrowserCookie> cookies, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var converted = cookies.Where(c => c.Name.Length > 0).Select(c =>
+        {
+            var hostOnly = !c.Domain.StartsWith('.');
+            var cookie = new Cookie
+            {
+                Name = c.Name, Value = c.Value, HttpOnly = c.HttpOnly, Secure = c.Secure,
+                SameSite = c.SameSite switch { "no_restriction" => SameSiteAttribute.None, "strict" => SameSiteAttribute.Strict, _ => SameSiteAttribute.Lax },
+                Expires = c.ExpirationDate is { } exp ? (float)exp : -1,
+            };
+            // Cookie só do host (sem ponto) entra pela URL, como o navegador a guardou; os de domínio, pelo domínio.
+            if (hostOnly) cookie.Url = $"{(c.Secure || c.Name.StartsWith("__Host-", StringComparison.Ordinal) ? "https" : "http")}://{c.Domain}{(c.Path.Length > 0 ? c.Path : "/")}";
+            else { cookie.Domain = c.Domain; cookie.Path = c.Path.Length > 0 ? c.Path : "/"; }
+            if (cookie.SameSite == SameSiteAttribute.None) cookie.Secure = true;
+            return cookie;
+        }).ToList();
+        if (converted.Count > 0) await _context.AddCookiesAsync(converted);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try { await _context.CloseAsync(); } catch (Exception) { }
+        _playwright.Dispose();
+    }
+}

@@ -28,7 +28,7 @@ public partial class MainWindow
         };
         // Cotas externas: a tela de uso se atualiza sozinha (o serviço decide se consulta de verdade: 15 s com coleta, 5 min parado).
         var usageTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
-        usageTimer.Tick += (_, _) => { if (_page == Page.Usage) _ = LoadUsageAsync(); };
+        usageTimer.Tick += (_, _) => { if (OnUsageTab) _ = LoadUsageAsync(); };
         usageTimer.Start();
     }
 

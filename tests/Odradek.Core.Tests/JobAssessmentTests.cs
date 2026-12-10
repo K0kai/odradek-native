@@ -57,7 +57,7 @@ public class JobAssessmentTests
         var raws = new[] { item["raw_assess"]!.AsObject(), item["raw_skeptic"]!.AsObject() };
         var progress = new List<string>();
 
-        CallJson call = (prompt, schema, max, thinking, _) =>
+        CallJson call = (prompt, schema, max, thinking, _, _) =>
         {
             var expectedCall = item["calls"]!.AsArray()[prompts.Count]!.AsObject();
             Assert.Equal(expectedCall["schema"]!.GetValue<string>(), prompts.Count == 0 ? "assess" : "skeptic");

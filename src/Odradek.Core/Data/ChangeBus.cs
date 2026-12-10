@@ -37,6 +37,9 @@ public sealed record LinkedInQueueChanged : Change;
 /// <summary>O envio do Indeed pela extensão mudou (vagas anunciadas ou recebidas, ou a extensão parou).</summary>
 public sealed record IndeedQueueChanged : Change;
 
+/// <summary>Uma candidatura automática mudou de estado (começou, pediu algo ao usuário, terminou). <c>null</c> = recarregue a lista.</summary>
+public sealed record ApplyRunsChanged(long? RunId) : Change;
+
 public sealed record LogAppended(LogEntry Entry) : Change;
 
 public sealed record LogsCleared : Change;

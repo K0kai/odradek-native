@@ -16,11 +16,21 @@ internal static class AssessmentView
     /// <summary>Selo, fundo e texto de cada veredito (as cores acompanham o tema claro/escuro).</summary>
     private static (string Label, string Background, string Foreground) Verdict(string status) => status switch
     {
-        "met" => ("Atende", "SuccessSoft", "Success"),
-        "transferable" => ("Transferível", "AccentSoft", "Accent"),
-        "partial" => ("Parcial", "WarningSoft", "Warning"),
-        "unmet" => ("Não atende", "DangerSoft", "Danger"),
-        _ => ("Sem dado", "NeutralSoft", "Muted"),
+        "met" => ("✓ Atende", "SuccessSoft", "Success"),
+        "transferable" => ("⇄ Transferível", "AccentSoft", "Accent"),
+        "partial" => ("◐ Parcial", "WarningSoft", "Warning"),
+        "unmet" => ("✕ Não atende", "DangerSoft", "Danger"),
+        _ => ("? Sem dado", "NeutralSoft", "Muted"),
+    }
+    is var verdict && Palette.IsMidnight ? MidnightVerdict(status, verdict.Item1) : verdict;
+
+    /// <summary>No Midnight cada veredito ocupa um degrau de brilho próprio (o símbolo no texto continua valendo em todos os temas).</summary>
+    private static (string Label, string Background, string Foreground) MidnightVerdict(string status, string label) => status switch
+    {
+        "met" => (label, "Level1", "OnAccent"), // o único degrau sólido: branco com texto preto
+        "transferable" => (label, "Level2Soft", "Level2"),
+        "partial" => (label, "Level3Soft", "Level3"),
+        _ => (label, "Level4Soft", "Level4"),
     };
 
     private static readonly (string Status, string One, string Many)[] SummaryOrder =
@@ -36,14 +46,14 @@ internal static class AssessmentView
     }
 
     /// <summary>Todo texto da auditoria pode ser selecionado e copiado.</summary>
-    private static SelectableTextBlock Text(string text, double size = 13, FontWeight? weight = null, string? foreground = null, bool wrap = true)
+    internal static SelectableTextBlock Text(string text, double size = 13, FontWeight? weight = null, string? foreground = null, bool wrap = true)
     {
         var block = new SelectableTextBlock { Text = text, FontSize = size, TextWrapping = wrap ? TextWrapping.Wrap : TextWrapping.NoWrap };
         if (weight is { } w) block.FontWeight = w;
         return foreground is null ? block : Themed(block, TextBlock.ForegroundProperty, foreground);
     }
 
-    private static Border Badge(string label, string background, string foreground, double minWidth = 0)
+    internal static Border Badge(string label, string background, string foreground, double minWidth = 0)
     {
         var text = Themed(new TextBlock { Text = label, FontSize = 11, FontWeight = FontWeight.SemiBold }, TextBlock.ForegroundProperty, foreground);
         text.HorizontalAlignment = HorizontalAlignment.Center;
@@ -64,7 +74,7 @@ internal static class AssessmentView
     }
 
     /// <summary>Faixa colorida com um rótulo em negrito à esquerda e o texto, que quebra linha, à direita.</summary>
-    private static Control Callout(string label, string labelForeground, string text, string background)
+    internal static Control Callout(string label, string labelForeground, string text, string background)
     {
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 8 };
         grid.Children.Add(Text(label, 12.5, FontWeight.SemiBold, labelForeground, wrap: false));

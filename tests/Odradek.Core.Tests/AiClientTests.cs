@@ -26,7 +26,7 @@ public sealed class FakeAiHandler : HttpMessageHandler
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        var body = JsonNode.Parse(request.Content!.ReadAsStringAsync(cancellationToken).Result) as JsonObject ?? [];
+        var body = request.Content is null ? [] : JsonNode.Parse(request.Content.ReadAsStringAsync(cancellationToken).Result) as JsonObject ?? [];
         var path = request.RequestUri!.AbsolutePath;
         var model = body["model"]?.ToString() ?? path.Split('/').Last().Split(':')[0];
         var googleKey = request.Headers.TryGetValues("x-goog-api-key", out var values) ? values.Single() : null;
@@ -62,6 +62,56 @@ public class AiClientTests
         Assert.Equal("gemini-main", model);
         Assert.Equal("oi", handler.Requests[0].Body["contents"]![0]!["parts"]![0]!["text"]!.ToString());
         Assert.Equal(0.2, handler.Requests[0].Body["generationConfig"]!["temperature"]!.GetValue<double>());
+    }
+
+    [Fact]
+    public async Task Text_with_an_empty_reply_falls_through_to_the_next_model()
+    {
+        // Modelo que "responde" sem texto (só pensamento) não pode virar resposta vazia para o chamador.
+        var handler = new FakeAiHandler()
+            .Reply(200, """{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"pensando","thought":true}]}}]}""")
+            .Gemini("Cinco anos.");
+        var (client, pauses) = Build(handler);
+        string? used = null;
+        Assert.Equal("Cinco anos.", await client.TextAsync("p", Call, onModel: m => used = m));
+        Assert.Equal("gemini-backup", used);
+        Assert.Equal(["gemini-main", "gemini-backup"], handler.Requests.Select(r => r.Model));
+        Assert.Empty(pauses);
+    }
+
+    [Fact]
+    public async Task Text_cut_off_before_any_visible_text_retries_with_a_larger_limit_on_the_same_model()
+    {
+        var handler = new FakeAiHandler()
+            .Reply(200, """{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"pensando","thought":true}]}}]}""")
+            .Gemini("Cinco anos.");
+        var (client, _) = Build(handler);
+        Assert.Equal("Cinco anos.", await client.TextAsync("p", Call, maxOutputTokens: 800));
+        Assert.Equal(["gemini-main", "gemini-main"], handler.Requests.Select(r => r.Model));
+        Assert.Equal(800, handler.Requests[0].Body["generationConfig"]!["maxOutputTokens"]!.GetValue<int>());
+        Assert.Equal(3200, handler.Requests[1].Body["generationConfig"]!["maxOutputTokens"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task Interactive_text_does_not_spend_a_slower_second_attempt_on_a_cut_off_reply()
+    {
+        // Com gente esperando (o Assistente), o modelo que gastou o limite pensando cede a vez ao próximo em vez de repetir com 4x mais tokens.
+        var handler = new FakeAiHandler()
+            .Reply(200, """{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"pensando","thought":true}]}}]}""")
+            .Gemini("Cinco anos.");
+        var (client, _) = Build(handler);
+        Assert.Equal("Cinco anos.", await client.TextAsync("p", Call with { Interactive = true }, maxOutputTokens: 800));
+        Assert.Equal(["gemini-main", "gemini-backup"], handler.Requests.Select(r => r.Model));
+        Assert.Equal(800, handler.Requests[0].Body["generationConfig"]!["maxOutputTokens"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task Text_empty_on_every_model_is_reported_as_unavailable_instead_of_returning_nothing()
+    {
+        var handler = new FakeAiHandler().Gemini("").Gemini("");
+        var (client, _) = Build(handler);
+        var ex = await Assert.ThrowsAsync<AiResponseException>(() => client.TextAsync("p", Call));
+        Assert.Contains("resposta inutilizável", ex.Message);
     }
 
     [Fact]
@@ -102,6 +152,45 @@ public class AiClientTests
         var (client, pauses) = Build(handler);
         await Assert.ThrowsAsync<AiUnavailableException>(() => client.TextAsync("p", Call));
         Assert.Empty(pauses);
+    }
+
+    private static string Fixture(string name) => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "fixtures", name));
+
+    // Corpos reais do 429 do Gemini (10/12/2026): a cota do dia diz quanto falta até a meia-noite do Pacífico; o limite do minuto, alguns segundos.
+    [Fact]
+    public void Gemini_429_bodies_carry_the_wait_and_only_the_daily_one_looks_daily()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(9322), AiClient.RetryDelayOf(Fixture("gemini-429-daily.json")));
+        Assert.Equal(TimeSpan.FromSeconds(21), AiClient.RetryDelayOf(Fixture("gemini-429-minute.json")));
+        Assert.Null(AiClient.RetryDelayOf("""{"error":{"message":"quota exceeded"}}"""));
+    }
+
+    [Fact]
+    public async Task A_model_out_of_daily_quota_is_not_called_again_until_the_wait_the_provider_gave()
+    {
+        var handler = new FakeAiHandler().Reply(429, Fixture("gemini-429-daily.json")).Reply(429, Fixture("gemini-429-daily.json"));
+        var (client, _) = Build(handler);
+        await Assert.ThrowsAsync<AiUnavailableException>(() => client.TextAsync("p", Call));
+        Assert.Equal(2, handler.Requests.Count);
+        var wait = client.PrimaryWait("gemini", "gemini-main");
+        Assert.NotNull(wait);
+        Assert.InRange(wait!.Value.TotalSeconds, 9000, 9330);
+
+        // Segunda chamada: os dois modelos estão em pausa longa, então nenhum pedido sai.
+        var again = await Assert.ThrowsAsync<AiUnavailableException>(() => client.TextAsync("p", Call));
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Contains("em pausa até", again.Message);
+    }
+
+    [Fact]
+    public async Task A_per_minute_limit_keeps_the_model_in_the_chain()
+    {
+        var handler = new FakeAiHandler().Reply(429, Fixture("gemini-429-minute.json")).Reply(429, Fixture("gemini-429-minute.json"))
+            .Gemini("ok");
+        var (client, _) = Build(handler, rounds: 0);
+        await Assert.ThrowsAsync<AiUnavailableException>(() => client.TextAsync("p", Call));
+        Assert.Null(client.PrimaryWait("gemini", "gemini-main"));
+        Assert.Equal("ok", await client.TextAsync("p", Call)); // pausa curta: o modelo vai para o fim, mas ainda é chamado
     }
 
     [Fact]

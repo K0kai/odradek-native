@@ -28,6 +28,9 @@ public static partial class ApifyItems
         @"application\s+deadline\s+has\s+passed|this\s+position\s+is\s+closed", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Inactive();
 
+    [GeneratedRegex(@"^\d{4}/\d{2}/\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$", RegexOptions.CultureInvariant)]
+    private static partial Regex SlashDate();
+
     public static bool TextIndicatesClosed(string? text) => Inactive().IsMatch(text ?? "");
 
     private static readonly string[] ClosedFlags = ["closed", "isClosed", "jobClosed", "applicationsClosed", "isJobClosed", "expired", "isExpired"];
@@ -57,6 +60,9 @@ public static partial class ApifyItems
         }
         var state = S(First(item, "jobState", "jobStatus", "listingStatus")).Trim().ToLowerInvariant();
         if (state is "closed" or "expired" or "inactive" or "filled" or "archived") return true;
+        // Prazo de candidatura (validThrough) já passado; um dia de folga para o fuso que o actor não informa.
+        if (item["validThrough"] is JsonValue deadline && deadline.TryGetValue<string>(out var until) && Clock.TryParse(until, out var limit) && limit < DateTime.UtcNow.AddDays(-1))
+            return true;
         return TextIndicatesClosed(string.Join(' ', ClosedBlobKeys.Select(key => Text.Truthy(item[key]) ? S(item[key]) : "")));
     }
 
@@ -124,7 +130,7 @@ public static partial class ApifyItems
             var url = ItemUrl(item);
             var title = S(First(item, "title", "position", "positionName", "jobTitle", "displayTitle")).Trim();
             if (url.Length == 0 || title.Length == 0) continue;
-            var description = S(First(item, "descriptionText", "descriptionHtml", "description", "jobDescription", "jobDescriptionHTML"));
+            var description = S(First(item, "descriptionText", "descriptionHtml", "description", "jobDescription", "jobDescriptionHTML", "descriptionSnippet"));
             var companyNode = First(item, "companyName", "company", "companyDetails", "jobSourceName");
             var company = companyNode is JsonObject co ? S(First(co, "name", "display_name")) : S(companyNode);
             var locationNode = First(item, "formattedLocation", "location", "jobLocation");
@@ -138,16 +144,21 @@ public static partial class ApifyItems
             else location = S(locationNode);
             if (location.Length == 0)
             {
-                var city = S(item["jobLocationCity"] is { } c && Text.Truthy(c) ? c : null).Trim();
-                var state = S(item["jobLocationState"] is { } st && Text.Truthy(st) ? st : null).Trim();
+                var city = S(First(item, "jobLocationCity", "city")).Trim();
+                var state = S(First(item, "jobLocationState", "state")).Trim();
                 location = string.Join(", ", new[] { city, state }.Where(p => p.Length > 0));
             }
-            var postedNode = First(item, "postedAt", "publishedAt", "date", "pubDate");
+            var postedNode = First(item, "postedAt", "publishedAt", "datePosted", "date", "pubDate");
             string? postedText;
             var ageNode = postedNode;
             if (IsNumber(postedNode) && NumberOf(postedNode!) > 10_000_000_000)
             {
                 postedText = Clock.ToIso(DateTime.UnixEpoch.AddSeconds(Math.Floor(NumberOf(postedNode!) / 1000.0))); // Indeed manda pubDate em milissegundos
+                ageNode = JsonValue.Create(postedText);
+            }
+            else if (postedNode is JsonValue slashed && slashed.TryGetValue<string>(out var slashText) && SlashDate().IsMatch(slashText) && Clock.TryParse(slashText.Replace('/', '-'), out var slashWhen))
+            {
+                postedText = Clock.ToIso(slashWhen); // "2026/02/19 03:00:00" (vagas do Brasil) vira ISO como as demais
                 ageNode = JsonValue.Create(postedText);
             }
             else postedText = postedNode is null or JsonObject or JsonArray ? null : S(postedNode);
@@ -168,10 +179,12 @@ public static partial class ApifyItems
         return results.Select(r => r.Job).ToList();
     }
 
-    /// <summary>Vagas da Índia saem antes de entrar na coleta (mesma regra da triagem).</summary>
-    public static (List<CollectedJob> Kept, int Dropped) DropExcludedRegion(List<CollectedJob> batch)
+    /// <summary>Vagas da Índia e de título na lista negra saem antes de entrar na coleta (mesmas regras da triagem).</summary>
+    public static (List<CollectedJob> Kept, int Dropped) DropExcludedRegion(List<CollectedJob> batch, string? titleBlocklist = null)
     {
-        var kept = batch.Where(job => RegionFilter.ExcludedReason(job.Location, job.Title, job.Description).Length == 0).ToList();
+        var terms = TitleFilter.Terms(titleBlocklist);
+        var kept = batch.Where(job => RegionFilter.ExcludedReason(job.Location, job.Title, job.Description).Length == 0
+            && TitleFilter.BlockedTerm(job.Title, terms).Length == 0).ToList();
         return (kept, batch.Count - kept.Count);
     }
 }

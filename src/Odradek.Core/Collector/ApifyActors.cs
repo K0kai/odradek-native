@@ -19,7 +19,37 @@ public static class ApifyActors
             ["id"] = "curious_coder~linkedin-jobs-scraper", ["label"] = "LinkedIn Jobs", ["enabled"] = true, ["input_mode"] = "linkedin_search",
         },
         IndeedActor(), // sem "count": a quantidade acompanha "Vagas por busca" do painel (apify_job_count)
+        .. BrazilBoards.Select(board => BrazilJobsActor(board.Source, board.Label)),
     ];
+
+    /// <summary>Os sites do <c>viralanalyzer/brazil-jobs-scraper</c> que nenhum outro actor cobre (o LinkedIn fica com o actor próprio).</summary>
+    public static readonly (string Source, string Label)[] BrazilBoards = [("infojobs", "InfoJobs"), ("vagascom", "Vagas.com"), ("gupy", "Gupy"), ("apinfo", "APInfo")];
+
+    /// <summary>
+    /// Um site do Brasil pelo <c>viralanalyzer/brazil-jobs-scraper</c>. Cada site é um actor da lista, com a sua própria quantidade (como LinkedIn
+    /// e Indeed): "sources" aceita um site só, e "all" traria também o LinkedIn, já coletado (e pago) pelo actor dele. O actor não tem campo de
+    /// local livre: <c>{{city}}</c> e <c>{{work_modality}}</c> saem do local da busca. <c>maxListings</c> é inteiro e 0 seria ilimitado, por isso
+    /// <c>{{count_number}}</c>; <c>includeDescription</c> traz o texto que a triagem lê (a cobrança é por vaga, não por página aberta).
+    /// </summary>
+    public static JsonObject BrazilJobsActor(string source, string label) => new()
+    {
+        ["id"] = "viralanalyzer~brazil-jobs-scraper", ["label"] = label, ["enabled"] = true, ["input_mode"] = "custom",
+        ["input_template"] = new JsonObject
+        {
+            ["keyword"] = "{{keyword}}", ["city"] = "{{city}}", ["workModality"] = "{{work_modality}}", ["sources"] = source,
+            ["includeDescription"] = true, ["maxListings"] = "{{count_number}}", ["maxPages"] = 1,
+        },
+    };
+
+    /// <summary>A lista padrão anterior (LinkedIn + Indeed, sem count), congelada: só ela ganha o actor de vagas do Brasil na migração.</summary>
+    internal const string PreviousDefaultJson = """[{"id":"curious_coder~linkedin-jobs-scraper","label":"LinkedIn Jobs","enabled":true,"input_mode":"linkedin_search"},{"id":"misceres~indeed-scraper","label":"Indeed","enabled":true,"input_mode":"custom","input_template":{"position":"{{keyword}}","location":"{{location}}","country":"{{country_code}}","maxItemsPerSearch":"{{count_number}}","saveOnlyUniqueItems":true,"parseCompanyDetails":false}}]""";
+
+    /// <summary>True se a lista gravada é exatamente o padrão anterior (LinkedIn + Indeed); qualquer edição deixa a lista como está.</summary>
+    public static bool IsPreviousDefault(string? raw)
+    {
+        try { return JsonNode.DeepEquals(JsonNode.Parse(raw ?? ""), JsonNode.Parse(PreviousDefaultJson)); }
+        catch (JsonException) { return false; }
+    }
 
     /// <summary>
     /// Indeed (<c>misceres/indeed-scraper</c>): uma execução por cargo dos filtros × local. <c>maxItemsPerSearch</c> é inteiro no schema do actor
@@ -166,6 +196,10 @@ public static class ApifyActors
         // Código ISO do país da busca: o do local ("Brazil"), senão o do país do candidato, senão EUA (padrão dos actors de emprego).
         context["country_code"] = Geo.CountryCode(context["location"]) is { Length: > 0 } byLocation ? byLocation
             : Geo.CountryCode(Candidate.JobAssessment.InferCandidateCountry(cfg)) is { Length: > 0 } byProfile ? byProfile : "US";
+        // Para actors com cidade e modelo de trabalho em campos separados: remote → modelo remoto; país → sem cidade; o resto é a cidade.
+        var remote = LinkedInSearch.IsRemoteLocation(context["location"]);
+        context["work_modality"] = remote ? "remote" : "all";
+        context["city"] = remote || Geo.CountryCode(context["location"]).Length > 0 ? "" : context["location"].Trim();
         var built = Substitute(template, context);
         if (built is JsonArray array) return new JsonObject { ["items"] = array };
         if (built is JsonObject obj) return obj;

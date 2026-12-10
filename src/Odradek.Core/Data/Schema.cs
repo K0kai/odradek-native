@@ -100,6 +100,30 @@ public static class Schema
           attempt_id TEXT PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
           state TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS apply_runs (
+          id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', domain TEXT NOT NULL DEFAULT '',
+          steps INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, question_json TEXT NOT NULL DEFAULT '',
+          filled_json TEXT NOT NULL DEFAULT '', screenshot_path TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+          submit_approved INTEGER NOT NULL DEFAULT 0, log TEXT NOT NULL DEFAULT '', next_run_at TEXT NOT NULL,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS apply_runs_state_idx ON apply_runs(state, next_run_at);
+        CREATE INDEX IF NOT EXISTS apply_runs_job_idx ON apply_runs(job_id);
+        CREATE TABLE IF NOT EXISTS ai_shadow (
+          id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          provider TEXT NOT NULL, model TEXT NOT NULL, created_at TEXT NOT NULL, seconds REAL NOT NULL DEFAULT 0,
+          match_score INTEGER, should_apply INTEGER, reference_provider TEXT NOT NULL DEFAULT '',
+          reference_score INTEGER NOT NULL DEFAULT 0, reference_apply INTEGER NOT NULL DEFAULT 0,
+          reason TEXT NOT NULL DEFAULT '', assessment_json TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS ai_shadow_job_idx ON ai_shadow(job_id, provider);
+        CREATE TABLE IF NOT EXISTS apply_recipes (
+          id INTEGER PRIMARY KEY, domain TEXT NOT NULL, kind TEXT NOT NULL, label_key TEXT NOT NULL, op TEXT NOT NULL, source TEXT NOT NULL,
+          page_kind TEXT NOT NULL DEFAULT '', job_ids TEXT NOT NULL DEFAULT '', confirmations INTEGER NOT NULL DEFAULT 0,
+          failures INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS apply_recipes_key_idx ON apply_recipes(domain, kind, label_key, op, source);
         """;
 
     // (tabela, coluna, definição), na ordem em que o Python as acrescenta.
@@ -127,6 +151,9 @@ public static class Schema
         ("jobs", "search_filter_id", "TEXT NOT NULL DEFAULT ''"),
         ("jobs", "search_remote", "TEXT NOT NULL DEFAULT ''"),      // '1' = a vaga veio de uma busca com o filtro remoto (f_WT=2)
         ("jobs", "reviewed_at", "TEXT NOT NULL DEFAULT ''"),        // quando o usuário conferiu uma vaga descartada pela IA
+        ("jobs", "same_key", "TEXT NOT NULL DEFAULT ''"),           // empresa|título normalizados: acha a mesma vaga repostada (JobStore.SameAs)
+        ("apply_runs", "priority", "INTEGER NOT NULL DEFAULT 0"),    // 1 = o usuário acabou de responder/aprovar/pedir: passa na frente
+        ("apply_runs", "attempts_at_retry", "INTEGER NOT NULL DEFAULT 0"), // tentativas até a última que o usuário pediu: o limite conta a partir dela
     ];
 
     public static void Apply(SqliteConnection db, SqliteTransaction tx)
@@ -155,6 +182,33 @@ public static class Schema
         MigrateSelectionPrompt(db, tx);
         MigrateDiscardExcludedRegionJobs(db, tx);
         MigrateIndeedActor(db, tx);
+        MigrateBrazilJobsActor(db, tx);
+        MigrateSameKey(db, tx);
+    }
+
+    /// <summary>Uma vez: quem está com a lista padrão anterior (LinkedIn + Indeed) ganha o actor de vagas do Brasil; listas editadas não são tocadas.</summary>
+    private static void MigrateBrazilJobsActor(SqliteConnection db, SqliteTransaction tx)
+    {
+        if (Marked(db, tx, "brazil_jobs_actor_v1_migrated")) return;
+        var value = db.ExecuteScalar<string?>("SELECT value FROM settings WHERE key='apify_actors_json'", transaction: tx);
+        if (value is not null && Odradek.Core.Collector.ApifyActors.IsPreviousDefault(value))
+            db.Execute("UPDATE settings SET value=@value WHERE key='apify_actors_json'", new { value = Odradek.Core.Collector.ApifyActors.DefaultsJson() }, tx);
+        Mark(db, tx, "brazil_jobs_actor_v1_migrated");
+    }
+
+    /// <summary>Uma vez: calcula a chave de repetição das vagas já gravadas e cria o índice e a tabela das URLs repetidas.</summary>
+    private static void MigrateSameKey(SqliteConnection db, SqliteTransaction tx)
+    {
+        db.Execute("CREATE INDEX IF NOT EXISTS jobs_same_key_idx ON jobs(same_key, first_seen_at)", transaction: tx);
+        db.Execute("""
+            CREATE TABLE IF NOT EXISTS job_aliases (
+              url TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT '', source_id TEXT NOT NULL DEFAULT '',
+              job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, seen_at TEXT NOT NULL)
+            """, transaction: tx);
+        if (Marked(db, tx, "jobs_same_key_v1")) return;
+        foreach (var (id, company, title) in db.Query<(long, string, string)>("SELECT id, company, title FROM jobs WHERE same_key=''", transaction: tx).ToList())
+            db.Execute("UPDATE jobs SET same_key=@key WHERE id=@id", new { key = Collector.JobStore.SameKey(company, title), id }, tx);
+        Mark(db, tx, "jobs_same_key_v1");
     }
 
     /// <summary>Uma vez: quem ainda tem só o actor do LinkedIn (a lista padrão antiga) ganha o Indeed; listas editadas à mão não são tocadas.</summary>

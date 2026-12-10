@@ -91,7 +91,7 @@ public class RestrictionWarningTests
             cfg["geo_eligibility_enabled"] = "1";
             cfg[JobAssessment.RestrictionWarningKey] = warn;
             var prompts = new List<string>();
-            CallJson call = (prompt, _, _, _, _) =>
+            CallJson call = (prompt, _, _, _, _, _) =>
             {
                 prompts.Add(prompt);
                 return Task.FromResult((JsonObject)(prompts.Count == 1 ? assess : skeptic).DeepClone());

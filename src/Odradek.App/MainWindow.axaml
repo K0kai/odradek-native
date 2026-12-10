@@ -28,23 +28,12 @@
                     <TextBlock Grid.Column="1" Text="{Binding Label}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                     <!-- contador (vagas para revisar, em "Vagas") -->
                     <Border Grid.Column="2" Classes="badge" MinWidth="22" Padding="6,1" Background="{DynamicResource Accent}" IsVisible="{Binding HasBadge}">
-                      <TextBlock Text="{Binding BadgeText}" FontSize="11" FontWeight="SemiBold" Foreground="White" HorizontalAlignment="Center" />
+                      <TextBlock Text="{Binding BadgeText}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource OnAccent}" HorizontalAlignment="Center" />
                     </Border>
                   </Grid>
                 </DataTemplate>
               </ListBox.ItemTemplate>
             </ListBox>
-            <TextBlock Text="VAGAS POR STATUS" Classes="muted" FontSize="11" FontWeight="SemiBold" Margin="10,18,0,4" />
-            <ItemsControl x:Name="CountsList" Margin="10,0,6,0">
-              <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="local:CountRow">
-                  <Grid ColumnDefinitions="*,Auto" Margin="0,3">
-                    <TextBlock Text="{Binding Label}" Classes="muted" FontSize="13" />
-                    <TextBlock Grid.Column="1" Text="{Binding Count}" FontSize="13" FontWeight="SemiBold" />
-                  </Grid>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
           </StackPanel>
         </ScrollViewer>
         <Border Grid.Row="2" Classes="card" Padding="12" Margin="0,12,0,0">
@@ -55,10 +44,6 @@
           </StackPanel>
         </Border>
         <StackPanel Grid.Row="3" Spacing="10" Margin="0,10,0,0">
-          <Grid ColumnDefinitions="Auto,*" Margin="4,0,0,0">
-            <TextBlock Text="Tema" Classes="muted" VerticalAlignment="Center" Margin="0,0,10,0" />
-            <ComboBox x:Name="ThemeBox" Grid.Column="1" HorizontalAlignment="Stretch" />
-          </Grid>
           <StackPanel Spacing="2">
             <!-- O recado da atualização ("Nova versão…", "Procurando…") só ocupa linha quando existe -->
             <TextBlock x:Name="UpdateText" Classes="muted" FontSize="11" Margin="4,0,0,0" TextTrimming="CharacterEllipsis"
@@ -79,21 +64,18 @@
       <StackPanel Grid.Row="0" Spacing="4" Margin="28,20,28,0">
         <TextBlock x:Name="StartupText" IsVisible="False" />
         <Border Classes="notice" Margin="0,0,0,12" IsVisible="{Binding #NoticeText.IsVisible}">
-          <TextBlock x:Name="NoticeText" FontWeight="SemiBold" TextWrapping="Wrap" IsVisible="False" />
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock x:Name="NoticeText" FontWeight="SemiBold" TextWrapping="Wrap" IsVisible="False" VerticalAlignment="Center" />
+            <Button x:Name="NoticeUndoButton" Grid.Column="1" Content="Desfazer" Classes="quiet link" IsVisible="False" Margin="12,0,0,0" />
+          </Grid>
         </Border>
       </StackPanel>
       <Grid x:Name="HeaderGrid" Grid.Row="1" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" Margin="28,0,28,14">
         <StackPanel VerticalAlignment="Center">
-          <TextBlock x:Name="JobsTitle" Text="Vale a pena olhar" Classes="h1" TextTrimming="CharacterEllipsis" />
+          <TextBlock x:Name="JobsTitle" Text="Para revisar" Classes="h1" TextTrimming="CharacterEllipsis" />
           <TextBlock x:Name="JobsSubtitle" Classes="muted" IsVisible="False" Margin="0,2,0,0" />
         </StackPanel>
         <StackPanel Grid.Column="1" x:Name="JobsControls" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-          <Border Classes="field">
-            <StackPanel Orientation="Horizontal" Spacing="8">
-              <TextBlock Classes="glyph muted" Text="&#xE8FD;" FontSize="14" />
-              <ComboBox x:Name="StatusBox" Classes="bare" MinWidth="150" />
-            </StackPanel>
-          </Border>
           <Border Classes="field">
             <StackPanel Orientation="Horizontal" Spacing="8">
               <TextBlock Classes="glyph muted" Text="&#xE8CB;" FontSize="14" />
@@ -110,6 +92,10 @@
         </StackPanel>
       </Grid>
       <StackPanel Grid.Row="2" x:Name="FilterHost" Spacing="0" Margin="28,0,28,4">
+        <!-- as visões das vagas (Para revisar, Salvas…), com a contagem de cada uma: a mesma coisa que o menu mostrava antes, agora à vista onde se escolhe -->
+        <ListBox x:Name="JobViewChips" Classes="chips" Margin="0,0,0,6" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+          <ListBox.ItemsPanel><ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate></ListBox.ItemsPanel>
+        </ListBox>
         <WrapPanel x:Name="FilterBar">
           <Border x:Name="SearchField" Classes="field" Width="300" Margin="0,0,8,8">
             <Grid ColumnDefinitions="Auto,*,Auto">
@@ -126,77 +112,58 @@
           </Border>
           <Border Classes="field" Margin="0,0,8,8">
             <StackPanel Orientation="Horizontal" Spacing="4">
-              <CalendarDatePicker x:Name="DateFromBox" Classes="bare" Watermark="De" SelectedDateFormat="Custom" CustomDateFormatString="dd/MM/yyyy" Width="128" />
+              <CalendarDatePicker x:Name="DateFromBox" Classes="bare" PlaceholderText="De" SelectedDateFormat="Custom" CustomDateFormatString="dd/MM/yyyy" Width="128" />
               <TextBlock Classes="glyph muted" Text="&#xE76C;" FontSize="11" />
-              <CalendarDatePicker x:Name="DateToBox" Classes="bare" Watermark="Até" SelectedDateFormat="Custom" CustomDateFormatString="dd/MM/yyyy" Width="128" />
+              <CalendarDatePicker x:Name="DateToBox" Classes="bare" PlaceholderText="Até" SelectedDateFormat="Custom" CustomDateFormatString="dd/MM/yyyy" Width="128" />
             </StackPanel>
           </Border>
           <Button x:Name="ClearFiltersButton" Classes="quiet icon" Tag="&#xE894;" Content="Limpar filtros" IsVisible="False" Margin="0,0,8,8" VerticalAlignment="Top" Height="36" />
+          <Button x:Name="BulkToggleButton" Content="Ignorar em lote…" IsVisible="False" Margin="0,0,8,8" VerticalAlignment="Top" Height="36" Classes="icon" Tag="&#xE74D;"
+                  ToolTip.Tip="Ignora de uma vez as vagas que combinam com país, datas ou nota." />
           <Button x:Name="ReviewedButton" Content="Marcar página como conferida" IsVisible="False" Margin="0,0,8,8"  Classes="icon" Tag="&#xE73E;"/>
           <Button x:Name="PurgeIgnoredButton" Content="Limpar ignoradas" IsVisible="False" Margin="0,0,8,8" Classes="icon danger" Tag="&#xE74D;" />
           <Button x:Name="PurgeIgnoredCancel" Content="Cancelar" IsVisible="False" Margin="0,0,8,8" />
         </WrapPanel>
-        <Expander x:Name="BulkExpander" Header="Ignorar em lote" IsVisible="False" HorizontalAlignment="Stretch">
+        <Expander x:Name="BulkExpander" Header="Ignorar em lote" IsVisible="False" IsExpanded="True" HorizontalAlignment="Stretch" Margin="0,0,0,8">
           <StackPanel Spacing="8">
             <WrapPanel>
               <TextBox x:Name="BulkCountry" PlaceholderText="País (ex.: Brazil)" MinWidth="150" Margin="0,0,8,8" />
-              <TextBox x:Name="BulkFoundFrom" PlaceholderText="Encontrada de" MinWidth="120" Margin="0,0,8,8" />
-              <TextBox x:Name="BulkFoundTo" PlaceholderText="Encontrada até" MinWidth="120" Margin="0,0,8,8" />
-              <TextBox x:Name="BulkPostedFrom" PlaceholderText="Publicada de" MinWidth="120" Margin="0,0,8,8" />
-              <TextBox x:Name="BulkPostedTo" PlaceholderText="Publicada até" MinWidth="120" Margin="0,0,8,8" />
-              <TextBox x:Name="BulkMatchMin" PlaceholderText="Match mín." MinWidth="90" Margin="0,0,8,8" />
-              <TextBox x:Name="BulkMatchMax" PlaceholderText="Match máx." MinWidth="90" Margin="0,0,8,8" />
+              <CalendarDatePicker x:Name="BulkFoundFrom" PlaceholderText="Encontrada de" SelectedDateFormat="Custom" CustomDateFormatString="dd/MM/yyyy" Width="150" Margin="0,0,8,8" />
+              <CalendarDatePicker x:Name="BulkFoundTo" PlaceholderText="Encontrada até" SelectedDateFormat="Custom" CustomDateFormatString="dd/MM/yyyy" Width="150" Margin="0,0,8,8" />
+              <CalendarDatePicker x:Name="BulkPostedFrom" PlaceholderText="Publicada de" SelectedDateFormat="Custom" CustomDateFormatString="dd/MM/yyyy" Width="150" Margin="0,0,8,8" />
+              <CalendarDatePicker x:Name="BulkPostedTo" PlaceholderText="Publicada até" SelectedDateFormat="Custom" CustomDateFormatString="dd/MM/yyyy" Width="150" Margin="0,0,8,8" />
+              <TextBox x:Name="BulkMatchMin" PlaceholderText="Nota mín." MinWidth="90" Margin="0,0,8,8" />
+              <TextBox x:Name="BulkMatchMax" PlaceholderText="Nota máx." MinWidth="90" Margin="0,0,8,8" />
             </WrapPanel>
             <CheckBox x:Name="BulkAll" Content="Ignorar todas as vagas em revisão" />
             <StackPanel Orientation="Horizontal" Spacing="8">
               <Button x:Name="BulkPreviewButton" Content="Ver quantidade"  Classes="icon" Tag="&#xE721;"/>
               <TextBlock x:Name="BulkPreviewText" VerticalAlignment="Center" />
               <Button x:Name="BulkApplyButton" Classes="danger" IsVisible="False" />
-              <local:HelpMark Text="Afeta somente vagas em “Vale a pena olhar”. País procura o texto na localização da vaga. Datas no formato AAAA-MM-DD." />
+              <local:HelpMark Text="Afeta somente vagas em “Para revisar”. País procura o texto na localização da vaga." />
             </StackPanel>
           </StackPanel>
         </Expander>
       </StackPanel>
 
-      <!-- Logs -->
-      <Grid Grid.Row="3" x:Name="LogsPane" Classes="page" IsVisible="False" RowDefinitions="Auto,*" Margin="28,0">
-        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,10">
-          <Button x:Name="LogsRefreshButton" Content="Atualizar"  Classes="icon" Tag="&#xE72C;"/>
-          <Button x:Name="LogsCopyButton" Content="Copiar log inteiro" Classes="icon" Tag="&#xE8C8;"/>
-          <Button x:Name="LogsClearButton" Classes="icon danger" Content="Limpar logs"  Tag="&#xE74D;"/>
-          <Button x:Name="LogsClearCancel" Content="Cancelar" IsVisible="False" />
-        </StackPanel>
-        <Border Grid.Row="1" Classes="card" Padding="6">
-          <Grid>
-            <ListBox x:Name="LogsList" Classes="log" Background="Transparent" SelectionMode="Multiple" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-              <ListBox.ItemTemplate>
-                <DataTemplate x:DataType="d:LogEntry">
-                  <Grid ColumnDefinitions="118,72,110,*">
-                    <SelectableTextBlock ContextFlyout="{x:Null}" Text="{Binding CreatedAt, Converter={x:Static local:Palette.LogTime}}" Classes="muted" FontFamily="Cascadia Mono, Consolas" />
-                    <TextBlock Grid.Column="1" Text="{Binding Level}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Top" Margin="0,1,0,0"
-                               Foreground="{Binding Level, Converter={x:Static local:Palette.LevelForeground}}" />
-                    <SelectableTextBlock ContextFlyout="{x:Null}" Grid.Column="2" Text="{Binding Source}" Classes="muted" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
-                    <SelectableTextBlock ContextFlyout="{x:Null}" Grid.Column="3" Text="{Binding Message}" FontSize="13" TextWrapping="Wrap" />
-                  </Grid>
-                </DataTemplate>
-              </ListBox.ItemTemplate>
-            </ListBox>
-            <TextBlock x:Name="LogsEmpty" Text="Carregando…" Classes="muted" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-          </Grid>
-        </Border>
-      </Grid>
 
       <!-- Filas: uma subaba para a fila de IA (banco) e outra para as vagas do LinkedIn que a extensão mandou -->
       <TabControl Grid.Row="3" x:Name="QueueTabs" Classes="page" IsVisible="False" Margin="28,0">
         <TabItem x:Name="QueueAiTab" Header="Processamento de IA">
           <!-- botões em cima, lista à esquerda, detalhe (decisão, histórico, checklist) à direita -->
           <Grid RowDefinitions="Auto,*" ColumnDefinitions="*,12,1.3*" Margin="0,8,0,0">
-            <StackPanel Grid.ColumnSpan="3" Orientation="Horizontal" Spacing="8" Margin="0,0,0,10">
-              <Button x:Name="QueueEvaluateButton" Classes="icon primary" Content="Triar vagas novas"  Tag="&#xE9D9;"/>
-              <Button x:Name="QueueRetryAllButton" Content="Reenfileirar falhas"  Classes="icon" Tag="&#xE72C;"/>
-              <Button x:Name="QueueClearButton" Classes="icon danger" Content="Limpar concluídos"  Tag="&#xE74D;"/>
-              <Button x:Name="QueueClearCancel" Content="Cancelar" IsVisible="False" />
-              <local:HelpMark Text="Cada vaga nova entra aqui. A IA a compara com os seus currículos e a manda para “Vale a pena olhar” ou para as descartadas. Falhas são tentadas de novo até o limite de tentativas." />
+            <StackPanel Grid.ColumnSpan="3" Margin="0,0,0,10" Spacing="8">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button x:Name="QueuePauseButton" Classes="icon" Content="Parar tudo" Tag="&#xE71A;"
+                        ToolTip.Tip="Interrompe a fila de IA. Nada é apagado: o que estava em andamento volta para a fila."/>
+                <Button x:Name="QueueEvaluateButton" Classes="icon primary" Content="Triar vagas novas"  Tag="&#xE9D9;"/>
+                <Button x:Name="QueueRetryAllButton" Content="Reenfileirar falhas"  Classes="icon" Tag="&#xE72C;"/>
+                <Button x:Name="QueueClearButton" Classes="icon danger" Content="Limpar concluídos"  Tag="&#xE74D;"/>
+                <Button x:Name="QueueClearCancel" Content="Cancelar" IsVisible="False" />
+                <local:HelpMark Text="Cada vaga nova entra aqui. A IA a compara com os seus currículos e a manda para “Para revisar” ou para as descartadas. Falhas são tentadas de novo até o limite de tentativas." />
+              </StackPanel>
+              <Expander x:Name="QueueBulkExpander" Header="Cancelar em lote" HorizontalAlignment="Stretch" />
+              <Expander x:Name="QueueIgnoreExpander" Header="Ignorar em lote por título (sem IA)" HorizontalAlignment="Stretch" />
             </StackPanel>
             <Grid Grid.Row="1">
               <ListBox x:Name="QueueList" Classes="cards">
@@ -216,11 +183,21 @@
                 <StackPanel Spacing="10">
                   <TextBlock x:Name="QueueDetailTitle" Classes="h2" FontSize="18" TextWrapping="Wrap" Text="Selecione um item da fila" />
                   <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="QueueResumeOneButton" Classes="icon primary" Content="Retomar este" IsVisible="False" Tag="&#xE768;"
+                            ToolTip.Tip="Volta a processar este item. Os outros ficam como estão."/>
+                    <Button x:Name="QueueStopOneButton" Classes="icon" Content="Parar este" IsVisible="False" Tag="&#xE71A;"
+                            ToolTip.Tip="Para só este item. Ele fica na fila até você retomar."/>
                     <Button x:Name="QueueOpenButton" Content="Abrir vaga" IsVisible="False"  Classes="icon" Tag="&#xE8A7;"/>
                     <Button x:Name="QueueCancelButton" Classes="icon danger" Content="Cancelar item" IsVisible="False"  Tag="&#xE711;"/>
                     <Button x:Name="QueueRetryButton" Classes="icon primary" Content="Reenfileirar item" IsVisible="False"  Tag="&#xE72C;"/>
                   </StackPanel>
-                  <SelectableTextBlock x:Name="QueueDetailBody" TextWrapping="Wrap" LineHeight="21" />
+                  <StackPanel x:Name="QueueDecideRow" Orientation="Horizontal" Spacing="8" IsVisible="False">
+                    <Button x:Name="QueueApproveButton" Classes="icon primary" Content="Aprovar vaga" Tag="&#xE73E;"
+                            ToolTip.Tip="Você decide no lugar da IA: a vaga vai para 'Vale a pena olhar' (e para a candidatura automática, se estiver ligada) e sai da fila."/>
+                    <Button x:Name="QueueDiscardButton" Classes="icon danger" Content="Descartar vaga" Tag="&#xE74D;"
+                            ToolTip.Tip="Você decide no lugar da IA: a vaga vai para as ignoradas e sai da fila. Dá para mudar depois em Vagas."/>
+                  </StackPanel>
+                  <StackPanel x:Name="QueueDetailContent" Spacing="14" />
                 </StackPanel>
               </ScrollViewer>
             </Border>
@@ -229,11 +206,16 @@
         <TabItem x:Name="QueueLinkedInTab" Header="Vagas do LinkedIn">
           <!-- mesmo desenho: botões em cima, lista à esquerda, estado da fila e detalhe à direita -->
           <Grid RowDefinitions="Auto,*" ColumnDefinitions="*,12,1.3*" Margin="0,8,0,0">
-            <StackPanel Grid.ColumnSpan="3" Orientation="Horizontal" Spacing="8" Margin="0,0,0,10" MinHeight="36">
-              <Button x:Name="LinkedInResumeButton" Classes="icon primary" Content="Retomar agora" IsVisible="False" Tag="&#xE768;"/>
-              <Button x:Name="LinkedInClearButton" Classes="icon danger" Content="Esvaziar fila" Tag="&#xE74D;"/>
-              <Button x:Name="LinkedInClearCancel" Content="Cancelar" IsVisible="False" />
-              <local:HelpMark Text="A extensão envia as vagas e o Odradek lê a página pública de cada uma, importa e manda para a triagem. Se o LinkedIn pedir calma, a fila espera e continua sozinha. Os contadores e o histórico valem desde que o app foi aberto." />
+            <StackPanel Grid.ColumnSpan="3" Margin="0,0,0,10" Spacing="8">
+              <StackPanel Orientation="Horizontal" Spacing="8" MinHeight="36">
+                <Button x:Name="LinkedInPauseButton" Classes="icon" Content="Parar tudo" Tag="&#xE71A;"
+                        ToolTip.Tip="Para de ler as vagas. Elas ficam na fila, e as novas que chegarem esperam."/>
+                <Button x:Name="LinkedInResumeButton" Classes="icon primary" Content="Retomar agora" IsVisible="False" Tag="&#xE768;"/>
+                <Button x:Name="LinkedInClearButton" Classes="icon danger" Content="Esvaziar fila" Tag="&#xE74D;"/>
+                <Button x:Name="LinkedInClearCancel" Content="Cancelar" IsVisible="False" />
+                <local:HelpMark Text="A extensão envia as vagas e o Odradek lê a página pública de cada uma e manda para a triagem. Se o LinkedIn pedir calma, a fila espera e continua sozinha." />
+              </StackPanel>
+              <Expander x:Name="LinkedInBulkExpander" Header="Cancelar em lote" HorizontalAlignment="Stretch" />
             </StackPanel>
             <Grid Grid.Row="1">
               <ListBox x:Name="LinkedInList" Classes="cards">
@@ -255,6 +237,10 @@
                   <TextBlock x:Name="LinkedInStateText" TextWrapping="Wrap" LineHeight="21" />
                   <TextBlock x:Name="LinkedInDetailTitle" Classes="h2" FontSize="18" TextWrapping="Wrap" Margin="0,10,0,0" Text="Selecione uma vaga da fila" />
                   <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="LinkedInResumeOneButton" Classes="icon primary" Content="Ler só esta" IsVisible="False" Tag="&#xE768;"
+                            ToolTip.Tip="Volta a ler esta vaga. As outras ficam como estão."/>
+                    <Button x:Name="LinkedInStopOneButton" Classes="icon" Content="Parar esta" IsVisible="False" Tag="&#xE71A;"
+                            ToolTip.Tip="Não lê esta vaga até você retomar. As outras seguem."/>
                     <Button x:Name="LinkedInOpenButton" Content="Abrir no LinkedIn" IsVisible="False" Classes="icon" Tag="&#xE8A7;"/>
                     <Button x:Name="LinkedInViewJobButton" Content="Ver vaga" IsVisible="False" Classes="icon primary" Tag="&#xE8FD;"/>
                   </StackPanel>
@@ -267,9 +253,11 @@
         <TabItem x:Name="QueueIndeedTab" Header="Vagas do Indeed">
           <Grid RowDefinitions="Auto,*" ColumnDefinitions="*,12,1.3*" Margin="0,8,0,0">
             <StackPanel Grid.ColumnSpan="3" Orientation="Horizontal" Spacing="8" Margin="0,0,0,10" MinHeight="36">
+              <Button x:Name="IndeedStopButton" Classes="icon" Content="Parar tudo" Tag="&#xE71A;" IsEnabled="False"
+                      ToolTip.Tip="Pede à extensão que pare depois do lote em andamento. O que faltar fica na lista; para continuar, envie de novo pela extensão."/>
               <Button x:Name="IndeedClearButton" Classes="icon danger" Content="Esvaziar fila" Tag="&#xE74D;"/>
               <Button x:Name="IndeedClearCancel" Content="Cancelar" IsVisible="False" />
-              <local:HelpMark Text="Quem lê as vagas do Indeed é a sua própria aba, pela extensão: deixe o painel e a aba abertos até terminar. O Odradek mostra o andamento, importa as vagas que chegam e manda para a triagem; ele não acessa o Indeed. “Esvaziar fila” faz a extensão parar depois do lote em andamento. A lista, os contadores e o histórico valem desde que o app foi aberto." />
+              <local:HelpMark Text="Quem lê o Indeed é a sua própria aba, pela extensão: deixe o painel e a aba abertos até terminar. O Odradek só importa o que chega e manda para a triagem." />
             </StackPanel>
             <Grid Grid.Row="1">
               <ListBox x:Name="IndeedList" Classes="cards">
@@ -300,103 +288,197 @@
             </Border>
           </Grid>
         </TabItem>
+        <TabItem x:Name="QueueLogsTab" Header="Logs">
+        <Grid x:Name="LogsPane" RowDefinitions="Auto,*" Margin="0,12,0,0">
+          <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,10">
+            <Button x:Name="LogsRefreshButton" Content="Atualizar"  Classes="icon" Tag="&#xE72C;"/>
+            <Button x:Name="LogsCopyButton" Content="Copiar log inteiro" Classes="icon" Tag="&#xE8C8;"/>
+            <Button x:Name="LogsClearButton" Classes="icon danger" Content="Limpar logs"  Tag="&#xE74D;"/>
+            <Button x:Name="LogsClearCancel" Content="Cancelar" IsVisible="False" />
+          </StackPanel>
+          <Border Grid.Row="1" Classes="card" Padding="6">
+            <Grid>
+              <ListBox x:Name="LogsList" Classes="log" Background="Transparent" SelectionMode="Multiple" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="d:LogEntry">
+                    <Grid ColumnDefinitions="118,72,110,*">
+                      <SelectableTextBlock ContextFlyout="{x:Null}" Text="{Binding CreatedAt, Converter={x:Static local:Palette.LogTime}}" Classes="muted" FontFamily="Cascadia Mono, Consolas" />
+                      <TextBlock Grid.Column="1" Text="{Binding Level}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Top" Margin="0,1,0,0"
+                                 Foreground="{Binding Level, Converter={x:Static local:Palette.LevelForeground}}" />
+                      <SelectableTextBlock ContextFlyout="{x:Null}" Grid.Column="2" Text="{Binding Source}" Classes="muted" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+                      <SelectableTextBlock ContextFlyout="{x:Null}" Grid.Column="3" Text="{Binding Message}" FontSize="13" TextWrapping="Wrap" />
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <TextBlock x:Name="LogsEmpty" Text="Carregando…" Classes="muted" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+            </Grid>
+          </Border>
+        </Grid>
+        </TabItem>
+        <TabItem x:Name="QueueUsageTab" Header="Uso e cotas">
+        <ScrollViewer x:Name="UsagePane" Margin="0,12,0,0">
+          <!-- a margem direita é a folga da barra de rolagem, que senão passa por cima da borda dos cartões -->
+          <Grid ColumnDefinitions="*,12,*" RowDefinitions="Auto,12,Auto,12,Auto" VerticalAlignment="Top" Margin="0,0,12,0">
+            <Border Classes="card">
+              <StackPanel Spacing="10">
+                <TextBlock Text="Apify — consumo do ciclo" Classes="h2" />
+                <WrapPanel x:Name="ApifyFigure" IsVisible="False">
+                  <TextBlock x:Name="ApifyValue" Classes="stat" Margin="0,0,8,0" />
+                  <TextBlock x:Name="ApifyCaption" Classes="muted" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+                </WrapPanel>
+                <ProgressBar x:Name="ApifyBar" Minimum="0" Maximum="100" IsVisible="False" />
+                <TextBlock x:Name="ApifyText" TextWrapping="Wrap" LineHeight="21" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Column="2" Classes="card">
+              <StackPanel Spacing="10">
+                <TextBlock Text="TokenHarbor" Classes="h2" />
+                <WrapPanel x:Name="TokenHarborFigure" IsVisible="False">
+                  <TextBlock x:Name="TokenHarborValue" Classes="stat" Margin="0,0,8,0" />
+                  <TextBlock x:Name="TokenHarborCaption" Classes="muted" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+                </WrapPanel>
+                <ProgressBar x:Name="TokenHarborBar" Minimum="0" Maximum="100" IsVisible="False" />
+                <TextBlock x:Name="TokenHarborText" TextWrapping="Wrap" LineHeight="21" />
+              </StackPanel>
+            </Border>
+
+            <Border Grid.Row="2" Grid.ColumnSpan="3" Classes="card">
+              <StackPanel Spacing="12">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <TextBlock x:Name="AiTitle" Classes="h2" TextTrimming="CharacterEllipsis" />
+                  <local:HelpMark Text="Estimativa local, só das chamadas feitas por este aplicativo." />
+                </StackPanel>
+                <Grid ColumnDefinitions="1.1*,*,*,*,*" RowDefinitions="Auto,Auto,Auto,Auto">
+                  <TextBlock Grid.Column="1" Text="Chamadas" Classes="muted column" />
+                  <TextBlock Grid.Column="2" Text="Erros de cota" Classes="muted column" />
+                  <TextBlock Grid.Column="3" Text="Tokens de entrada" Classes="muted column" />
+                  <TextBlock Grid.Column="4" Text="Tokens de saída" Classes="muted column" />
+
+                  <StackPanel Grid.Row="1" VerticalAlignment="Center" Margin="0,8">
+                    <TextBlock Text="Hoje" FontWeight="SemiBold" />
+                    <TextBlock x:Name="AiDayLabel" Classes="muted" />
+                  </StackPanel>
+                  <TextBlock x:Name="AiDayCalls" Grid.Row="1" Grid.Column="1" Classes="figure" />
+                  <TextBlock x:Name="AiDayQuota" Grid.Row="1" Grid.Column="2" Classes="figure" />
+                  <TextBlock x:Name="AiDayIn" Grid.Row="1" Grid.Column="3" Classes="figure" />
+                  <TextBlock x:Name="AiDayOut" Grid.Row="1" Grid.Column="4" Classes="figure" />
+
+                  <Border Grid.Row="2" Grid.ColumnSpan="5" Height="1" Background="{DynamicResource CardBorder}" />
+
+                  <StackPanel Grid.Row="3" VerticalAlignment="Center" Margin="0,8,0,0">
+                    <TextBlock Text="Mês" FontWeight="SemiBold" />
+                    <TextBlock x:Name="AiMonthLabel" Classes="muted" />
+                  </StackPanel>
+                  <TextBlock x:Name="AiMonthCalls" Grid.Row="3" Grid.Column="1" Classes="figure" />
+                  <TextBlock x:Name="AiMonthQuota" Grid.Row="3" Grid.Column="2" Classes="figure" />
+                  <TextBlock x:Name="AiMonthIn" Grid.Row="3" Grid.Column="3" Classes="figure" />
+                  <TextBlock x:Name="AiMonthOut" Grid.Row="3" Grid.Column="4" Classes="figure" />
+                </Grid>
+                <StackPanel x:Name="ProviderUsagePanel" Spacing="8" IsVisible="False">
+                  <Border Height="1" Background="{DynamicResource CardBorder}" />
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBlock Text="Provedores de reserva — hoje (UTC)" Classes="h2" />
+                    <local:HelpMark Text="Só entram os ligados e com chave salva. O app pula o provedor quando o limite gratuito do dia se esgota." />
+                  </StackPanel>
+                  <StackPanel x:Name="ProviderUsageList" Spacing="6" />
+                </StackPanel>
+              </StackPanel>
+            </Border>
+
+            <Border Grid.Row="4" Classes="card">
+              <StackPanel Spacing="10">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <TextBlock Text="Backup na nuvem" Classes="h2" />
+                  <local:HelpMark Text="Roda uma vez por dia e ao sair do app. O destino é configurado em Configurações › Contas e chaves." />
+                </StackPanel>
+                <TextBlock x:Name="BackupText" TextWrapping="Wrap" LineHeight="21" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Row="4" Grid.Column="2" Classes="card">
+              <StackPanel Spacing="10">
+                <TextBlock Text="Banco de dados local" Classes="h2" />
+                <WrapPanel>
+                  <TextBlock x:Name="StorageValue" Classes="stat" Margin="0,0,8,0" />
+                  <TextBlock x:Name="StorageCaption" Classes="muted" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+                </WrapPanel>
+                <TextBlock x:Name="StorageText" TextWrapping="Wrap" LineHeight="21" />
+                <SelectableTextBlock x:Name="StoragePath" Classes="muted" TextTrimming="CharacterEllipsis" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <Button x:Name="CompactButton" Classes="icon" Content="Compactar banco" Tag="&#xE72C;"/>
+                  <Button x:Name="CompactCancel" Content="Cancelar" IsVisible="False" />
+                  <local:HelpMark Text="Devolve ao disco o espaço livre que ficou dentro do banco." />
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </Grid>
+        </ScrollViewer>
+        </TabItem>
       </TabControl>
 
-      <!-- Currículos (montado em código) -->
-      <ScrollViewer Grid.Row="3" x:Name="ResumesPane" Classes="page" IsVisible="False" Margin="28,0"><StackPanel x:Name="ResumesHost" Spacing="12" MaxWidth="900" HorizontalAlignment="Left" /></ScrollViewer>
+      <!-- Candidaturas: tela própria (era uma aba de Filas) -->
+      <Grid Grid.Row="3" x:Name="ApplyPane" Classes="page" IsVisible="False" Margin="28,0" RowDefinitions="Auto,Auto,*" ColumnDefinitions="*,12,1.3*">
+        <StackPanel Grid.ColumnSpan="3" Margin="0,0,0,10" Spacing="8">
+          <StackPanel Orientation="Horizontal" Spacing="8" MinHeight="36">
+            <Button x:Name="ApplyPauseButton" Classes="icon" Content="Parar tudo" Tag="&#xE71A;"
+                    ToolTip.Tip="Interrompe as candidaturas. Nada é apagado. Uma que já clicou em enviar termina antes."/>
+            <Button x:Name="ApplyBackfillButton" Classes="icon" Content="Candidatar às vagas “Para revisar”" Tag="&#xE724;"/>
+            <Button x:Name="ApplyBackfillCancel" Content="Cancelar" IsVisible="False" />
+            <local:HelpMark Text="Com a candidatura automática ligada (Configurações › Triagem), cada vaga em “Para revisar” é aberta num navegador em segundo plano e preenchida só com os seus dados. O que o perfil não responde vira uma pergunta aqui; captcha ou travamento voltam para você." />
+          </StackPanel>
+          <Expander x:Name="ApplyBulkExpander" Header="Cancelar em lote" HorizontalAlignment="Stretch" />
+        </StackPanel>
+        <ListBox x:Name="ApplyFilters" Grid.Row="1" Grid.ColumnSpan="3" Classes="chips" Margin="0,0,0,4" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+          <ListBox.ItemsPanel><ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate></ListBox.ItemsPanel>
+        </ListBox>
+        <Grid Grid.Row="2">
+          <ListBox x:Name="ApplyList" Classes="cards">
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="local:ApplyRunRow">
+                <StackPanel Spacing="2">
+                  <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding Subtitle}" Classes="muted" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <TextBlock x:Name="ApplyEmpty" Text="Nenhuma candidatura automática ainda." Classes="muted" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+        </Grid>
+        <Border Grid.Row="2" Grid.Column="2" Classes="card">
+          <ScrollViewer>
+            <StackPanel Spacing="10">
+              <TextBlock x:Name="ApplyDetailTitle" Classes="h2" FontSize="18" TextWrapping="Wrap" Text="Selecione uma candidatura" />
+              <TextBlock x:Name="ApplyDetailState" TextWrapping="Wrap" LineHeight="21" />
+              <TextBlock x:Name="ApplyDetailTodo" TextWrapping="Wrap" LineHeight="21" FontWeight="SemiBold" IsVisible="False" />
+              <WrapPanel x:Name="ApplyButtons" Orientation="Horizontal">
+                <Button x:Name="ApplyResumeOneButton" Content="Retomar esta" IsVisible="False" Classes="icon primary" Tag="&#xE768;" Margin="0,0,8,8"
+                        ToolTip.Tip="Volta a fazer esta candidatura. As outras ficam como estão."/>
+                <Button x:Name="ApplyStopOneButton" Content="Parar esta" IsVisible="False" Classes="icon" Tag="&#xE71A;" Margin="0,0,8,8"
+                        ToolTip.Tip="Para só esta candidatura. Ela fica na fila até você retomar."/>
+                <Button x:Name="ApplyApproveButton" Content="Aprovar envio" IsVisible="False" Classes="icon primary" Tag="&#xE73E;" Margin="0,0,8,8"/>
+                <Button x:Name="ApplyRejectButton" Content="Não enviar" IsVisible="False" Classes="icon" Tag="&#xE711;" Margin="0,0,8,8"/>
+                <Button x:Name="ApplyLoginButton" Content="Entrar no navegador da automação" IsVisible="False" Classes="icon primary" Tag="&#xE77B;" Margin="0,0,8,8"
+                        ToolTip.Tip="Abre o navegador que faz as candidaturas, na página de login do site. Entre uma vez e feche a janela: o login fica salvo nele e a candidatura recomeça." />
+                <Button x:Name="ApplyOpenButton" Content="Abrir no meu navegador" IsVisible="False" Classes="icon" Tag="&#xE8A7;" Margin="0,0,8,8"/>
+                <Button x:Name="ApplyAppliedButton" Content="Marcar como candidatada" IsVisible="False" Classes="icon" Tag="&#xE73E;" Margin="0,0,8,8"/>
+                <Button x:Name="ApplyDiscardButton" Content="Descartar vaga" IsVisible="False" Classes="icon danger" Tag="&#xE74D;" Margin="0,0,8,8"/>
+                <Button x:Name="ApplyRetryButton" Content="Tentar de novo" IsVisible="False" Classes="icon" Tag="&#xE72C;" Margin="0,0,8,8"/>
+                <Button x:Name="ApplyCancelButton" Content="Cancelar candidatura" IsVisible="False" Classes="icon danger" Tag="&#xE711;" Margin="0,0,8,8"/>
+                <Button x:Name="ApplyViewJobButton" Content="Ver vaga" IsVisible="False" Classes="icon" Tag="&#xE8FD;" Margin="0,0,8,8"/>
+              </WrapPanel>
+              <StackPanel x:Name="ApplyQuestionsHost" Spacing="8" IsVisible="False" />
+              <Image x:Name="ApplyScreenshot" IsVisible="False" MaxHeight="420" Stretch="Uniform" HorizontalAlignment="Left" Cursor="Hand" />
+              <SelectableTextBlock x:Name="ApplyDetailBody" TextWrapping="Wrap" LineHeight="21" />
+              <TextBlock x:Name="ApplyHistoryTitle" Text="Histórico" Classes="h2" FontSize="15" IsVisible="False" Margin="0,6,0,0" />
+              <StackPanel x:Name="ApplyHistoryHost" Spacing="6" />
+            </StackPanel>
+          </ScrollViewer>
+        </Border>
+      </Grid>
+
       <!-- Visão geral (montada em código a partir do resumo do banco) -->
       <ScrollViewer Grid.Row="3" x:Name="OverviewPane" Classes="page" IsVisible="False" Margin="28,0"><StackPanel x:Name="OverviewHost" Spacing="14" MaxWidth="1000" HorizontalAlignment="Left" /></ScrollViewer>
 
-      <!-- Uso e cotas -->
-      <!-- cotas lado a lado, o uso da IA em largura total e, embaixo, o que é do próprio app (backup e banco) -->
-      <ScrollViewer Grid.Row="3" x:Name="UsagePane" Classes="page" IsVisible="False" Margin="28,0,16,0">
-        <!-- a margem direita é a folga da barra de rolagem, que senão passa por cima da borda dos cartões -->
-        <Grid ColumnDefinitions="*,12,*" RowDefinitions="Auto,12,Auto,12,Auto" VerticalAlignment="Top" Margin="0,0,12,0">
-          <Border Classes="card">
-            <StackPanel Spacing="10">
-              <TextBlock Text="Apify — consumo do ciclo" Classes="h2" />
-              <WrapPanel x:Name="ApifyFigure" IsVisible="False">
-                <TextBlock x:Name="ApifyValue" Classes="stat" Margin="0,0,8,0" />
-                <TextBlock x:Name="ApifyCaption" Classes="muted" VerticalAlignment="Bottom" Margin="0,0,0,5" />
-              </WrapPanel>
-              <ProgressBar x:Name="ApifyBar" Minimum="0" Maximum="100" IsVisible="False" />
-              <TextBlock x:Name="ApifyText" TextWrapping="Wrap" LineHeight="21" />
-            </StackPanel>
-          </Border>
-          <Border Grid.Column="2" Classes="card">
-            <StackPanel Spacing="10">
-              <TextBlock Text="TokenHarbor" Classes="h2" />
-              <WrapPanel x:Name="TokenHarborFigure" IsVisible="False">
-                <TextBlock x:Name="TokenHarborValue" Classes="stat" Margin="0,0,8,0" />
-                <TextBlock x:Name="TokenHarborCaption" Classes="muted" VerticalAlignment="Bottom" Margin="0,0,0,5" />
-              </WrapPanel>
-              <ProgressBar x:Name="TokenHarborBar" Minimum="0" Maximum="100" IsVisible="False" />
-              <TextBlock x:Name="TokenHarborText" TextWrapping="Wrap" LineHeight="21" />
-            </StackPanel>
-          </Border>
-
-          <Border Grid.Row="2" Grid.ColumnSpan="3" Classes="card">
-            <StackPanel Spacing="12">
-              <StackPanel Orientation="Horizontal" Spacing="8">
-                <TextBlock x:Name="AiTitle" Classes="h2" TextTrimming="CharacterEllipsis" />
-                <local:HelpMark Text="Estimativa local, só das chamadas feitas por este aplicativo." />
-              </StackPanel>
-              <Grid ColumnDefinitions="1.1*,*,*,*,*" RowDefinitions="Auto,Auto,Auto,Auto">
-                <TextBlock Grid.Column="1" Text="Chamadas" Classes="muted column" />
-                <TextBlock Grid.Column="2" Text="Erros de cota" Classes="muted column" />
-                <TextBlock Grid.Column="3" Text="Tokens de entrada" Classes="muted column" />
-                <TextBlock Grid.Column="4" Text="Tokens de saída" Classes="muted column" />
-
-                <StackPanel Grid.Row="1" VerticalAlignment="Center" Margin="0,8">
-                  <TextBlock Text="Hoje" FontWeight="SemiBold" />
-                  <TextBlock x:Name="AiDayLabel" Classes="muted" />
-                </StackPanel>
-                <TextBlock x:Name="AiDayCalls" Grid.Row="1" Grid.Column="1" Classes="figure" />
-                <TextBlock x:Name="AiDayQuota" Grid.Row="1" Grid.Column="2" Classes="figure" />
-                <TextBlock x:Name="AiDayIn" Grid.Row="1" Grid.Column="3" Classes="figure" />
-                <TextBlock x:Name="AiDayOut" Grid.Row="1" Grid.Column="4" Classes="figure" />
-
-                <Border Grid.Row="2" Grid.ColumnSpan="5" Height="1" Background="{DynamicResource CardBorder}" />
-
-                <StackPanel Grid.Row="3" VerticalAlignment="Center" Margin="0,8,0,0">
-                  <TextBlock Text="Mês" FontWeight="SemiBold" />
-                  <TextBlock x:Name="AiMonthLabel" Classes="muted" />
-                </StackPanel>
-                <TextBlock x:Name="AiMonthCalls" Grid.Row="3" Grid.Column="1" Classes="figure" />
-                <TextBlock x:Name="AiMonthQuota" Grid.Row="3" Grid.Column="2" Classes="figure" />
-                <TextBlock x:Name="AiMonthIn" Grid.Row="3" Grid.Column="3" Classes="figure" />
-                <TextBlock x:Name="AiMonthOut" Grid.Row="3" Grid.Column="4" Classes="figure" />
-              </Grid>
-            </StackPanel>
-          </Border>
-
-          <Border Grid.Row="4" Classes="card">
-            <StackPanel Spacing="10">
-              <StackPanel Orientation="Horizontal" Spacing="8">
-                <TextBlock Text="Backup na nuvem" Classes="h2" />
-                <local:HelpMark Text="Roda uma vez por dia e ao sair do app. O destino é configurado em Configurações › Contas e chaves." />
-              </StackPanel>
-              <TextBlock x:Name="BackupText" TextWrapping="Wrap" LineHeight="21" />
-            </StackPanel>
-          </Border>
-          <Border Grid.Row="4" Grid.Column="2" Classes="card">
-            <StackPanel Spacing="10">
-              <TextBlock Text="Banco de dados local" Classes="h2" />
-              <WrapPanel>
-                <TextBlock x:Name="StorageValue" Classes="stat" Margin="0,0,8,0" />
-                <TextBlock x:Name="StorageCaption" Classes="muted" VerticalAlignment="Bottom" Margin="0,0,0,5" />
-              </WrapPanel>
-              <TextBlock x:Name="StorageText" TextWrapping="Wrap" LineHeight="21" />
-              <SelectableTextBlock x:Name="StoragePath" Classes="muted" TextTrimming="CharacterEllipsis" />
-              <StackPanel Orientation="Horizontal" Spacing="8">
-                <Button x:Name="CompactButton" Classes="icon" Content="Compactar banco" Tag="&#xE72C;"/>
-                <Button x:Name="CompactCancel" Content="Cancelar" IsVisible="False" />
-                <local:HelpMark Text="Devolve ao disco o espaço livre que ficou dentro do banco." />
-              </StackPanel>
-            </StackPanel>
-          </Border>
-        </Grid>
-      </ScrollViewer>
 
       <!-- Assistente: pergunta de formulário → resposta pronta para colar (perfil + currículos analisados) -->
       <Grid Grid.Row="3" x:Name="AssistantPane" Classes="page" IsVisible="False" RowDefinitions="*,Auto" MaxWidth="760" HorizontalAlignment="Left" Margin="28,0">
@@ -418,7 +500,37 @@
       </Grid>
 
       <!-- Configurações: 4 abas editáveis com rascunho -->
-      <TabControl Grid.Row="3" x:Name="SettingsTabs" Classes="page" IsVisible="False" Margin="28,0" />
+      <TabControl Grid.Row="3" x:Name="SettingsTabs" Classes="page" IsVisible="False" Margin="28,0">
+        <TabItem x:Name="SettingsResumesTab" Header="Currículos">
+          <ScrollViewer Margin="0,12,0,0"><StackPanel x:Name="ResumesHost" Spacing="12" MaxWidth="900" HorizontalAlignment="Left" /></ScrollViewer>
+        </TabItem>
+        <TabItem x:Name="SettingsSavedTab" Header="Respostas salvas">
+        <Grid RowDefinitions="Auto,*" Margin="0,12,12,0">
+              <StackPanel Margin="0,0,0,10" Spacing="8">
+                <StackPanel Orientation="Horizontal" Spacing="8" MinHeight="36">
+                  <Button x:Name="SavedClearButton" Classes="icon danger" Content="Apagar todas" Tag="&#xE74D;"/>
+                  <Button x:Name="SavedClearCancel" Content="Cancelar" IsVisible="False" />
+                  <local:HelpMark Text="Respostas que você marcou como “Salvar” ao responder um formulário. A próxima candidatura com a mesma pergunta usa esta resposta. Apagar faz a pergunta voltar para você." />
+                </StackPanel>
+                <TextBlock x:Name="SavedSummary" Classes="muted" TextWrapping="Wrap" />
+              </StackPanel>
+              <ScrollViewer Grid.Row="1">
+                <StackPanel x:Name="SavedHost" Spacing="8" />
+              </ScrollViewer>
+            </Grid>
+        </TabItem>
+        <TabItem x:Name="SettingsThemeTab" Header="Aparência">
+          <StackPanel Margin="0,12,12,12" Width="720" HorizontalAlignment="Left">
+            <Border Classes="card">
+              <StackPanel Spacing="8">
+                <TextBlock Text="Tema" Classes="h2" />
+                <TextBlock Text="Igual ao Windows acompanha o modo claro ou escuro do sistema." Classes="muted" />
+                <ComboBox x:Name="ThemeBox" MinWidth="260" HorizontalAlignment="Left" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </TabItem>
+      </TabControl>
 
       <!-- Vagas -->
       <Grid Grid.Row="3" x:Name="JobsPane" Classes="page" ColumnDefinitions="*,12,1.1*" Margin="28,0">
@@ -428,7 +540,7 @@
               <DataTemplate x:DataType="d:JobRecord">
                 <Grid ColumnDefinitions="34,12,*" RowDefinitions="Auto,Auto,Auto">
                   <!-- anel da nota: trilha + arco proporcional (cor pela faixa da nota) -->
-                  <Grid Grid.RowSpan="3" Width="34" Height="34" VerticalAlignment="Top">
+                  <Grid Grid.RowSpan="3" Width="34" Height="34" VerticalAlignment="Top" Classes="ring">
                     <Ellipse Stroke="{DynamicResource NeutralSoft}" StrokeThickness="3" />
                     <Arc StartAngle="-90" SweepAngle="{Binding MatchScore, Converter={x:Static local:Palette.ScoreSweep}}" StrokeThickness="3" StrokeLineCap="Round"
                          Stroke="{Binding MatchScore, Converter={x:Static local:Palette.ScoreForeground}}" />
@@ -440,8 +552,9 @@
                       <Run Text="{Binding Company}" /><Run Text=" · " /><Run Text="{Binding Location}" /><Run Text=" · " /><Run Text="{Binding Source, Converter={x:Static local:Palette.SourceLabel}}" />
                     </TextBlock>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" Margin="8,0,0,0">
-                      <Button Classes="row primary" Content="Candidatar" Tag="applied" IsVisible="{Binding Status, Converter={x:Static local:Palette.CanApply}}" />
-                      <Button Classes="row" Content="Salvar" Tag="saved" IsVisible="{Binding Status, Converter={x:Static local:Palette.CanSave}}" />
+                      <!-- uma ação principal e a de descartar; salvar, candidatura automática e o resto ficam no detalhe, que já vem aberto -->
+                      <Button Classes="row primary" Content="Candidatar" Tag="open" IsVisible="{Binding Status, Converter={x:Static local:Palette.CanApply}}"
+                              ToolTip.Tip="Abre a vaga no navegador. Depois de enviar, marque como candidatada no detalhe." />
                       <Button Classes="row ghost" Content="Ignorar" Tag="ignored" IsVisible="{Binding Status, Converter={x:Static local:Palette.CanIgnore}}" />
                     </StackPanel>
                   </Grid>
@@ -471,14 +584,29 @@
               </Border>
               <SelectableTextBlock x:Name="DetailMeta" Classes="muted" TextWrapping="Wrap" />
               <WrapPanel x:Name="JobButtons" IsVisible="False">
-                <Button x:Name="OpenJobButton" Content="Abrir vaga" Margin="0,0,8,8"  Classes="icon" Tag="&#xE8A7;"/>
-                <Button x:Name="CopyJobButton" Content="Copiar vaga" Margin="0,0,8,8"  Classes="icon" Tag="&#xE8C8;"/>
-                <Button x:Name="AppliedButton" Classes="icon primary" Content="Marcar aplicada" Margin="0,0,8,8"  Tag="&#xE73E;"/>
-                <Button x:Name="SavedButton" Content="Salvar" Margin="0,0,8,8"  Classes="icon" Tag="&#xE734;"/>
-                <Button x:Name="IgnoredButton" Classes="icon danger" Content="Ignorar" Margin="0,0,8,8"  Tag="&#xE711;"/>
-                <Button x:Name="WorthButton" Content="Mover para revisão" Margin="0,0,8,8"  Classes="icon" Tag="&#xE7B3;"/>
-                <Button x:Name="LetterTxtButton" Content="Carta em TXT" Margin="0,0,8,8"  Classes="icon" Tag="&#xE8A5;"/>
-                <Button x:Name="LetterPdfButton" Content="Carta em PDF" Margin="0,0,8,8"  Classes="icon" Tag="&#xEA90;"/>
+                <!-- no máximo quatro ações à vista (a principal em destaque); o resto fica no menu "⋯" -->
+                <Button x:Name="AutoApplyButton" Content="Candidatura automática" Margin="0,0,8,8" Classes="icon primary" Tag="&#xE768;" IsVisible="False"
+                        ToolTip.Tip="O Odradek abre a vaga em segundo plano, preenche com os seus dados e envia (com a sua aprovação, se ligada). Acompanhe em Candidaturas." />
+                <Button x:Name="AppliedButton" Classes="icon primary" Content="Marcar como candidatada" Margin="0,0,8,8"  Tag="&#xE73E;"
+                        ToolTip.Tip="Use depois de enviar a candidatura por conta própria. Atalho: C" />
+                <Button x:Name="SavedButton" Content="Salvar vaga" Margin="0,0,8,8"  Classes="icon" Tag="&#xE734;" ToolTip.Tip="Atalho: S"/>
+                <Button x:Name="IgnoredButton" Classes="icon danger" Content="Ignorar" Margin="0,0,8,8"  Tag="&#xE711;" ToolTip.Tip="Atalho: I. O aviso que aparece tem “Desfazer”."/>
+                <Button x:Name="WorthButton" Content="Voltar para revisão" Margin="0,0,8,8"  Classes="icon" Tag="&#xE7B3;" ToolTip.Tip="Atalho: R"/>
+                <Button x:Name="MoreButton" Margin="0,0,8,8" AutomationProperties.Name="Mais ações" ToolTip.Tip="Mais ações">
+                  <TextBlock Classes="glyph" FontSize="14" Text="&#xE712;" />
+                  <Button.Flyout>
+                    <Flyout Placement="BottomEdgeAlignedLeft">
+                      <StackPanel x:Name="MoreMenu" MinWidth="200" Spacing="2">
+                        <Button x:Name="OpenJobButton" Content="Abrir vaga" Classes="icon menu" Tag="&#xE8A7;" ToolTip.Tip="Atalho: O"/>
+                        <Button x:Name="CopyJobButton" Content="Copiar vaga" Classes="icon menu" Tag="&#xE8C8;"/>
+                        <Button x:Name="LetterGenerateButton" Content="Gerar carta" Classes="icon menu" Tag="&#xE70F;" IsVisible="False"
+                                ToolTip.Tip="Gera a carta de apresentação com a IA para esta vaga (vagas que a triagem não aprovou não têm carta)." />
+                        <Button x:Name="LetterTxtButton" Content="Carta em TXT" Classes="icon menu" Tag="&#xE8A5;"/>
+                        <Button x:Name="LetterPdfButton" Content="Carta em PDF" Classes="icon menu" Tag="&#xEA90;"/>
+                      </StackPanel>
+                    </Flyout>
+                  </Button.Flyout>
+                </Button>
               </WrapPanel>
               <Border Classes="notice" IsVisible="{Binding #EmailPanel.IsVisible}">
                 <StackPanel x:Name="EmailPanel" IsVisible="False" Spacing="6">

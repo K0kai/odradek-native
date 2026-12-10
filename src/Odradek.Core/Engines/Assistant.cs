@@ -15,6 +15,38 @@ public sealed class Assistant(Database db, AiClient ai, Func<string, string>? se
     public const int MaxHistoryTurns = 8;
     public const int MaxAnswerChars = 2000;
     public const int ResumeBudget = 6000;
+    /// <summary>Turnos anteriores que voltam ao prompt (cada pergunta paga o histórico de novo) e o tamanho máximo de cada um.</summary>
+    public const int PromptHistoryTurns = 6, PromptHistoryChars = 800;
+    public const int ProfileQuestionMaxChars = 100;
+
+    private static readonly string[] ProfileTerms =
+    [
+        "nome completo", "seu nome", "your name", "full name", "e-mail", "email", "telefone", "celular", "whatsapp", "phone", "linkedin",
+        "cidade", "city", "endereço", "endereco", "address", "cep", "postal", "estado", "state", "país", "pais", "country", "cpf",
+        "salário", "salario", "pretensão", "pretensao", "salary", "expected compensation", "empresa atual", "current company", "tipo de contrato", "contract type",
+    ];
+    private static readonly string[] HistoryTerms =
+    [
+        "experiência", "experiencia", "experience", "anos", "years", "projeto", "project", "por que", "why", "como", "how", "descreva", "describe",
+        "habilidade", "skill", "formação", "formacao", "education", "histórico", "historico", "history", "conte", "tell",
+    ];
+
+    /// <summary>
+    /// Pergunta curta só de dado cadastral (nome, e-mail, telefone, cidade, salário…): o perfil do painel basta e os currículos
+    /// (a maior parte do prompt) ficam de fora. Se o perfil não tiver a resposta, o Assistente refaz com o contexto completo.
+    /// </summary>
+    public static bool IsProfileQuestion(string question)
+    {
+        var text = (question ?? "").Trim().ToLowerInvariant();
+        return text.Length is > 0 and <= ProfileQuestionMaxChars && ProfileTerms.Any(text.Contains) && !HistoryTerms.Any(text.Contains);
+    }
+
+    private static bool NeedsMoreContext(string answer) =>
+        answer.StartsWith("FALTA", StringComparison.OrdinalIgnoreCase) || answer.StartsWith("MISSING", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Só os últimos turnos, cada um limitado: o histórico é reenviado inteiro a cada pergunta.</summary>
+    public static List<Turn> TrimHistory(IReadOnlyList<Turn> turns) =>
+        turns.Skip(Math.Max(0, turns.Count - PromptHistoryTurns)).Select(t => t with { Content = Text.Take(t.Content, PromptHistoryChars) }).ToList();
 
     public sealed record Turn(string Role, string Content);
 
@@ -80,8 +112,20 @@ public sealed class Assistant(Database db, AiClient ai, Func<string, string>? se
         return Text.Take(summary, ResumeBudget);
     }
 
+    /// <summary>Os dois currículos juntos sem repetição, quando os dois têm análise estruturada; senão nulo e vale o dossiê de cada um.</summary>
+    private static DossierMerge.Result? MergedResumes(Func<string, (string Summary, string AnalysisJson)?> resume)
+    {
+        static JsonObject? Parse((string Summary, string AnalysisJson)? row)
+        {
+            if (row is null || row.Value.AnalysisJson.Trim().Length == 0) return null;
+            try { return JsonNode.Parse(row.Value.AnalysisJson) as JsonObject is { Count: > 0 } data ? data : null; }
+            catch (JsonException) { return null; }
+        }
+        return Parse(resume("pt")) is { } pt && Parse(resume("en")) is { } en ? DossierMerge.Compose(pt, "pt", en, "en") : null;
+    }
+
     /// <summary>Contexto do prompt: perfil do painel + fatos + dossiê dos currículos.</summary>
-    public static string BuildContext(IReadOnlyDictionary<string, string> cfg, Func<string, (string Summary, string AnalysisJson)?> resume, string extra = "")
+    public static string BuildContext(IReadOnlyDictionary<string, string> cfg, Func<string, (string Summary, string AnalysisJson)?> resume, string extra = "", bool mergeResumes = false)
     {
         var parts = new List<string>();
         var profile = PanelProfileBlock(cfg);
@@ -92,11 +136,19 @@ public sealed class Assistant(Database db, AiClient ai, Func<string, string>? se
         var factsEn = Cfg(cfg, "candidate_facts_en");
         if (factsPt.Length > 0) parts.Add("Candidate facts (PT):\n" + Text.Take(factsPt, 3000));
         if (factsEn.Length > 0) parts.Add("Candidate facts (EN):\n" + Text.Take(factsEn, 3000));
-        foreach (var (lang, title) in new[] { ("pt", "Resume dossier (PT)"), ("en", "Resume dossier (EN)") })
+        var merged = mergeResumes ? MergedResumes(resume) : null;
+        if (merged is not null)
         {
-            var dossier = ResumeDossier(resume(lang), lang);
-            if (dossier.Length > 0) parts.Add($"{title}:\n{dossier}");
+            parts.Add($"Resume dossier ({merged.PrimaryLanguage.ToUpperInvariant()}):\n{Text.Take(merged.Primary, ResumeBudget)}");
+            if (merged.Addendum.Length > 0)
+                parts.Add($"Resume dossier ({merged.SecondaryLanguage.ToUpperInvariant()}), only what the dossier above does not already say:\n{Text.Take(merged.Addendum, ResumeBudget / 2)}");
         }
+        else
+            foreach (var (lang, title) in new[] { ("pt", "Resume dossier (PT)"), ("en", "Resume dossier (EN)") })
+            {
+                var dossier = ResumeDossier(resume(lang), lang);
+                if (dossier.Length > 0) parts.Add($"{title}:\n{dossier}");
+            }
         if (extra.Length > 0) parts.Add(extra);
         var context = string.Join("\n\n", parts).Trim();
         return context.Length > 0 ? context : "[no profile or resume data available]";
@@ -146,6 +198,11 @@ B) A hypothetical, technical, or case question that asks how the candidate WOULD
 - Answer every part of the question. Pick the few checks that matter most, make them concrete, and say how you would know they worked. Depth on those beats a complete checklist.
 - Mention the candidate's own experience only when the context supports it. A proposed approach must never be presented as something the candidate has already done.
 - Usually 500 to 1200 characters.
+C) A question about how the candidate WORKS — "how do you make sure / guarantee / keep X", "what is your process for", "how do you usually handle", "which practices do you follow" — is category B, not A: it asks about the way they work, not for a specific past event. Answer it as their way of working, in the first person, using their real stack, tools and habits from the context. Rules for it:
+- Say what they do and why it works, concretely (code review, tests that run before merge, small deploys, monitoring after release, and so on), grounded in the technologies the context actually shows.
+- Never attach a number, employer, product, incident or result that the context does not state, and do not claim a certification, licence or years of experience.
+- If the question ties the practice to something only the candidate knows (a specific past incident, a metric, a team size), answer the practice and leave that part out rather than inventing it.
+- Never reply FALTA/MISSING to this kind of question: it is answerable from the way they work. Only a question that is really asking for their data, history or documents goes to A.
 If one question mixes both kinds (for example "Have you done X? How would you do it?"), answer the approach, and state experience only as far as the context supports it.
 
 Voice (for every answer written in sentences; plain values such as a name, date or number stay as they are):
@@ -194,14 +251,21 @@ Candidate context:
         using (var connection = db.Open())
             resumes = connection.Query<(string Language, string? Summary, string? Json)>("SELECT language, analysis_summary AS Summary, analysis_json AS Json FROM resumes")
                 .ToDictionary(r => r.Language, r => (r.Summary ?? "", r.Json ?? ""));
-        var turns = NormalizeHistory(history);
+        var turns = TrimHistory(NormalizeHistory(history));
         // Site currículo e documentos de apoio: só o que tem a ver com a pergunta (e com a anterior, para "e como você resolveu?").
         var relevance = $"{question} {turns.LastOrDefault(t => t.Role == "user")?.Content}";
-        var extra = SupportDocs.ContextBlock(db, relevance, SupportDocs.AssistantBudget);
-        var context = BuildContext(cfg, lang => resumes.TryGetValue(lang, out var row) ? row : null, extra);
-        var prompt = BuildPrompt(Text.Take(question, MaxQuestionChars), context, turns);
         var used = model;
-        var answer = (await ai.TextAsync(prompt, new AiCall(provider, model, apiKey), maxOutputTokens: 800, temperature: 0.2, timeoutSeconds: 90, onModel: reported => used = reported, ct: ct) ?? "").Trim();
+        async Task<string> AskAsync(bool profileOnly)
+        {
+            var extra = profileOnly ? "" : SupportDocs.ContextBlock(db, relevance, SupportDocs.AssistantBudget);
+            var context = BuildContext(cfg, lang => profileOnly ? null : resumes.TryGetValue(lang, out var row) ? row : null, extra, mergeResumes: true);
+            var prompt = BuildPrompt(Text.Take(question, MaxQuestionChars), context, turns);
+            return (await ai.TextAsync(prompt, new AiCall(provider, model, apiKey, Interactive: true), maxOutputTokens: 800, temperature: 0.2, timeoutSeconds: 45, onModel: reported => used = reported, ct: ct) ?? "").Trim();
+        }
+        // Pergunta cadastral: tenta só com o perfil (uma fração dos tokens) e só refaz com os currículos se o perfil não responder.
+        var profileOnly = turns.Count == 0 && IsProfileQuestion(question);
+        var answer = await AskAsync(profileOnly);
+        if (profileOnly && NeedsMoreContext(answer)) answer = await AskAsync(false);
         if (answer.Length == 0) throw new ActionException("A IA não retornou resposta.");
         // O rótulo é o nome do modelo ou "tokenharbor/modelo" quando um reserva respondeu.
         var (usedProvider, usedModel) = AiClient.SplitModelLabel(provider, used);

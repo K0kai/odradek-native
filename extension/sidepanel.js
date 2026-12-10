@@ -1148,6 +1148,17 @@ async function collectIndeedJobsInPage() {
   const jobs = new Map(); // jobkey -> card
   const keyFromHref = (href) => (String(href || "").match(/[?&]jk=([0-9a-f]{16})(?![0-9a-z])/i) || [])[1] || "";
   const textOf = (root, selector) => (root?.querySelector(selector)?.textContent || "").replace(/\s+/g, " ").trim();
+  // Indeed shows "Remoto" / "Home office" as a chip next to the city, outside the description, so it is read here. Only the location and
+  // the attribute chips of the card are looked at: the card's description excerpt may list "Home office" as a benefit.
+  // (Same label rule as in fetchIndeedDetailsInPage: these functions are injected on their own and cannot share code.)
+  const markedRemote = (card) => {
+    const label = /^(?:(?:trabalho|vaga|modelo(?: de trabalho)?|local(?: de trabalho)?|work(?: location| model)?|location)\s*:?\s*)?(?:100%\s*)?(?:remot[oa]|home[\s-]?office|remote|teletrabalho)(?:\s+(?:em|in)\b.*)?$/i;
+    const says = (el) => {
+      const text = el.textContent.replace(/\s+/g, " ").trim();
+      return text.length <= 80 && text.split(/[•·|]/).some((part) => label.test(part.trim()));
+    };
+    return [...card.querySelectorAll("[data-testid='text-location'], [data-testid*='attribute_snippet']")].some((root) => says(root) || [...root.querySelectorAll("*")].some(says));
+  };
   const harvest = () => {
     for (const el of document.querySelectorAll("[data-jk], a[href*='jk=']")) {
       const id = String(el.getAttribute("data-jk") || keyFromHref(el.getAttribute("href"))).toLowerCase();
@@ -1159,6 +1170,7 @@ async function collectIndeedJobsInPage() {
         company: textOf(card, "[data-testid='company-name'], .companyName"),
         location: textOf(card, "[data-testid='text-location'], .companyLocation"),
         posted: textOf(card, "[data-testid='myJobsStateDate'], span.date"),
+        remote: markedRemote(card),
       };
       const previous = jobs.get(id);
       if (!previous) jobs.set(id, found);
@@ -1184,7 +1196,7 @@ async function collectIndeedJobsInPage() {
 async function fetchIndeedDetailsInPage(cards, host, pauseFirst) {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const clean = (value) => String(value || "").replace(/\s+/g, " ").trim();
-  const result = { jobs: [], skipped: [], read: 0, blocked: false, wrongPage: false };
+  const result = { jobs: [], skipped: [], read: 0, blocked: false, wrongPage: false, remoteVia: {} };
   const jsonLd = (doc) => {
     for (const script of doc.querySelectorAll("script[type='application/ld+json']")) {
       try {
@@ -1193,6 +1205,24 @@ async function fetchIndeedDetailsInPage(cards, host, pauseFirst) {
       } catch (_) { /* another script may hold the posting */ }
     }
     return {};
+  };
+  // Whether the page itself calls the job remote: the structured data says so, or a "Remoto" / "Home office" chip does. Odradek does not
+  // find that in the description, and without it a remote job from another city is turned down for "not saying it is remote".
+  // Only the header and the summary are searched, never the description (a benefit list may say "Home office" on an on-site job).
+  // Returns what matched ("" when nothing did): "jsonld", or the test id and the short label, which Indeed diagnostics reports.
+  const markedRemote = (doc, posting) => {
+    if ([posting.jobLocationType].flat().some((type) => /telecommute/i.test(String(type)))) return "jsonld";
+    const label = /^(?:(?:trabalho|vaga|modelo(?: de trabalho)?|local(?: de trabalho)?|work(?: location| model)?|location)\s*:?\s*)?(?:100%\s*)?(?:remot[oa]|home[\s-]?office|remote|teletrabalho)(?:\s+(?:em|in)\b.*)?$/i;
+    const says = (el) => {
+      const text = el.textContent.replace(/\s+/g, " ").trim();
+      return text.length <= 80 && text.split(/[•·|]/).some((part) => label.test(part.trim())) ? text : "";
+    };
+    const header = "[data-testid='desktop-job-header'], [data-testid='company-info-metadata'], [data-testid='structured-job-summary'], [data-testid*='JobInfoHeader'], .jobsearch-JobInfoHeader-subtitle, #jobDetailsSection";
+    for (const root of doc.querySelectorAll(header)) {
+      const found = [root, ...root.querySelectorAll("*")].map(says).find(Boolean);
+      if (found) return `${root.getAttribute("data-testid") || root.id || root.className}: ${found}`;
+    }
+    return "";
   };
   // The current job page has no element holding just the description: it is whatever sits between the section heading and the
   // "seen" marker (or the report link) that follows it, however those are nested. Older pages have #jobDescriptionText.
@@ -1220,23 +1250,38 @@ async function fetchIndeedDetailsInPage(cards, host, pauseFirst) {
     if (pauseFirst || index > 0) await sleep(2500 + Math.random() * 2000);
     let status = 0;
     let html = "";
+    let headers = null;
     try {
       const response = await fetch(`/viewjob?jk=${card.id}`, { credentials: "same-origin", cache: "no-store" });
       status = response.status;
+      headers = response.headers;
       html = await response.text();
     } catch (_) { /* network error: counted below as unreadable */ }
-    if (status === 403 || status === 429) { result.blocked = true; break; }
     if (status === 404 || status === 410) { result.read += 1; result.skipped.push({ id: card.id, reason: "gone" }); continue; }
     const doc = new DOMParser().parseFromString(html, "text/html");
+    const challenge = !!doc.querySelector("#challenge-form, #challenge-running, .g-recaptcha, .h-captcha, iframe[src*='challenges.cloudflare.com']") || /just a moment/i.test(doc.title);
+    // What Indeed answered when it refused, so the panel says it as it is: a rate limit (429), a Cloudflare check or a plain refusal.
+    if (status === 403 || status === 429 || challenge) {
+      result.blocked = true;
+      result.blockedId = card.id;
+      result.block = {
+        status,
+        mitigated: String(headers?.get("cf-mitigated") || ""),
+        retryAfter: String(headers?.get("retry-after") || ""),
+        challenge,
+      };
+      break;
+    }
     const posting = jsonLd(doc);
     const description = (descriptionOf(doc) || String(posting.description || "")).trim();
     if (status !== 200 || !description) {
-      if (doc.querySelector("#challenge-form, #challenge-running, .g-recaptcha, .h-captcha") || /just a moment/i.test(doc.title)) { result.blocked = true; break; }
       result.read += 1;
       result.skipped.push({ id: card.id, reason: "unreadable" });
       continue;
     }
     result.read += 1;
+    const remoteVia = markedRemote(doc, posting);
+    if (remoteVia) result.remoteVia[card.id] = remoteVia;
     const textOf = (selector) => clean(doc.querySelector(selector)?.textContent);
     const address = [posting.jobLocation].flat()[0]?.address || {};
     result.jobs.push({
@@ -1247,9 +1292,85 @@ async function fetchIndeedDetailsInPage(cards, host, pauseFirst) {
       location: card.location || textOf("[data-testid='inlineHeader-companyLocation'], [data-testid='job-location']") || [address.addressLocality, address.addressRegion].filter(Boolean).join(", "),
       posted: clean(posting.datePosted) || card.posted,
       description: description.slice(0, 60000),
+      remote: Boolean(card.remote) || Boolean(remoteVia),
     });
   }
   return result;
+}
+
+// Whether Indeed answers a job page normally again (after the verification was solved). Runs in the list tab, one request.
+async function probeIndeedInPage(id) {
+  try {
+    const response = await fetch(`/viewjob?jk=${id}`, { credentials: "same-origin", cache: "no-store" });
+    if (response.status !== 200) return { ok: false, status: response.status };
+    const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+    const challenged = !!doc.querySelector("#challenge-form, #challenge-running, .g-recaptcha, .h-captcha") || /just a moment/i.test(doc.title);
+    return { ok: !challenged, status: 200 };
+  } catch (_) {
+    return { ok: false, status: 0 };
+  }
+}
+
+const INDEED_VERIFY_WAIT_MS = 10 * 60 * 1000;
+const INDEED_VERIFY_POLL_MS = 5000;
+const INDEED_MAX_VERIFICATIONS = 3;
+
+// What kind of refusal it was: "rate" (too many requests: wait and go on), "challenge" (Cloudflare check: the person solves it in a tab)
+// or "refused" (403 with no check at all).
+function indeedBlockKind(block) {
+  if (!block) return "refused";
+  if (block.status === 429 || block.retryAfter) return "rate";
+  if (block.challenge || /challenge/i.test(block.mitigated)) return "challenge";
+  return "refused";
+}
+
+function describeIndeedBlock(block) {
+  if (!block) return "Indeed refused the request";
+  const parts = [`HTTP ${block.status || "?"}`];
+  if (block.mitigated) parts.push(`Cloudflare: ${block.mitigated}`);
+  if (block.retryAfter) parts.push(`retry after ${block.retryAfter}s`);
+  if (block.challenge) parts.push("challenge page");
+  return `Indeed refused the request (${parts.join(", ")})`;
+}
+
+// Whether the tab shows a Cloudflare check to the person (or still loading one).
+function tabShowsChallengeInPage() {
+  return { shows: !!document.querySelector("#challenge-form, #challenge-running, .g-recaptcha, .h-captcha, iframe[src*='challenges.cloudflare.com']")
+    || /just a moment|um momento/i.test(document.title) };
+}
+
+// Indeed showed a Cloudflare check to a request: the job opens in a new tab, where the check appears to the person. The import waits until
+// a job page answers normally again, closes that tab and goes on. Solving the check is always the person's; nothing here answers it.
+// Returns "solved", "nothing" (the tab opened the job with no check, but the requests are still refused: there is nothing to solve) or
+// "timeout".
+async function waitForIndeedVerification(listTabId, host, id, onWaiting) {
+  let verifyTab = null;
+  try {
+    verifyTab = await chrome.tabs.create({ url: `https://${host}/viewjob?jk=${encodeURIComponent(id)}`, active: true });
+  } catch (_) { /* no tab: the person can still solve it in the list tab */ }
+  onWaiting();
+  const started = Date.now();
+  let calm = 0;
+  try {
+    while (Date.now() - started < INDEED_VERIFY_WAIT_MS) {
+      await new Promise((resolve) => setTimeout(resolve, INDEED_VERIFY_POLL_MS));
+      const probe = await runInTab(listTabId, probeIndeedInPage, [id]).catch(() => null);
+      if (probe?.ok) return "solved";
+      if (!verifyTab?.id) continue;
+      const tab = await chrome.tabs.get(verifyTab.id).catch(() => null);
+      if (!tab) return "timeout"; // the person closed it
+      if (tab.status !== "complete") { calm = 0; continue; }
+      const seen = await chrome.scripting.executeScript({ target: { tabId: verifyTab.id }, func: tabShowsChallengeInPage }).catch(() => null);
+      calm = seen?.[0]?.result?.shows === false ? calm + 1 : 0;
+      if (calm >= 4) return "nothing"; // 20 s showing the job normally while the requests keep failing
+    }
+    return "timeout";
+  } finally {
+    if (verifyTab?.id) {
+      await chrome.tabs.remove(verifyTab.id).catch(() => {});
+      await chrome.tabs.update(listTabId, { active: true }).catch(() => {});
+    }
+  }
 }
 
 async function runInTab(tabId, func, args = []) {
@@ -1313,10 +1434,13 @@ async function importIndeedJobs() {
     let done = 0;
     let stopped = "";
     let reason = "done";
-    for (let start = 0; start < wanted.length && !stopped; start += INDEED_BATCH_SIZE) {
+    let verifications = 0;
+    let rateWaits = 0;
+    for (let start = 0; start < wanted.length && !stopped;) {
       status(`${wanted.length} new job(s): ${done} read so far (${summary()}). Keep this panel open.`);
       const batch = await runInTab(tab.id, fetchIndeedDetailsInPage, [wanted.slice(start, start + INDEED_BATCH_SIZE), found.host, start > 0]);
       done += batch.read;
+      start += batch.read; // a blocked job was not read: the next batch starts at it
       const gone = batch.skipped.filter((item) => item.reason === "gone").length;
       const unreadable = batch.skipped.length - gone;
       totals.dropped += gone;
@@ -1329,7 +1453,27 @@ async function importIndeedJobs() {
         cancelled = !!saved.cancelled;
       }
       if (batch.skipped.length) cancelled = !!(await tellOdradek({ skipped: batch.skipped })).cancelled || cancelled;
-      if (batch.blocked) [reason, stopped] = ["blocked", "Indeed asked for a verification. Solve it in the tab (opening any job there helps), then press the button again."];
+      const kind = batch.blocked ? indeedBlockKind(batch.block) : "";
+      const what = batch.blocked ? describeIndeedBlock(batch.block) : "";
+      if (batch.blocked && cancelled) stopped = "The list was cleared in Odradek.";
+      else if (kind === "rate" && rateWaits < 3) {
+        // Too many requests: Indeed's own limit. Wait what it asks (or 1, 2, 4 minutes) and go on from the same job.
+        const seconds = Math.min(300, Math.max(30, Number(batch.block?.retryAfter) || 60 * 2 ** rateWaits));
+        rateWaits += 1;
+        status(`${what}: Indeed is limiting how fast jobs are read. Waiting ${seconds}s and going on by itself (${done} of ${wanted.length} read, ${summary()}).`);
+        await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+      } else if (kind === "rate") [reason, stopped] = ["blocked", `${what}: Indeed kept limiting the reading after 3 pauses. Try again later.`];
+      else if (kind === "challenge" && verifications < INDEED_MAX_VERIFICATIONS && batch.blockedId) {
+        verifications += 1;
+        const outcome = await waitForIndeedVerification(tab.id, found.host, batch.blockedId, () =>
+          status(`${what}. If Indeed shows a check in the tab that just opened, solve it there; the import continues by itself (${done} of ${wanted.length} read, ${summary()}).`));
+        if (outcome === "solved") continue;
+        [reason, stopped] = ["blocked", outcome === "nothing"
+          ? `${what}, but the job opens normally in a tab with nothing to solve: Indeed is refusing the extension's reading requests right now. Try again later.`
+          : `${what}, and the check was not solved in 10 minutes. Solve it in an Indeed tab, then press the button again.`];
+      } else if (batch.blocked) [reason, stopped] = ["blocked", kind === "challenge"
+        ? `${what} ${verifications + 1} times in this run. Wait a while before reading more jobs, then press the button again.`
+        : `${what} with no check to solve. Indeed is refusing the extension's reading requests right now; try again later.`];
       else if (batch.wrongPage) [reason, stopped] = ["left", "The tab left the Indeed page. Go back to the list and press the button again."];
       else if (unreadable >= INDEED_BATCH_SIZE) [reason, stopped] = ["unreadable", "The job pages could not be read; Indeed may have changed its layout. Use Indeed diagnostics."];
       else if (cancelled) stopped = "The list was cleared in Odradek.";
@@ -1373,6 +1517,8 @@ async function diagnoseIndeedInPage(testId) {
       const doc = new DOMParser().parseFromString(html, "text/html");
       report.jobPage = {
         status: response.status,
+        cfMitigated: String(response.headers.get("cf-mitigated") || ""),
+        retryAfter: String(response.headers.get("retry-after") || ""),
         bytes: html.length,
         hasDescription: !!doc.querySelector("#jobDescriptionText"),
         hasJsonLd: [...doc.querySelectorAll("script[type='application/ld+json']")].some((s) => s.textContent.includes("JobPosting")),
@@ -1400,9 +1546,17 @@ async function copyIndeedDiagnostics() {
     // What the import itself gets from that job page: only sizes are reported.
     if (found.jobs.length) {
       const trial = await runInTab(tab.id, fetchIndeedDetailsInPage, [found.jobs.slice(0, 1), found.host, true]);
-      report.importTrial = { read: trial.jobs.length, blocked: trial.blocked, descriptionLength: trial.jobs[0]?.description.length || 0 };
+      report.importTrial = { read: trial.jobs.length, blocked: trial.blocked, descriptionLength: trial.jobs[0]?.description.length || 0, remote: Boolean(trial.jobs[0]?.remote) };
+      // Does the job page agree with the card about "remote"? One job the card calls remote and one it does not; the page alone decides
+      // here (the card flag is cleared), so a page that never shows the label is visible.
+      const sample = [found.jobs.find((job) => job.remote), found.jobs.find((job) => !job.remote)].filter(Boolean);
+      report.remoteCheck = [];
+      for (const job of sample) {
+        const page = await runInTab(tab.id, fetchIndeedDetailsInPage, [[{ ...job, remote: false }], found.host, true]);
+        report.remoteCheck.push({ cardSaysRemote: Boolean(job.remote), pageSaysRemote: page.jobs.length ? Boolean(page.jobs[0].remote) : null, pageMatched: page.remoteVia[job.id] || "" });
+      }
     }
-    report.cards = { total: found.jobs.length };
+    report.cards = { total: found.jobs.length, remote: found.jobs.filter((job) => job.remote).length };
     for (const key of ["title", "company", "location", "posted"]) report.cards[`with ${key}`] = found.jobs.filter((job) => job[key]).length;
     await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
     status("Diagnostics copied to the clipboard. Paste them in the chat.");
@@ -1443,6 +1597,9 @@ function appendAssistantMessage(role, text, isError = false, model = "") {
   $("assistant-messages").scrollTop = $("assistant-messages").scrollHeight;
 }
 
+// The question being answered right now, so the Cancel button can stop it (aborting the request also stops the panel's AI call).
+let assistantRequest = null;
+
 async function sendAssistantQuestion(question) {
   const message = String(question || "").trim();
   if (!message) {
@@ -1450,9 +1607,14 @@ async function sendAssistantQuestion(question) {
     return;
   }
   const sendButton = $("assistant-send");
+  const cancelButton = $("assistant-cancel");
   const input = $("assistant-input");
   sendButton.disabled = true;
   input.disabled = true;
+  cancelButton.hidden = false;
+  let cancelled = false;
+  let controller = null;
+  assistantRequest = { cancel: () => { cancelled = true; controller?.abort(); } };
   appendAssistantMessage("user", message);
   resetSteps("assistant-steps", ASSISTANT_STEP_LABELS);
   try {
@@ -1460,11 +1622,12 @@ async function sendAssistantQuestion(question) {
     const panelReady = ensurePanelReady("assistant-steps", ASSISTANT_STEP_LABELS);
     setStep(0, "done", "health check in progress", "assistant-steps", ASSISTANT_STEP_LABELS, true);
     await panelReady;
+    if (cancelled) throw new DOMException("Cancelled", "AbortError"); // cancelled while the health check was running
     setStep(2, "active", "sending your question to the panel assistant", "assistant-steps", ASSISTANT_STEP_LABELS);
     const body = new URLSearchParams();
     body.set("message", message);
     body.set("history", JSON.stringify(assistantHistory));
-    const controller = new AbortController();
+    controller = new AbortController();
     const startedAt = Date.now();
     const timeout = setTimeout(() => controller.abort(), ASSISTANT_REQUEST_TIMEOUT_MS);
     const progress = setInterval(() => {
@@ -1508,18 +1671,30 @@ async function sendAssistantQuestion(question) {
     status(payload.model ? `Answer received (${payload.model}).` : "Answer received.");
     input.value = "";
   } catch (error) {
-    const message = error.name === "AbortError"
-      ? "The assistant did not respond within five minutes. Your question is still in the chat; try sending it again."
-      : error.message || "Could not reach the panel assistant.";
-    if (activeStep >= 0) setStep(activeStep, "error", message, "assistant-steps", ASSISTANT_STEP_LABELS);
-    appendAssistantMessage("assistant", message, true);
-    status(message);
+    if (cancelled) {
+      // The user stopped it: not an error. The question goes back into the box so it can be edited and sent again.
+      if (activeStep >= 0) setStep(activeStep, "error", "cancelled", "assistant-steps", ASSISTANT_STEP_LABELS);
+      appendAssistantMessage("assistant", "Question cancelled.");
+      input.value = message;
+      status("Question cancelled.");
+    } else {
+      const text = error.name === "AbortError"
+        ? "The assistant did not respond within five minutes. Your question is still in the chat; try sending it again."
+        : error.message || "Could not reach the panel assistant.";
+      if (activeStep >= 0) setStep(activeStep, "error", text, "assistant-steps", ASSISTANT_STEP_LABELS);
+      appendAssistantMessage("assistant", text, true);
+      status(text);
+    }
   } finally {
+    assistantRequest = null;
+    cancelButton.hidden = true;
     sendButton.disabled = false;
     input.disabled = false;
     input.focus();
   }
 }
+
+$("assistant-cancel").addEventListener("click", () => assistantRequest?.cancel());
 
 $("assistant-compose").addEventListener("submit", (event) => {
   event.preventDefault();

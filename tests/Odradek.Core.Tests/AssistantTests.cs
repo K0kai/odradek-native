@@ -57,6 +57,20 @@ public class AssistantTests : IDisposable
         Assert.Contains("never be presented as something the candidate has already done", prompt);
     }
 
+    // "Como você garante que…", "qual é o seu processo para…": perguntas sobre o jeito de trabalhar eram lidas como pergunta ao
+    // histórico do candidato, respondidas com "FALTA:" e jogadas no colo do usuário, mesmo sendo respondíveis (vaga 1087,
+    // pergunta sobre DevSecOps, que o usuário teve de responder à mão).
+    [Fact]
+    public void Prompt_answers_how_the_candidate_works_instead_of_deferring_to_the_user()
+    {
+        var prompt = Assistant.BuildPrompt(
+            "Como você garante que o código desenvolvido segue as melhores práticas de arquitetura e está alinhado com as diretrizes de segurança (DevSecOps)?",
+            "name: Ana Exemplo");
+        Assert.Contains("is category B, not A", prompt);
+        Assert.Contains("Never reply FALTA/MISSING to this kind of question", prompt);
+        Assert.Contains("Never attach a number, employer, product, incident or result", prompt);
+    }
+
     // As instruções mudaram em relação ao app Python (descontinuado): o fixture agora é o retrato do prompt do app nativo.
     [Fact]
     public void Prompt_matches_the_recorded_cases()
@@ -95,6 +109,47 @@ public class AssistantTests : IDisposable
         Assert.Contains(_temp.Changes, c => c is Data.LogAppended);
     }
 
+    [Theory]
+    [InlineData("Qual é o seu e-mail?", true)]
+    [InlineData("What is your phone number?", true)]
+    [InlineData("Qual sua pretensão salarial?", true)]
+    [InlineData("Quantos anos de experiência você tem com a sua cidade natal?", false)]
+    [InlineData("Como você garante a qualidade? Descreva seu email de trabalho.", false)]
+    [InlineData("Como você lida com prazos?", false)]
+    public void Only_short_registration_questions_skip_the_resumes(string question, bool expected) =>
+        Assert.Equal(expected, Assistant.IsProfileQuestion(question));
+
+    [Fact]
+    public void Prompt_history_keeps_only_the_latest_turns_and_cuts_each_one()
+    {
+        var turns = Enumerable.Range(1, 10).Select(i => new Assistant.Turn(i % 2 == 1 ? "user" : "assistant", $"t{i}" + new string('x', 2000))).ToList();
+        var trimmed = Assistant.TrimHistory(turns);
+        Assert.Equal(Assistant.PromptHistoryTurns, trimmed.Count);
+        Assert.StartsWith("t5", trimmed[0].Content);
+        Assert.All(trimmed, t => Assert.True(t.Content.Length <= Assistant.PromptHistoryChars));
+    }
+
+    [Fact]
+    public async Task A_registration_question_is_answered_from_the_profile_and_only_retried_with_the_resumes_when_it_is_missing()
+    {
+        new Data.SettingsStore(_temp.Db).SetMany(new Dictionary<string, string> { ["candidate_name"] = "Ana Exemplo", ["candidate_email"] = "ana@example.test" });
+        using (var c = _temp.Db.Open())
+            c.Execute("INSERT INTO resumes(language,stored_path,file_sha256,analysis_summary,created_at,updated_at) VALUES('pt','x','s','Resumo curto','x','x')");
+        var (client, handler) = Ai(h => h.Gemini("ana@example.test"));
+        var assistant = new Assistant(_temp.Db, client, _ => "k");
+        Assert.Equal("ana@example.test", await assistant.AnswerAsync("Qual é o seu e-mail?"));
+        var light = handler.Requests[0].Body["contents"]![0]!["parts"]![0]!["text"]!.GetValue<string>();
+        Assert.Contains("email: ana@example.test", light);
+        Assert.DoesNotContain("Resume dossier", light);
+        Assert.Single(handler.Requests);
+
+        var (second, again) = Ai(h => h.Gemini("FALTA: telefone").Gemini("(31) 99999-0000"));
+        Assert.Equal("(31) 99999-0000", await new Assistant(_temp.Db, second, _ => "k").AnswerAsync("Qual é o seu telefone?"));
+        Assert.Equal(2, again.Requests.Count);
+        Assert.DoesNotContain("Resume dossier", again.Requests[0].Body["contents"]![0]!["parts"]![0]!["text"]!.GetValue<string>());
+        Assert.Contains("Resume dossier (PT)", again.Requests[1].Body["contents"]![0]!["parts"]![0]!["text"]!.GetValue<string>());
+    }
+
     [Fact]
     public async Task Answer_reports_which_model_wrote_it_including_a_fallback()
     {
@@ -129,7 +184,10 @@ public class AssistantTests : IDisposable
     {
         var (client, _) = Ai(h => h.Gemini(new string('a', 2500)));
         Assert.Equal(2000, (await new Assistant(_temp.Db, client, _ => "k").AnswerAsync("oi")).Length);
+        // Vazio: erro de IA indisponível (a tela mostra o motivo), não um "A IA não retornou resposta." sem pista.
+        // Com mais modelos na cadeia, o vazio passa para o próximo (ver AiClientTests).
         var (blank, _) = Ai(h => h.Gemini("   "));
-        Assert.Equal("A IA não retornou resposta.", (await Assert.ThrowsAsync<ActionException>(() => new Assistant(_temp.Db, blank, _ => "k").AnswerAsync("oi"))).Message);
+        var ex = await Assert.ThrowsAsync<AiResponseException>(() => new Assistant(_temp.Db, blank, _ => "k").AnswerAsync("oi"));
+        Assert.Contains("nenhum modelo respondeu", ex.Message);
     }
 }

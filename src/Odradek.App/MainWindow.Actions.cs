@@ -24,16 +24,25 @@ public partial class MainWindow
 
     // ---------- aviso e execução ----------
 
-    private void Notify(string message, bool error)
+    private Action? _undo;
+
+    /// <summary>Aviso com "Desfazer": a decisão já foi gravada, e o botão a reverte (vale enquanto o aviso estiver na tela).</summary>
+    private void NotifyUndo(string message, Action undo) => NotifyCore(message, false, undo);
+
+    private void Notify(string message, bool error) => NotifyCore(message, error, null);
+
+    private void NotifyCore(string message, bool error, Action? undo)
     {
         Dispatcher.UIThread.Post(() =>
         {
+            _undo = undo;
+            NoticeUndoButton.IsVisible = undo is not null;
             NoticeText.Text = message;
             NoticeText.Foreground = error ? Brushes.IndianRed : Brushes.SeaGreen;
             NoticeText.IsVisible = true;
             _noticeTimer?.Stop();
-            _noticeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(error ? 12 : 7) };
-            _noticeTimer.Tick += (_, _) => { NoticeText.IsVisible = false; _noticeTimer?.Stop(); };
+            _noticeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(error || undo is not null ? 12 : 7) };
+            _noticeTimer.Tick += (_, _) => { NoticeText.IsVisible = false; NoticeUndoButton.IsVisible = false; _undo = null; _noticeTimer?.Stop(); };
             _noticeTimer.Start();
         });
         Program.Log((error ? "AVISO: " : "") + message);
@@ -68,13 +77,16 @@ public partial class MainWindow
         }
         NotesBox.IsEnabled = NotesSaveButton.IsEnabled = true;
         AppliedButton.IsVisible = job.Status != "applied";
+        AppliedButton.Classes.Set("primary", job.Status != "worth"); // para quem ainda vai revisar, a ação principal é a candidatura automática
         SavedButton.IsVisible = job.Status != "saved";
         IgnoredButton.IsVisible = job.Status != "ignored";
         WorthButton.IsVisible = job.Status != "worth";
+        AutoApplyButton.IsVisible = job.Status == "worth";
         LetterTxtButton.IsVisible = LetterPdfButton.IsVisible = job.HasCoverLetter;
+        LetterGenerateButton.IsVisible = !job.HasCoverLetter;
         var nl = Environment.NewLine;
         DetailTitle.Text = job.Title;
-        var statusLabel = Defaults.Statuses.FirstOrDefault(s => s.Key == job.Status).Label ?? job.Status;
+        var statusLabel = Format.StatusLabel(job.Status);
         DetailStatusText.Text = statusLabel;
         var (statusBg, statusFg) = job.Status switch
         {
@@ -111,7 +123,7 @@ public partial class MainWindow
     /// Muda o status e atualiza a tela na hora: a linha sai da lista (ou troca de status), o total e o contador do menu acompanham, e a gravação
     /// segue em segundo plano. Se falhar, avisa e relê a lista, que devolve a linha.
     /// </summary>
-    private async Task SetJobStatusAsync(JobRecord job, string status)
+    private async Task SetJobStatusAsync(JobRecord job, string status, bool allowUndo = true)
     {
         var index = _jobs.ToList().FindIndex(j => j.Id == job.Id);
         if (index >= 0)
@@ -120,6 +132,7 @@ public partial class MainWindow
             var leaves = inTriage || (_status != PanelQueries.AllStatuses && status != _status);
             if (leaves)
             {
+                var wasSelected = ReferenceEquals(JobsList.SelectedItem, _jobs[index]);
                 var fading = JobsList.ContainerFromIndex(index);
                 if (fading is not null) fading.Opacity = 0; // sai com um esmaecer curto
                 _jobsTotal = Math.Max(0, _jobsTotal - 1);
@@ -129,6 +142,7 @@ public partial class MainWindow
                     var at = _jobs.ToList().FindIndex(j => j.Id == id);
                     if (at >= 0) _jobs.RemoveAt(at);
                     JobsEmpty.IsVisible = _jobs.Count == 0;
+                    if (wasSelected && _jobs.Count > 0) JobsList.SelectedIndex = Math.Min(at, _jobs.Count - 1); // a decisão seguinte já vem aberta: o detalhe não esvazia entre uma vaga e outra
                     // O contêiner esmaecido volta para a lista de reaproveitamento (ou, se a lista foi recarregada nesse meio tempo, já mostra outra vaga):
                     // sem devolver a opacidade, a vaga seguinte que o usar fica invisível, embora dê para selecioná-la.
                     fading?.ClearValue(Avalonia.Visual.OpacityProperty);
@@ -145,12 +159,35 @@ public partial class MainWindow
             _jobsNav.Badge = Math.Max(0, _jobsNav.Badge + (status == "worth" ? 1 : job.Status == "worth" ? -1 : 0));
         _jobsUpdatedAt = DateTime.Now;
         RenderJobsHeader();
-        try { Notify(await Task.Run(() => new JobActions(_database).SetStatus(job.Id, status)), false); }
+        try
+        {
+            var message = await Task.Run(() => new JobActions(_database).SetStatus(job.Id, status));
+            if (allowUndo && job.Status != status)
+            {
+                var before = job; // a decisão volta ao status de antes (e, se a vaga já saiu da lista, a lista a devolve ao ser relida)
+                NotifyUndo($"“{job.Title}” agora está como {Format.StatusLabel(status).ToLowerInvariant()}.", () => _ = SetJobStatusAsync(before with { Status = status }, before.Status, allowUndo: false));
+            }
+            else Notify(message, false);
+        }
         catch (ActionException ex) { Notify(ex.Message, true); _ = ReloadJobsAsync(); }
         catch (Exception ex) { Notify($"Não foi possível concluir: {ex.Message}", true); _ = ReloadJobsAsync(); }
     }
 
     private IReadOnlyList<string> PickedEmails() => EmailList.Children.OfType<CheckBox>().Where(c => c.IsChecked == true).Select(c => (string)c.Tag!).ToList();
+
+    /// <summary>Gera a carta de uma vaga que não passou pela geração automática (ex.: reprovada pela IA e retomada à mão).</summary>
+    private async Task GenerateLetterAsync()
+    {
+        if (_detailJob is not { HasCoverLetter: false } job) return;
+        LetterGenerateButton.IsEnabled = false; LetterGenerateButton.Content = "Gerando…";
+        try
+        {
+            await Task.Run(() => Program.Engines.Triage.CreateCoverLetterAsync(job.Id));
+            Notify("Carta gerada.", false);
+        }
+        catch (Exception ex) { Notify($"Não foi possível gerar a carta: {ex.Message}", true); }
+        finally { LetterGenerateButton.IsEnabled = true; LetterGenerateButton.Content = "Gerar carta"; }
+    }
 
     private async Task SaveLetterAsync(string format)
     {
@@ -172,16 +209,20 @@ public partial class MainWindow
         Notify($"Carta salva em {file.Name}.", false);
     }
 
+    private Control[] BulkBoxes => [BulkCountry, BulkFoundFrom, BulkFoundTo, BulkPostedFrom, BulkPostedTo, BulkMatchMin, BulkMatchMax];
+
     private void UpdateBulkState()
     {
         _bulkPreview = -1;
         BulkPreviewText.Text = ""; BulkApplyButton.IsVisible = false;
         var all = BulkAll.IsChecked == true;
-        foreach (var box in new[] { BulkCountry, BulkFoundFrom, BulkFoundTo, BulkPostedFrom, BulkPostedTo, BulkMatchMin, BulkMatchMax }) box.IsEnabled = !all;
+        foreach (var box in BulkBoxes) box.IsEnabled = !all;
     }
 
-    private BulkIgnoreCriteria ReadBulk() => new("", BulkCountry.Text ?? "", BulkFoundFrom.Text ?? "", BulkFoundTo.Text ?? "", BulkPostedFrom.Text ?? "",
-        BulkPostedTo.Text ?? "", BulkMatchMin.Text ?? "", BulkMatchMax.Text ?? "", BulkAll.IsChecked == true);
+    private static string Day(CalendarDatePicker picker) => picker.SelectedDate?.ToString("yyyy-MM-dd") ?? "";
+
+    private BulkIgnoreCriteria ReadBulk() => new("", BulkCountry.Text ?? "", Day(BulkFoundFrom), Day(BulkFoundTo), Day(BulkPostedFrom),
+        Day(BulkPostedTo), BulkMatchMin.Text ?? "", BulkMatchMax.Text ?? "", BulkAll.IsChecked == true);
 
     // Ações destrutivas em dois cliques (ação → confirmar, com Cancelar). Só uma fica armada por vez.
     private readonly Dictionary<Button, (Button Cancel, string Idle)> _confirmables = [];
@@ -233,15 +274,25 @@ public partial class MainWindow
         {
             if (e.Source is not Button { Tag: string status, DataContext: JobRecord job }) return;
             e.Handled = true;
-            if (status == "applied") Format.OpenInBrowser(job.Url); // Candidatar abre a vaga e marca como aplicada
+            if (status == "open")
+            {
+                // Candidatar só abre a vaga: o status muda quando o usuário confirma que enviou (um clique em "Marcar como candidatada" no detalhe, que já abre aqui).
+                Format.OpenInBrowser(job.Url);
+                JobsList.SelectedItem = _jobs.FirstOrDefault(j => j.Id == job.Id);
+                Notify("Vaga aberta no navegador. Depois de enviar, use “Marcar como candidatada”.", false);
+                return;
+            }
             _ = SetJobStatusAsync(job, status);
         });
         AppliedButton.Click += (_, _) => SetStatus("applied");
         SavedButton.Click += (_, _) => SetStatus("saved");
         IgnoredButton.Click += (_, _) => SetStatus("ignored");
         WorthButton.Click += (_, _) => SetStatus("worth");
+        foreach (var item in MoreMenu.Children.OfType<Button>()) item.Click += (_, _) => MoreButton.Flyout?.Hide(); // o menu fecha ao escolher
         OpenJobButton.Click += (_, _) => Format.OpenInBrowser(_detailJob?.Url);
+        AutoApplyButton.Click += (_, _) => { if (_detailJob is { } job) QueueAutoApply(job.Id); };
         NotesSaveButton.Click += (_, _) => { if (_detailJob is { } job) { var text = NotesBox.Text ?? ""; _ = RunAsync(() => new JobActions(_database).SetNotes(job.Id, text)); } };
+        LetterGenerateButton.Click += async (_, _) => await GenerateLetterAsync();
         LetterTxtButton.Click += async (_, _) => await SaveLetterAsync("txt");
         LetterPdfButton.Click += async (_, _) => await SaveLetterAsync("pdf");
 
@@ -272,7 +323,8 @@ public partial class MainWindow
         };
 
         // ignorar em lote
-        foreach (var box in new[] { BulkCountry, BulkFoundFrom, BulkFoundTo, BulkPostedFrom, BulkPostedTo, BulkMatchMin, BulkMatchMax }) Ui.OnEdited(box, UpdateBulkState);
+        NoticeUndoButton.Click += (_, _) => { var undo = _undo; _undo = null; NoticeUndoButton.IsVisible = false; NoticeText.IsVisible = false; undo?.Invoke(); };
+        foreach (var box in BulkBoxes) Ui.OnEdited(box, UpdateBulkState);
         Ui.OnEdited(BulkAll, UpdateBulkState);
         BulkPreviewButton.Click += async (_, _) =>
         {
@@ -295,7 +347,7 @@ public partial class MainWindow
             _ = RunAsync(() => new JobActions(_database).BulkIgnoreApply(criteria, expected), () =>
                 Dispatcher.UIThread.Post(() =>
                 {
-                    foreach (var box in new[] { BulkCountry, BulkFoundFrom, BulkFoundTo, BulkPostedFrom, BulkPostedTo, BulkMatchMin, BulkMatchMax }) box.Text = "";
+                    foreach (var box in BulkBoxes) { if (box is TextBox text) text.Text = ""; else if (box is CalendarDatePicker date) date.SelectedDate = null; }
                     BulkAll.IsChecked = false; UpdateBulkState();
                 }));
         };
@@ -307,6 +359,8 @@ public partial class MainWindow
         QueueOpenButton.Click += (_, _) => Format.OpenInBrowser((QueueList.SelectedItem as QueueRow) is { } r ? Sub(r.Item, "url") : null);
         QueueCancelButton.Click += (_, _) => QueueItemAction(id => new QueueActions(_database).Cancel(id));
         QueueRetryButton.Click += (_, _) => QueueItemAction(id => new QueueActions(_database).RetryNow(id));
+        QueueApproveButton.Click += (_, _) => QueueDecide(approve: true);
+        QueueDiscardButton.Click += (_, _) => QueueDecide(approve: false);
 
         // banco local (Uso e cotas): a compactação é a mesma que a limpeza de ignoradas faz no fim
         WireConfirm(CompactButton, CompactCancel, () => new JobActions(_database).Compact(),
@@ -322,6 +376,21 @@ public partial class MainWindow
         // vagas ignoradas: esvazia descrição, carta e auditoria (a vaga fica, para a coleta não trazê-la de volta)
         WireConfirm(PurgeIgnoredButton, PurgeIgnoredCancel, () => new JobActions(_database).PurgeIgnored(), () => new JobActions(_database).PurgeIgnoredPreview());
         ToolTip.SetTip(PurgeIgnoredButton, "Apaga descrição, carta e análise das ignoradas. A vaga, a nota e as anotações ficam.");
+    }
+
+    /// <summary>"Aprovar vaga" / "Descartar vaga": você decide a triagem do item escolhido sem chamar a IA.</summary>
+    private void QueueDecide(bool approve)
+    {
+        ResetConfirmations();
+        if (QueueList.SelectedItem is not QueueRow row) return;
+        var id = row.Item.Id;
+        QueueDecideRow.IsVisible = false; // sem clique duplo enquanto grava
+        Task.Run(() => new QueueActions(_database).Decide(id, approve)).ContinueWith(t =>
+        {
+            var ok = t.IsCompletedSuccessfully && t.Result is not null;
+            Notify(ok ? t.Result! : "Este item não pode mais ser decidido aqui (já começou ou terminou).", !ok);
+            if (!ok) Dispatcher.UIThread.Post(() => _ = ShowQueueDetailAsync(QueueList.SelectedItem as QueueRow));
+        });
     }
 
     private void QueueItemAction(Func<long, bool> action)
@@ -342,7 +411,7 @@ public partial class MainWindow
             resumes.TryGetValue(language, out var record);
             var card = new StackPanel { Spacing = 6 };
             card.Children.Add(Ui.WithHelp(new TextBlock { Text = $"Currículo {language.ToUpperInvariant()}  ·  {record?.Status ?? "Não enviado"}", Classes = { "h2" }, VerticalAlignment = VerticalAlignment.Center },
-                "Depois do envio, a análise pela IA roda na fila (Filas › Processamento de IA); até terminar, o currículo fica pendente."));
+                "Depois do envio, a análise pela IA roda na fila (Atividade › Processamento de IA); até terminar, o currículo fica pendente."));
             var nl = Environment.NewLine;
             card.Children.Add(new SelectableTextBlock
             {
@@ -580,7 +649,7 @@ public partial class MainWindow
 
         await Step("fila", async () =>
         {
-            Go(Page.Queue); await Task.Delay(900);
+            Go(Page.Activity); QueueTabs.SelectedIndex = 0; await Task.Delay(900);
             Click(QueueRetryAllButton);
         }, () => $"aviso='{NoticeText.Text}', pendentes={Q<long>("SELECT COUNT(*) FROM queue_jobs WHERE status='pending'")}, falhos={Q<long>("SELECT COUNT(*) FROM queue_jobs WHERE status='failed'")}");
 
@@ -612,7 +681,7 @@ public partial class MainWindow
 
         await Step("logs-limpar", async () =>
         {
-            Go(Page.Logs); await Task.Delay(900);
+            Go(Page.Activity); QueueTabs.SelectedIndex = LogsTabIndex; await Task.Delay(900);
             Click(LogsClearButton); await Task.Delay(200); Click(LogsClearButton);
         }, () => $"linhas na tela={_logs.Count}, no banco={Q<long>("SELECT COUNT(*) FROM event_logs")} (logs novos da própria ação contam)");
 
@@ -652,7 +721,7 @@ public partial class MainWindow
             AssistantInput.Text = "Quantos anos de experiência você tem?"; Click(AssistantSendButton); await Task.Delay(1500);
         }, () => $"bolhas={AssistantHost.Children.Count}, estado='{AssistantState.Text}', aviso='{NoticeText.Text}', botão habilitado={AssistantSendButton.IsEnabled}");
 
-        await Step("uso-cotas", async () => { Go(Page.Usage); await Task.Delay(2500); },
+        await Step("uso-cotas", async () => { Go(Page.Activity); QueueTabs.SelectedIndex = UsageTabIndex; await Task.Delay(2500); },
             () => $"apify='{ApifyText.Text}', tokenharbor='{TokenHarborText.Text}'");
 
         await Step("gerar-filtro", async () =>

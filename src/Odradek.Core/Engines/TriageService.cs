@@ -101,9 +101,12 @@ Experience coverage (CRITICAL — follow every time):
 
     // ------------------------------------------------------------ avaliação
 
-    /// <summary>Triagem v2: requisitos × evidência verificada. Lança <see cref="TriageValidationException"/> ou <see cref="AiUnavailableException"/>.</summary>
+    /// <summary>
+    /// Triagem v2: requisitos × evidência verificada. Lança <see cref="TriageValidationException"/> ou <see cref="AiUnavailableException"/>.
+    /// Com <paramref name="primaryOnly"/>, só o provedor principal decide (a confirmação de um descarte feito por modelo de reserva).
+    /// </summary>
     public async Task<TriageDecision> AssessAsync(AssessJob job, IReadOnlyDictionary<string, string> cfg, string track = "core", CallJson? callJson = null,
-        Action<string>? progress = null, CancellationToken ct = default)
+        Action<string>? progress = null, CancellationToken ct = default, bool primaryOnly = false)
     {
         var say = progress ?? (_ => { });
         var language = job.Language;
@@ -123,9 +126,9 @@ Experience coverage (CRITICAL — follow every time):
         {
             var apiKey = _secret(provider);
             if (apiKey.Length == 0) throw new AiUnavailableException("Configure a chave da API de IA para ativar o julgamento automático.");
-            var aiCall = new AiCall(provider, model, apiKey);
-            callJson = (prompt, schema, max, thinking, token) =>
-                ai.JsonAsync(prompt, schema, aiCall, maxOutputTokens: max, thinkingBudget: thinking, onModel: used => lastModel = used, ct: token);
+            var aiCall = new AiCall(provider, model, apiKey, AiPurpose.Decision);
+            callJson = (prompt, schema, max, thinking, token, accept) =>
+                ai.JsonAsync(prompt, schema, aiCall, maxOutputTokens: max, thinkingBudget: thinking, onModel: used => lastModel = used, ct: token, accept: accept, reserve: !primaryOnly);
         }
         say($"Avaliando com {provider}/{model}, trilha {track}, idioma da vaga {language}");
         var outcome = await JobAssessment.AssessAsync(job, cfg, profile, resumeNorm, callJson, language, EffectivePrompt(cfg), track, say, ct);
@@ -223,7 +226,8 @@ Job description:
         db.Bus.Publish(new JobsChanged([jobId]));
     }
 
-    public void MarkWorthLooking(long jobId, int score, string reason, string detail)
+    /// <param name="queueForAutoApply">Falso quando a vaga só foi para você conferir (ressalva de local/experiência): quem decide é o usuário.</param>
+    public void MarkWorthLooking(long jobId, int score, string reason, string detail, bool queueForAutoApply = true)
     {
         var note = Text.Take($"Vale a pena olhar (score {score}/100). {detail} Motivo da IA: {reason}", 900);
         using (var connection = db.Open())
@@ -236,9 +240,25 @@ Job description:
         }
         db.Bus.Publish(new JobsChanged([jobId]));
         _log.Add("info", "worth", $"Vaga #{jobId} enviada para 'Vale a pena olhar' — {detail}");
+        if (queueForAutoApply) EnqueueBrowserApply(jobId);
     }
 
-    private void RecordBlocked(long jobId, string detail, long resumeId, long coverLetterId)
+    /// <summary>Com a candidatura automática ligada, a vaga entra na fila do navegador (Filas → Candidaturas).</summary>
+    private void EnqueueBrowserApply(long jobId)
+    {
+        try
+        {
+            if (new SettingsStore(db).Get("auto_apply_browser") != "1") return;
+            if (new Apply.ApplyStore(db).Enqueue(jobId, "vaga aprovada na triagem") is { } runId)
+            {
+                _log.Add("info", "auto-apply", $"Vaga #{jobId} na fila da candidatura automática (#{runId}).");
+                Apply.ApplyRuntime.Wake();
+            }
+        }
+        catch (Exception ex) { _log.Add("warning", "auto-apply", $"Vaga #{jobId}: não entrou na fila da candidatura automática: {ex.Message}"); }
+    }
+
+    private void RecordBlocked(long jobId, string detail, long resumeId, long? coverLetterId)
     {
         using var connection = db.Open();
         connection.Execute(
@@ -272,15 +292,46 @@ Job description:
             say($"Ignorada sem chamar a IA — região excluída: {excluded}");
             return $"vaga {jobId}: região excluída";
         }
+        var blockedTerm = TitleFilter.BlockedTerm(row.Title, cfg.GetValueOrDefault(TitleFilter.SettingKey)); // lista negra de títulos: também sem IA
+        if (blockedTerm.Length > 0)
+        {
+            Execute("UPDATE jobs SET status='ignored', notes=@note WHERE id=@jobId", new { note = $"Título bloqueado: {blockedTerm}.", jobId }, jobId);
+            _log.Add("info", "auto-apply", $"Vaga #{jobId} ignorada sem triagem: título contém \"{blockedTerm}\".");
+            say($"Ignorada sem chamar a IA — título bloqueado: {blockedTerm}");
+            return $"vaga {jobId}: título bloqueado";
+        }
+
+        // Um descarte feito por modelo de reserva é provisório: a vaga volta aqui só com o provedor principal, que confirma ou desfaz.
+        var primaryProvider = ProviderAndModel(cfg).Provider;
+        bool confirming;
+        using (var connection = db.Open())
+            confirming = connection.ExecuteScalar<long>(
+                @"SELECT COUNT(*) FROM ai_decisions WHERE job_id=@jobId AND should_apply=0 AND provider<>@primaryProvider
+                  AND id=(SELECT MAX(id) FROM ai_decisions WHERE job_id=@jobId)", new { jobId, primaryProvider }) > 0;
+        if (confirming) say($"Descarte anterior feito por modelo de reserva: só o {primaryProvider} decide agora");
+        var primaryModel = ProviderAndModel(cfg).Model;
+        if (confirming && ai.PrimaryWait(primaryProvider, primaryModel) is { } parked)
+        {
+            // O principal está sem cota (o Gemini diz até quando): nem chama, e a fila guarda o item até lá sem gastar tentativas.
+            var back = DateTime.Now.Add(parked);
+            say($"O {primaryProvider} está sem cota até {back:dd/MM HH:mm}; a confirmação espera até lá");
+            throw new AiUnavailableException($"Aguardando o {primaryProvider} (sem cota até {back:dd/MM HH:mm}) para confirmar o descarte.") { PausesQueue = false, RetryAfter = parked };
+        }
 
         TriageDecision decision;
         try
         {
-            decision = await AssessAsync(ToAssess(row), cfg, JobTrack(row.SearchFilterId), progress: say, ct: ct);
+            decision = await AssessAsync(ToAssess(row), cfg, JobTrack(row.SearchFilterId), progress: say, ct: ct, primaryOnly: confirming);
         }
         catch (AiUnavailableException ex)
         {
             say($"IA indisponível: {ex.Message}"); // segue para a fila repetir com backoff
+            // Confirmar um descarte de reserva só o provedor principal pode: se ele está sem cota, este item espera, mas a fila das vagas novas segue.
+            if (confirming && ex.PausesQueue)
+                throw new AiUnavailableException(ex.Message, ex)
+                {
+                    HttpStatus = ex.HttpStatus, RetryAfter = ai.PrimaryWait(primaryProvider, primaryModel) ?? ex.RetryAfter, DailyQuota = ex.DailyQuota, Transient = ex.Transient, PausesQueue = false,
+                };
             throw;
         }
         catch (TriageValidationException ex)
@@ -311,6 +362,32 @@ Job description:
         say($"Raciocínio da IA: {outcome.Reason}");
         if (!qualifies)
         {
+            // Nota alta e tudo atendido, com a recusa vindo só de local ou de tempo de experiência: não é descarte, é conferência.
+            if (outcome.WorthReviewing)
+            {
+                var soft = string.Join("; ", (outcome.Assessment["decision"]?["soft_blocks"] as JsonArray)?.Select(node => node?.GetValue<string>() ?? "") ?? []);
+                say("Vaga movida para 'Vale a pena olhar': a recusa é só de local ou de tempo de experiência");
+                MarkWorthLooking(jobId, outcome.MatchScore, outcome.Reason,
+                    $"Ressalva de local/tempo de experiência ({Text.Take(soft, 200)}). Confira se vale a pena e candidate-se pela extensão.", queueForAutoApply: false);
+                return $"vaga {jobId}: vale a pena olhar — ressalva de local/experiência (score {outcome.MatchScore})";
+            }
+            // Nota muito baixa não precisa de segunda opinião: o Gemini aprova a partir de 60 (e quase nunca abaixo de 70), então confirmar um 12 ou um 0 só gasta cota.
+            var finalBelow = int.TryParse(cfg.GetValueOrDefault("triage_reserve_final_below"), out var floor) ? floor : 40;
+            if (!string.Equals(decision.Provider, primaryProvider, StringComparison.OrdinalIgnoreCase) && outcome.MatchScore >= finalBelow)
+            {
+                // Modelo de reserva não descarta sozinho: ele pode errar (ver "A auditoria que um modelo pequeno não fez"). A vaga espera em análise
+                // e a fila repete só com o provedor principal. A decisão fica gravada para consulta.
+                var by = $"{decision.Provider}/{decision.Model}";
+                Execute("UPDATE jobs SET status='review', notes=@note WHERE id=@jobId",
+                    new { note = Text.Take($"Descarte provisório de {by} (score {outcome.MatchScore}/100): aguardando o {primaryProvider} confirmar. {outcome.Reason}", 900), jobId }, jobId);
+                _log.Add("info", "auto-apply", $"Vaga #{jobId}: descarte de {by} é provisório; aguardando o {primaryProvider} confirmar.");
+                say($"Descarte feito por modelo de reserva ({by}): a vaga fica em análise até o {primaryProvider} confirmar");
+                // Não trava a fila das outras vagas; com o principal sem cota, o item já fica guardado até ele voltar.
+                throw new AiUnavailableException($"Descarte provisório de {by}: aguardando o {primaryProvider} confirmar.")
+                {
+                    PausesQueue = false, RetryAfter = ai.PrimaryWait(primaryProvider, primaryModel),
+                };
+            }
             Execute("UPDATE jobs SET status='ignored', notes=@note WHERE id=@jobId", new { note = $"IA: score {outcome.MatchScore}/100. {outcome.Reason}", jobId }, jobId);
             _log.Add("info", "auto-apply", $"Vaga #{jobId} ignorada (bloqueio, cobertura ou score abaixo do mínimo).");
             say("Vaga movida para descartadas (bloqueio, cobertura ou score abaixo do mínimo)");
@@ -326,32 +403,37 @@ Job description:
             return $"vaga {jobId}: currículo {resumeLanguage} ausente";
         }
 
-        say($"Gerando carta de apresentação ({resumeLanguage})");
-        long coverId;
-        try
+        long? coverId = null;
+        if (cfg.GetValueOrDefault("auto_cover_letter") == "1")
         {
-            coverId = await CreateCoverLetterAsync(jobId, resumeLanguage, outcome.Bridges, ct);
+            say($"Gerando carta de apresentação ({resumeLanguage})");
+            try
+            {
+                coverId = await CreateCoverLetterAsync(jobId, resumeLanguage, outcome.Bridges, ct);
+            }
+            catch (AiUnavailableException ex)
+            {
+                say($"IA indisponível ao gerar a carta: {ex.Message}");
+                throw;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Execute("UPDATE jobs SET status='blocked', notes=@note WHERE id=@jobId", new { note = $"Falha ao gerar carta: {ex.Message}", jobId }, jobId);
+                say($"Falha ao gerar a carta: {ex.Message}");
+                return $"vaga {jobId}: falha na carta";
+            }
+            say("Carta de apresentação pronta");
         }
-        catch (AiUnavailableException ex)
-        {
-            say($"IA indisponível ao gerar a carta: {ex.Message}");
-            throw;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            Execute("UPDATE jobs SET status='blocked', notes=@note WHERE id=@jobId", new { note = $"Falha ao gerar carta: {ex.Message}", jobId }, jobId);
-            say($"Falha ao gerar a carta: {ex.Message}");
-            return $"vaga {jobId}: falha na carta";
-        }
+        else say("Carta não gerada (sob demanda): use \"Gerar carta\" no card da vaga");
 
         var score = outcome.MatchScore;
-        say("Carta de apresentação pronta");
 
         // Candidaturas via página web ficam para o usuário no Chrome com a extensão.
         if (IsLinkedInJob(row.Url, row.Source, row.Description, row.Company))
         {
             say("Vaga do LinkedIn: movida para 'Vale a pena olhar' (candidatura manual pela extensão)");
-            MarkWorthLooking(jobId, score, outcome.Reason, "Vaga do LinkedIn — carta preparada. Abra no Chrome e use Odradek Autofill para preencher manualmente.");
+            MarkWorthLooking(jobId, score, outcome.Reason, coverId is null ? "Vaga do LinkedIn. Abra no Chrome e use Odradek Autofill para preencher manualmente (a carta sai por \"Gerar carta\")."
+                : "Vaga do LinkedIn — carta preparada. Abra no Chrome e use Odradek Autofill para preencher manualmente.");
             return $"vaga {jobId}: vale a pena olhar (LinkedIn, score {score})";
         }
 
@@ -368,7 +450,7 @@ Job description:
         var shown = string.Join(", ", recipients.Take(3));
         say($"E-mail de contato detectado ({shown}). Nada foi enviado: aguardando sua confirmação no card da vaga");
         MarkWorthLooking(jobId, score, outcome.Reason,
-            $"E-mail de contato detectado ({shown}). Revise a carta e confirme o envio no card da vaga; nada foi enviado.");
+            $"E-mail de contato detectado ({shown}). {(coverId is null ? "Gere a carta, revise e confirme" : "Revise a carta e confirme")} o envio no card da vaga; nada foi enviado.");
         return $"vaga {jobId}: vale a pena olhar — e-mail de contato detectado, aguardando sua confirmação (score {score})";
     }
 

@@ -44,13 +44,16 @@ public sealed record SkillPill(string Text, string Tone, string Tip)
     public bool IsBad => Tone == "bad";
 }
 
-/// <summary>Cores do tema atual, buscadas pelo nome (as definições claro/escuro/Dracula ficam em App.axaml).</summary>
+/// <summary>Cores do tema atual, buscadas pelo nome (as definições claro/escuro/Dracula/Midnight ficam em App.axaml).</summary>
 internal static class Palette
 {
     /// <summary>Tema "Dracula": escuro, com vermelho de destaque e texto branco. Herda do escuro para os controles do Fluent.</summary>
     public static readonly ThemeVariant Dracula = new("Dracula", ThemeVariant.Dark);
 
-    /// <summary>Verdadeiro para o escuro e para os temas que herdam dele (Dracula).</summary>
+    /// <summary>Tema "Midnight": preto, branco e cinzas, sem matiz. Herda do escuro para os controles do Fluent.</summary>
+    public static readonly ThemeVariant Midnight = new("Midnight", ThemeVariant.Dark);
+
+    /// <summary>Verdadeiro para o escuro e para os temas que herdam dele (Dracula, Midnight).</summary>
     public static bool IsDark(ThemeVariant? variant) => variant == ThemeVariant.Dark || variant?.InheritVariant == ThemeVariant.Dark;
 
     public static IBrush Brush(string key)
@@ -60,9 +63,16 @@ internal static class Palette
         return Brushes.Gray;
     }
 
+    /// <summary>No Midnight não há cor para separar as faixas: os degraus de brilho (Level1…4) fazem esse papel.</summary>
+    public static bool IsMidnight => Application.Current?.ActualThemeVariant == Midnight;
+
     /// <summary>Selo da nota: verde a partir de 80, azul a partir de 70 (o mínimo padrão da triagem), cinza abaixo.</summary>
-    public static readonly FuncValueConverter<int?, IBrush?> ScoreBackground = new(score => Brush(score switch { >= 80 => "SuccessSoft", >= 70 => "AccentSoft", _ => "NeutralSoft" }));
-    public static readonly FuncValueConverter<int?, IBrush?> ScoreForeground = new(score => Brush(score switch { >= 80 => "Success", >= 70 => "Accent", _ => "Muted" }));
+    public static readonly FuncValueConverter<int?, IBrush?> ScoreBackground = new(score => Brush(IsMidnight
+        ? score switch { >= 80 => "Level1Soft", >= 70 => "Level2Soft", _ => "Level4Soft" }
+        : score switch { >= 80 => "SuccessSoft", >= 70 => "AccentSoft", _ => "NeutralSoft" }));
+    public static readonly FuncValueConverter<int?, IBrush?> ScoreForeground = new(score => Brush(IsMidnight
+        ? score switch { >= 80 => "Level1", >= 70 => "Level3", _ => "Level4" }
+        : score switch { >= 80 => "Success", >= 70 => "Accent", _ => "Muted" }));
 
     /// <summary>Arco do anel da nota: 0–100 vira 0–360° (um pouco menos que o círculo cheio, que o arco não desenha).</summary>
     public static readonly FuncValueConverter<int?, double> ScoreSweep = new(score => Math.Clamp((score ?? 0) * 3.6, 0, 359.9));
@@ -88,6 +98,8 @@ internal static class Palette
 
     // Botões da linha: cada um some quando a vaga já está naquele status.
     public static readonly FuncValueConverter<string?, bool> CanApply = new(status => status != "applied");
+    /// <summary>Candidatura automática: só para as vagas em "Para revisar".</summary>
+    public static readonly FuncValueConverter<string?, bool> CanAutoApply = new(status => status == "worth");
     public static readonly FuncValueConverter<string?, bool> CanSave = new(status => status != "saved");
     public static readonly FuncValueConverter<string?, bool> CanIgnore = new(status => status != "ignored");
 
@@ -95,10 +107,25 @@ internal static class Palette
     public static IReadOnlyList<SkillPill> SkillPillsOf(Assessment? assessment)
     {
         if (assessment is null) return [];
+        // O símbolo repete o tom da pílula (a cor sozinha não basta para quem não a distingue, e no Midnight ela nem existe).
+        static string Mark(string tone) => tone switch { "good" => "✓ ", "partial" => "◐ ", "bad" => "✕ ", _ => "" };
+        // Um resumo ("5 de 8 obrigatórios") e, no máximo, os dois obrigatórios que faltam: o que decide é o que não atende, e a lista inteira está no detalhe.
+        var musts = assessment.Requirements.Where(r => r.Kind == "must" && r.Text.Trim().Length > 0).ToList();
+        if (musts.Count > 0)
+        {
+            var met = musts.Count(r => r.Status is "met" or "transferable");
+            var share = (double)met / musts.Count;
+            var summary = new List<SkillPill> { new(Mark(share >= 0.8 ? "good" : share >= 0.5 ? "partial" : "bad") + $"{met} de {musts.Count} obrigatórios", share >= 0.8 ? "good" : share >= 0.5 ? "partial" : "bad", $"{met} de {musts.Count} requisitos obrigatórios atendidos") };
+            foreach (var gap in musts.Where(r => r.Status == "unmet").Take(2))
+            {
+                var gapText = gap.Text.Trim();
+                summary.Add(new SkillPill("✕ Falta: " + (gapText.Length > 26 ? gapText[..25] + "…" : gapText), "bad", $"Obrigatório · Não atende · {gapText}"));
+            }
+            return summary;
+        }
         return assessment.Requirements
             .Where(r => r.Category == "skill" && r.Text.Trim().Length > 0)
-            .OrderBy(r => r.Kind == "must" ? 0 : 1)
-            .Take(4)
+            .Take(3)
             .Select(r =>
             {
                 var tone = r.Status switch { "met" or "transferable" => "good", "partial" => "partial", "unmet" => "bad", _ => "neutral" };

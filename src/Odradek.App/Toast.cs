@@ -17,13 +17,14 @@ internal static class Toast
     private static Window? _current;
     internal static Window? Current => _current;
 
-    public static void Show(string text) => Dispatcher.UIThread.Post(() =>
+    /// <param name="onClick">O que o clique faz antes de fechar (ex.: abrir a vaga no navegador); avisos com ação ficam 20 s.</param>
+    public static void Show(string text, Action? onClick = null) => Dispatcher.UIThread.Post(() =>
     {
-        try { Open(text); }
+        try { Open(text, onClick); }
         catch (Exception ex) { Program.Log("Não foi possível mostrar o aviso: " + ex.Message); }
     });
 
-    private static void Open(string text)
+    private static void Open(string text, Action? onClick)
     {
         _current?.Close();
         var dark = Palette.IsDark(Application.Current?.ActualThemeVariant);
@@ -59,12 +60,17 @@ internal static class Toast
         // para o canto de baixo ficar ancorado no canto inferior direito da área útil.
         window.Opened += (_, _) => Place(window);
         window.SizeChanged += (_, _) => Place(window);
-        window.PointerPressed += (_, _) => window.Close();
+        window.PointerPressed += (_, _) =>
+        {
+            try { onClick?.Invoke(); }
+            catch (Exception ex) { Program.Log("Falha na ação do aviso: " + ex.Message); }
+            window.Close();
+        };
         window.Closed += (_, _) => { if (ReferenceEquals(_current, window)) _current = null; };
         _current = window;
         window.Show();
         Dispatcher.UIThread.Post(() => window.Opacity = 1, DispatcherPriority.Background);
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(7) };
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(onClick is null ? 7 : 20) };
         timer.Tick += (_, _) => { timer.Stop(); if (window.IsVisible) window.Close(); };
         timer.Start();
     }

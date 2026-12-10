@@ -19,7 +19,9 @@ internal static class Program
     public static LocalServer Server { get; private set; } = null!;
     /// <summary>Uma única instância do banco para a janela e os motores: o <c>QueueRuntime</c> identifica os itens em execução por ela.</summary>
     public static Database Database { get; } = new();
-    private static readonly Lazy<OdradekEngines> LazyEngines = new(() => new OdradekEngines(Database, secret: Environment.GetEnvironmentVariable("ODRADEK_SMOKE") is null ? null : _ => "")); // teste de fumaça: sem segredos, nada vai à rede paga
+    private static readonly Lazy<OdradekEngines> LazyEngines = new(() => Environment.GetEnvironmentVariable("ODRADEK_SMOKE") is null
+        ? new OdradekEngines(Database, applyBrowsers: new Odradek.Apply.PlaywrightApplyBrowser())
+        : new OdradekEngines(Database, secret: _ => "")); // teste de fumaça: sem segredos, nada vai à rede paga nem abre navegador
     public static OdradekEngines Engines => LazyEngines.Value; // montado só quando alguém usa (fora do caminho da abertura da janela)
     private static readonly Lazy<string> QpidTokenValue = new(() => Odradek.Core.Api.QpidToken.Resolve());
     /// <summary>Token das rotas <c>/api/qpid/*</c> (o mesmo que o servidor local confere); o Qpid precisa guardar este valor.</summary>

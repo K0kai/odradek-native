@@ -86,7 +86,7 @@ public class JobActionsTests
         Assert.Equal("Use 'todas' sem outros filtros.", Assert.Throws<ActionException>(() => (empty with { All = true, Country = "x" }).Validated()).Message);
         Assert.Equal("Use datas no formato AAAA-MM-DD.", Assert.Throws<ActionException>(() => (empty with { FoundFrom = "2026-13-01" }).Validated()).Message);
         Assert.Equal("A data inicial deve ser anterior à final.", Assert.Throws<ActionException>(() => (empty with { PostedFrom = "2026-02-02", PostedTo = "2026-01-01" }).Validated()).Message);
-        Assert.Equal("O match deve estar entre 0 e 100.", Assert.Throws<ActionException>(() => (empty with { MatchMin = "101" }).Validated()).Message);
+        Assert.Equal("A nota deve estar entre 0 e 100.", Assert.Throws<ActionException>(() => (empty with { MatchMin = "101" }).Validated()).Message);
         Assert.Equal("O match mínimo deve ser menor ou igual ao máximo.", Assert.Throws<ActionException>(() => (empty with { MatchMin = "80", MatchMax = "70" }).Validated()).Message);
         Assert.Equal("O ID da vaga deve ser um número positivo.", Assert.Throws<ActionException>(() => (empty with { JobId = "0" }).Validated()).Message);
         (empty with { All = true }).Validated();
@@ -662,5 +662,36 @@ public class HelpersTests
         Assert.True(Geo.LocationInCountries("São Paulo, Brasil", ["Brazil"]));
         Assert.True(Geo.LocationInCountries("London, UK", ["United Kingdom"]));
         Assert.False(Geo.LocationInCountries("Brazilian Street, Austin", ["Brazil"])); // palavra inteira
+    }
+}
+
+public class ApplySettingsSaveTests
+{
+    [Fact]
+    public void Auto_apply_settings_from_the_settings_screen_are_saved()
+    {
+        using var t = new TempDb();
+        var message = new SettingsActions(t.Db).Save(new Dictionary<string, string>
+        {
+            ["apply_captcha_ai"] = "1", ["auto_apply_browser"] = "1", ["apply_confirm_submit"] = "0", ["apply_daily_cap"] = "15", ["apply_browser_path"] = "",
+        });
+        Assert.Contains("Candidatura automática salva.", message);
+        var store = new SettingsStore(t.Db);
+        Assert.Equal(("1", "1", "0", "15"), (store.Get("apply_captcha_ai"), store.Get("auto_apply_browser"), store.Get("apply_confirm_submit"), store.Get("apply_daily_cap")));
+        Assert.Throws<ActionException>(() => new SettingsActions(t.Db).Save(new Dictionary<string, string> { ["apply_daily_cap"] = "999" }));
+        Assert.Throws<ActionException>(() => new SettingsActions(t.Db).Save(new Dictionary<string, string> { ["apply_browser_path"] = @"C:\nao\existe.exe" }));
+    }
+
+    [Fact]
+    public void Every_auto_apply_default_can_be_saved_from_the_screen()
+    {
+        // Uma chave nova fora da lista de grupos some calada ao salvar (foi o que aconteceu com o captcha).
+        using var t = new TempDb();
+        foreach (var (key, _) in Defaults.Settings.Where(s => s.Key.StartsWith("apply_", StringComparison.Ordinal) || s.Key == "auto_apply_browser"))
+        {
+            var value = key == "apply_browser_path" ? "" : "1";
+            new SettingsActions(t.Db).Save(new Dictionary<string, string> { [key] = value });
+            Assert.True(new SettingsStore(t.Db).Get(key) == value, $"{key} não é salvo pela tela de configurações");
+        }
     }
 }

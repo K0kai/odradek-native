@@ -1,4 +1,6 @@
 using Avalonia.Controls;
+using Avalonia.Media;
+using Odradek.Core.Ai;
 using System.Collections.ObjectModel;
 using Avalonia.Threading;
 using Odradek.Core;
@@ -12,19 +14,19 @@ public sealed record QueueRow(string Title, string Subtitle, QueueItem Item);
 
 public partial class MainWindow : Window
 {
-    private enum Page { Overview, Jobs, Triage, Queue, Assistant, Logs, Usage, Resumes, Settings }
+    // Seis telas, na ordem do fluxo: ver o que precisa de mim, revisar vagas, acompanhar candidaturas, perguntar, conferir o que o app faz, configurar.
+    private enum Page { Overview, Jobs, Apply, Assistant, Activity, Settings }
 
     /// <summary>Ícones do menu (Segoe Fluent Icons; no Windows 10 cai para Segoe MDL2 Assets).</summary>
     private static readonly Dictionary<Page, string> NavGlyphs = new()
     {
-        [Page.Overview] = "\uE80F", [Page.Triage] = "\uE71C", [Page.Jobs] = "\uE8FD", [Page.Queue] = "\uE895", [Page.Assistant] = "\uE8BD", [Page.Logs] = "\uE81C",
-        [Page.Usage] = "\uE9D2", [Page.Resumes] = "\uE8A5", [Page.Settings] = "\uE713",
+        [Page.Overview] = "\uE80F", [Page.Jobs] = "\uE8FD", [Page.Apply] = "\uE724", [Page.Assistant] = "\uE8BD", [Page.Activity] = "\uE895", [Page.Settings] = "\uE713",
     };
 
     private static readonly (Page Page, string Label)[] Pages =
     [
-        (Page.Overview, "Visão geral"), (Page.Jobs, "Vagas"), (Page.Triage, "Não selecionadas"), (Page.Queue, "Filas"), (Page.Assistant, "Assistente"),
-        (Page.Logs, "Logs"), (Page.Usage, "Uso e cotas"), (Page.Resumes, "Currículos"), (Page.Settings, "Configurações"),
+        (Page.Overview, "Início"), (Page.Jobs, "Vagas"), (Page.Apply, "Candidaturas"), (Page.Assistant, "Assistente"),
+        (Page.Activity, "Atividade"), (Page.Settings, "Configurações"),
     ];
 
     private Page _page = Page.Jobs;
@@ -38,17 +40,22 @@ public partial class MainWindow : Window
     private int _pageNumber = 1, _pages = 1;
     private int _minMatch;
     private string _query = "";
-    private string _jobsTitle = "Vale a pena olhar";
     private long _jobsTotal;
     private bool _jobsLoaded;
     private DateTime _jobsUpdatedAt = DateTime.Now;
     private string _loadedKey = ""; // chave da consulta da última leitura: igual → só reconcilia a lista; diferente → troca inteira
-    private NavItem? _jobsNav, _queueNav;
-    // "Vagas" lista os status das vagas; "Não selecionadas" as duas abas de triagem (consulta própria). Cada página lembra a visão escolhida.
-    private static readonly (string Key, string Label)[] JobViews = [.. Defaults.Statuses, (PanelQueries.AllStatuses, "Todas as vagas")];
-    private static readonly (string Key, string Label)[] TriageViews = [("triage:discarded", "Descartadas pela IA"), ("triage:pending", "Aguardando triagem")];
-    private static readonly (string Key, string Label)[] Views = [.. JobViews, .. TriageViews];
-    private string _jobsStatus = "worth", _triageStatus = "triage:discarded";
+    private NavItem? _jobsNav, _queueNav, _applyNav;
+    // Uma única lista de visões das vagas, mostrada como pílulas acima da lista. As cinco primeiras aparecem sempre; as outras só quando têm vagas ou estão escolhidas.
+    // Os status vêm de Defaults.Statuses; as "triage:*" têm consulta própria (descartadas pela IA e aguardando triagem).
+    private static readonly (string Key, string Label)[] Views =
+    [
+        ("worth", "Para revisar"), ("saved", "Salvas"), ("applied", "Candidatadas"), ("ignored", "Ignoradas"), ("triage:discarded", "Descartadas pela IA"),
+        ("triage:pending", "Aguardando triagem"), ("blocked", "Envio indisponível"), ("new", "Novas"), ("review", "Em triagem"), ("prepared", "Carta preparada"),
+        (PanelQueries.AllStatuses, "Todas"),
+    ];
+    private static readonly HashSet<string> AlwaysShownViews = ["worth", "saved", "applied", "ignored", "triage:discarded", PanelQueries.AllStatuses];
+    private Dictionary<string, long> _viewCounts = [];
+    private string _viewChipsSignature = "";
     private bool _swappingViews;
     private string _dateFrom = "", _dateTo = ""; // lidos das caixas na thread da tela; a consulta roda em outra
     private static readonly int[] MinOptions = [0, 50, 60, 70, 80, 90];
@@ -63,45 +70,62 @@ public partial class MainWindow : Window
     private void Navigate(Page page)
     {
         _page = page;
-        var onJobs = page is Page.Jobs or Page.Triage;
+        var onJobs = page == Page.Jobs;
         JobsPane.IsVisible = onJobs; JobsControls.IsVisible = onJobs; FilterHost.IsVisible = onJobs;
         OverviewPane.IsVisible = page == Page.Overview;
-        QueueTabs.IsVisible = page == Page.Queue;
+        QueueTabs.IsVisible = page == Page.Activity;
+        ApplyPane.IsVisible = page == Page.Apply;
         ResetConfirmations(); // uma confirmação armada não sobrevive à troca de tela
         UpdateLinkedInTimer();
         UpdateIndeedTimer();
-        LogsPane.IsVisible = page == Page.Logs;
-        UsagePane.IsVisible = page == Page.Usage;
         AssistantPane.IsVisible = page == Page.Assistant;
         SettingsTabs.IsVisible = page == Page.Settings;
-        ResumesPane.IsVisible = page == Page.Resumes;
-        if (!onJobs) JobsTitle.Text = Pages.First(p => p.Page == page).Label;
+        JobsTitle.Text = Pages.First(p => p.Page == page).Label;
         JobsSubtitle.IsVisible = false;
         JobsSubtitle.ClearValue(TextBlock.ForegroundProperty);
-        if (onJobs) ShowViews(page);
+        if (onJobs) RebuildViewChips();
         FadeIn(page switch
         {
-            Page.Overview => OverviewPane, Page.Jobs or Page.Triage => JobsPane, Page.Queue => QueueTabs, Page.Logs => LogsPane, Page.Usage => UsagePane, Page.Assistant => AssistantPane,
-            Page.Resumes => ResumesPane, _ => SettingsTabs,
+            Page.Overview => OverviewPane, Page.Jobs => JobsPane, Page.Apply => ApplyPane, Page.Activity => QueueTabs, Page.Assistant => AssistantPane, _ => SettingsTabs,
         });
         switch (page)
         {
-            case Page.Overview: JobsTitle.Text = "Visão geral"; _ = LoadOverviewAsync(); break;
-            case Page.Jobs or Page.Triage: UpdateJobControls(); RenderJobsHeader(); _ = ReloadJobsAsync(); break;
-            case Page.Queue: ShowQueueTab(); _ = LoadQueueAsync(); break;
-            case Page.Logs: _ = LoadLogsAsync(); break;
-            case Page.Usage: _ = LoadUsageAsync(); break;
-            case Page.Resumes: _ = LoadResumesAsync(); break;
-            case Page.Settings: _ = LoadSettingsAsync(); break;
+            case Page.Overview: _ = LoadOverviewAsync(); break;
+            case Page.Jobs: UpdateJobControls(); RenderJobsHeader(); _ = ReloadJobsAsync(); break;
+            case Page.Apply: _ = RenderApplyRunsAsync(); break;
+            case Page.Activity: ShowQueueTab(); LoadActivityTab(); break;
+            case Page.Settings: _ = LoadSettingsAsync(); LoadSettingsExtraTab(); break;
         }
+    }
+
+    // Abas de "Atividade" (a ordem é a do XAML) e as abas fixas de "Configurações" que não vêm de SettingsLayout.
+    private const int LogsTabIndex = 3, UsageTabIndex = 4;
+    private bool OnLogsTab => _page == Page.Activity && QueueTabs.SelectedIndex == LogsTabIndex;
+    private bool OnUsageTab => _page == Page.Activity && QueueTabs.SelectedIndex == UsageTabIndex;
+    private bool OnResumesTab => _page == Page.Settings && ReferenceEquals(SettingsTabs.SelectedItem, SettingsResumesTab);
+
+    /// <summary>Lê o que a aba aberta de Atividade mostra.</summary>
+    private void LoadActivityTab()
+    {
+        if (OnLogsTab) _ = LoadLogsAsync();
+        else if (OnUsageTab) _ = LoadUsageAsync();
+        else if (!OnLinkedInTab && !OnIndeedTab) _ = LoadQueueAsync();
+    }
+
+    /// <summary>Currículos e Respostas salvas moraram em telas próprias; agora são abas de Configurações e só leem quando abertas.</summary>
+    private void LoadSettingsExtraTab()
+    {
+        if (OnResumesTab) _ = LoadResumesAsync();
+        else if (OnSavedTab) _ = LoadSavedAnswersAsync();
     }
 
     // ---------- vagas ----------
 
-    /// <summary>Botões que dependem da aba de vagas escolhida: ignorar em lote só em "Vale a pena olhar", conferir só em "Descartadas pela IA".</summary>
+    /// <summary>Botões que dependem da aba de vagas escolhida: ignorar em lote só em "Para revisar", conferir só em "Descartadas pela IA".</summary>
     private void UpdateJobControls()
     {
-        BulkExpander.IsVisible = _status == "worth";
+        BulkToggleButton.IsVisible = _status == "worth";
+        if (_status != "worth") BulkExpander.IsVisible = false;
         ReviewedButton.IsVisible = _status == "triage:discarded";
         PurgeIgnoredButton.IsVisible = _status == "ignored";
         ResetConfirmations(); // uma confirmação armada não sobrevive à troca de aba
@@ -129,10 +153,11 @@ public partial class MainWindow : Window
                 return (Items: t.Items, Total: t.Total, Page: t.Page, Pages: t.Pages);
             });
             var counts = await Task.Run(() => queries.Dashboard().Counts);
-            var sidebar = Defaults.Statuses.Where(st => counts.ContainsKey(st.Key)).Select(st => new CountRow(st.Label, counts[st.Key])).ToList();
+            var byStatus = counts.ToDictionary(c => c.Key, c => (long)c.Value);
             Dispatcher.UIThread.Post(() =>
             {
-                CountsList.ItemsSource = sidebar;
+                _viewCounts = byStatus;
+                RebuildViewChips();
                 if (_jobsNav is not null) _jobsNav.Badge = counts.TryGetValue("worth", out var worth) ? worth : 0;
                 JobsEmpty.Text = "Nenhuma vaga nesta lista."; JobsEmpty.IsVisible = page.Items.Count == 0;
                 _pageNumber = page.Page; _pages = page.Pages;
@@ -156,48 +181,57 @@ public partial class MainWindow : Window
                 }
                 JobsList.SelectedItem = selectedId is null ? null : _jobs.FirstOrDefault(j => j.Id == selectedId); // a seleção sobrevive às ações
                 FocusRequestedJob();
+                if (JobsList.SelectedItem is null && _detailJob is null && _jobs.Count > 0) JobsList.SelectedIndex = 0; // o detalhe nunca fica vazio com vagas na lista
                 _jobsLoaded = true;
                 _jobsTotal = page.Total;
-                _jobsTitle = Views.First(v => v.Key == _status).Label;
                 RenderJobsHeader();
                 Program.Log($"Lista carregada: {page.Items.Count} de {page.Total} vagas.");
             });
         }
-        catch (Exception ex) { Dispatcher.UIThread.Post(() => { if (_page is Page.Jobs or Page.Triage) JobsTitle.Text = "Não foi possível ler o banco"; }); Program.Log("Lista de vagas: " + ex.Message); }
+        catch (Exception ex) { Dispatcher.UIThread.Post(() => { if (_page == Page.Jobs) JobsTitle.Text = "Não foi possível ler o banco"; }); Program.Log("Lista de vagas: " + ex.Message); }
     }
 
-    /// <summary>Páginas "Vagas" e "Não selecionadas": troca as visões do seletor e volta à que a página tinha escolhido.</summary>
-    private void ShowViews(Page page)
+    /// <summary>
+    /// Refaz as pílulas das visões quando mudou o que elas mostram (rótulo, contagem ou a visão escolhida); sem mudança, não mexe, para não piscar nem perder o foco.
+    /// Trocar as pílulas não é uma escolha do usuário: <see cref="_swappingViews"/> impede que isso recarregue a lista.
+    /// </summary>
+    private void RebuildViewChips()
     {
-        var views = page == Page.Triage ? TriageViews : JobViews;
-        var wanted = page == Page.Triage ? _triageStatus : _jobsStatus;
-        var previous = _status;
-        _swappingViews = true; // trocar a lista do seletor não é uma escolha do usuário: não recarrega por conta própria
+        var shown = Views.Where(v => AlwaysShownViews.Contains(v.Key) || v.Key == _status
+            || !v.Key.StartsWith("triage:", StringComparison.Ordinal) && _viewCounts.TryGetValue(v.Key, out var n) && n > 0).ToList();
+        string Text((string Key, string Label) v) => !v.Key.StartsWith("triage:", StringComparison.Ordinal) && v.Key != PanelQueries.AllStatuses && _viewCounts.TryGetValue(v.Key, out var n)
+            ? $"{v.Label} ({n})" : v.Label;
+        var signature = _status + "|" + string.Join("|", shown.Select(Text));
+        if (signature == _viewChipsSignature) return;
+        _viewChipsSignature = signature;
+        _swappingViews = true;
         try
         {
-            StatusBox.ItemsSource = views.Select(v => v.Label).ToList();
-            StatusBox.SelectedIndex = Math.Max(0, Array.FindIndex(views, v => v.Key == wanted));
+            var items = shown.Select(v => new ListBoxItem { Content = Text(v), Tag = v.Key }).ToList();
+            JobViewChips.ItemsSource = items;
+            JobViewChips.SelectedItem = items.FirstOrDefault(i => (string?)i.Tag == _status);
         }
         finally { _swappingViews = false; }
-        _status = views[StatusBox.SelectedIndex].Key;
-        _jobsTitle = views[StatusBox.SelectedIndex].Label;
-        if (_status != previous) _pageNumber = 1;
     }
 
-    /// <summary>Abre a página certa (Vagas ou Não selecionadas) já na visão pedida.</summary>
+    /// <summary>Abre Vagas já na visão pedida (um status ou uma das "triage:").</summary>
     private void SelectStatus(string key)
     {
-        var page = key.StartsWith("triage:", StringComparison.Ordinal) ? Page.Triage : Page.Jobs;
-        if (_page != page) NavList.SelectedIndex = Array.FindIndex(Pages, p => p.Page == page);
-        var views = page == Page.Triage ? TriageViews : JobViews;
-        StatusBox.SelectedIndex = Array.FindIndex(views, v => v.Key == key);
+        if (_status != key) _pageNumber = 1;
+        _status = key;
+        if (_page != Page.Jobs) { NavList.SelectedIndex = Array.FindIndex(Pages, p => p.Page == Page.Jobs); return; } // a navegação monta a lista
+        RebuildViewChips();
+        UpdateJobControls();
+        RenderJobsHeader();
+        _ = ReloadJobsAsync();
     }
 
-    /// <summary>Título da visão e "N vagas · atualizado há X min" (verde enquanto é recente).</summary>
+    /// <summary>Título "Vagas" e "N vagas · atualizado há X min" (verde enquanto é recente). A visão escolhida fica nas pílulas.</summary>
     private void RenderJobsHeader()
     {
-        if (_page is not (Page.Jobs or Page.Triage)) return;
-        JobsTitle.Text = _jobsTitle;
+        JobsList.Classes.Set("discarded", _status == "triage:discarded");
+        if (_page != Page.Jobs) return;
+        JobsTitle.Text = "Vagas";
         if (!_jobsLoaded) { JobsSubtitle.IsVisible = false; return; }
         var age = DateTime.Now - _jobsUpdatedAt;
         var recent = age.TotalSeconds < 45;
@@ -292,11 +326,11 @@ public partial class MainWindow : Window
                 SetQueueBadge(new[] { "pending", "running", "retry_wait" }.Sum(k => page.Counts.TryGetValue(k, out var active) ? active : 0));
                 _aiSummary = summary;
                 RenderQueueSubtitle();
+                _ = RenderAiBulkCountsAsync();
                 QueueEmpty.Text = "Nenhum item na fila."; QueueEmpty.IsVisible = page.Items.Count == 0;
                 _queueRows.Clear();
                 foreach (var item in page.Items)
-                    _queueRows.Add(new QueueRow($"#{item.Id} · {Format.Kind(item.Kind)} · {SubjectTitle(item)}",
-                        $"{Format.QueueStatus(item.Status)} · tentativas {item.Attempts}/{item.MaxAttempts}" + (item.LastStep.Length > 0 ? " · " + Format.ProgressTimes(item.LastStep) : ""), item));
+                    _queueRows.Add(new QueueRow(SubjectTitle(item) is { Length: > 0 } subject ? subject : Format.Kind(item.Kind), QueueSubtitle(item), item));
                 QueueList.SelectedItem = selected is null ? null : _queueRows.FirstOrDefault(r => r.Item.Id == selected);
                 if (QueueList.SelectedItem is null) _ = ShowQueueDetailAsync(null);
                 if (page.Items.Count == 0) QueueDetailTitle.Text = ""; // a lista já diz que está vazia
@@ -319,29 +353,49 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Estado, tipo do trabalho e o que aconteceu por último. O número do item e as tentativas só aparecem quando importam (e inteiros no detalhe).</summary>
+    private static string QueueSubtitle(QueueItem item)
+    {
+        var parts = new List<string> { QueueStatusText(item) };
+        if (item.Attempts > 1) parts.Add($"tentativa {item.Attempts} de {item.MaxAttempts}");
+        if (item.LastStep.Length > 0)
+        {
+            // "13:55:10 concluído: IA descartou vaga…" → só o resultado: o estado já está no começo da linha e a hora, no detalhe.
+            var step = System.Text.RegularExpressions.Regex.Replace(item.LastStep, @"^\d{2}:\d{2}:\d{2} concluído: ", "");
+            parts.Add(item.Status is "retry_wait" or "failed" ? Format.QueueFailureHint(item.LastStep) : Format.ProgressTimes(step));
+        }
+        parts.Add(Format.Kind(item.Kind)); // por último: é o que o corte do fim da linha leva primeiro
+        return string.Join(" · ", parts.Where(p => p.Length > 0));
+    }
+
+    private static string QueueStatusText(QueueItem item) =>
+        item.Status == "pending" && QueuePause.IsHeld(item.NextRunAt) ? "Parado por você" : Format.QueueStatus(item.Status);
+
     /// <summary>Detalhe de um item: assunto, decisão da IA, andamento e (carregados à parte) histórico completo e checklist.</summary>
     private async Task ShowQueueDetailAsync(QueueRow? row)
     {
-        QueueOpenButton.IsVisible = false; QueueCancelButton.IsVisible = false; QueueRetryButton.IsVisible = false;
-        if (row is null) { QueueDetailTitle.Text = "Selecione um item da fila"; QueueDetailBody.Text = ""; return; }
+        QueueOpenButton.IsVisible = false; QueueCancelButton.IsVisible = false; QueueRetryButton.IsVisible = false; QueueDecideRow.IsVisible = false;
+        RenderQueueItemButtons();
+        if (row is null) { QueueDetailTitle.Text = "Selecione um item da fila"; QueueDetailContent.Children.Clear(); return; }
         var item = row.Item;
-        var nl = Environment.NewLine;
         QueueDetailTitle.Text = $"#{item.Id} · {Format.Kind(item.Kind)}";
         QueueOpenButton.IsVisible = Sub(item, "url").Length > 0;
         QueueCancelButton.IsVisible = item.Status is "pending" or "running" or "retry_wait";
         QueueRetryButton.IsVisible = item.Kind != "linkedin_apply" && item.Status is "running" or "retry_wait" or "failed" or "cancelled";
-        var head = $"{SubjectTitle(item)}{nl}{Format.QueueStatus(item.Status)} · criado {Format.Date(item.CreatedAt, true)}"
-            + (item.NextRunAt.Length > 0 ? $" · próxima {Format.Date(item.NextRunAt, true)}" : "") + $" · tentativas {item.Attempts}/{item.MaxAttempts}";
-        if (Sub(item, "type") == "job" && item.Subject!["missing"] is not true)
-            head += nl + string.Join(" · ", new[] { Sub(item, "company"), Sub(item, "location") }.Where(s => s.Length > 0));
-        if (item.Decision is { } d)
-            head += nl + nl + $"{(d.Approved ? "Aprovada" : "Descartada")}" + (d.Score is { } sc ? $" · score {sc}/100" : "")
-                + (d.Model.Length > 0 ? $" · {(d.Provider.Length > 0 ? d.Provider + "/" : "")}{d.Model}" : "")
-                + (d.DecidedAt.Length > 0 ? $" · decidido {Format.Date(d.DecidedAt, true)}" : "")
-                + (d.Reason.Length > 0 ? nl + "Raciocínio da IA: " + d.Reason : "");
-        if (item.LastStep.Length > 0) head += nl + nl + Format.ProgressTimes(item.LastStep);
-        if (item.Outcome.Length > 0) head += nl + item.Outcome;
-        QueueDetailBody.Text = head + (item.Progress.Length > 0 ? nl + nl + "Histórico do processamento" + (item.ProgressMore ? " (parcial)" : "") + nl + Format.ProgressTimes(item.Progress) : "");
+        // Triagem que ainda não começou (inclusive a guardada esperando o Gemini confirmar um descarte): você pode decidir no lugar da IA.
+        QueueDecideRow.IsVisible = item.Kind == "job_apply" && item.Status is "pending" or "retry_wait" && Sub(item, "type") == "job" && item.Subject!["missing"] is not true;
+        var place = Sub(item, "type") == "job" && item.Subject!["missing"] is not true
+            ? string.Join(" · ", new[] { Sub(item, "company"), Sub(item, "location") }.Where(s => s.Length > 0)) : "";
+        var facts = new List<(string, string)> { ("Criado", Format.Date(item.CreatedAt, true)) };
+        if (item.NextRunAt.Length > 0 && !QueuePause.IsHeld(item.NextRunAt) && item.Status is "pending" or "retry_wait")
+            facts.Add(("Próxima execução", Format.Date(item.NextRunAt, true)));
+        void Render(string progress, bool partial, Odradek.Core.Data.Assessment? audit, bool auditPending)
+        {
+            QueueDetailContent.Children.Clear();
+            foreach (var block in QueueDetailView.Build(item, SubjectTitle(item), place, QueueStatusText(item), facts, Format.ProgressTimes(progress), partial, audit, auditPending))
+                QueueDetailContent.Children.Add(block);
+        }
+        Render(item.Progress, item.ProgressMore, null, item.Decision is not null);
         try
         {
             var (progress, audit) = await Task.Run(() =>
@@ -350,11 +404,7 @@ public partial class MainWindow : Window
                 return (item.ProgressMore ? q.QueueProgress(item.Id) : null, item.Decision is null ? null : q.QueueAssessment(item.Id));
             });
             if ((QueueList.SelectedItem as QueueRow)?.Item.Id != item.Id) return; // o usuário já escolheu outro item
-            var full = head;
-            if (item.Progress.Length > 0 || progress is not null) full += nl + nl + "Histórico do processamento" + nl + Format.ProgressTimes(progress ?? item.Progress);
-            if (audit is not null) full += nl + nl + Format.Assessment(audit);
-            else if (item.Decision is not null) full += nl + nl + "Sem checklist detalhado para esta decisão.";
-            QueueDetailBody.Text = full;
+            Render(progress ?? item.Progress, false, audit, false);
         }
         catch (Exception ex) { Program.Log("Detalhe da fila: " + ex.Message); }
     }
@@ -408,6 +458,31 @@ public partial class MainWindow : Window
         (AiDayLabel.Text, AiMonthLabel.Text) = (ai.DayLabel, ai.MonthLabel);
         ShowBucket(ai.Day, AiDayCalls, AiDayQuota, AiDayIn, AiDayOut);
         ShowBucket(ai.Month, AiMonthCalls, AiMonthQuota, AiMonthIn, AiMonthOut);
+        ShowProviderUsage(usage.Chain);
+    }
+
+    /// <summary>Uma linha por provedor de reserva: chamadas de hoje sobre o limite do dia, erros de cota e tokens.</summary>
+    private void ShowProviderUsage(IReadOnlyList<ProviderUsage> chain)
+    {
+        ProviderUsagePanel.IsVisible = chain.Count > 0;
+        ProviderUsageList.Children.Clear();
+        foreach (var provider in chain)
+        {
+            var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("1.1*,*,*,*,*") };
+            var name = new StackPanel { Spacing = 0 };
+            name.Children.Add(new TextBlock { Text = provider.Name, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
+            name.Children.Add(new TextBlock { Text = AiProviders.Describe(provider.Limits, provider.Local), Classes = { "muted" }, FontSize = 11, TextWrapping = TextWrapping.Wrap });
+            grid.Children.Add(name);
+            var limit = provider.Limits.Rpd > 0 ? $" de {Format.Number(provider.Limits.Rpd)}" : "";
+            var cells = new[] { Format.Number(provider.Day.CallsOk) + limit, Format.Number(provider.Day.CallsQuotaError), Format.Number(provider.Day.TokensIn), Format.Number(provider.Day.TokensOut) };
+            for (var i = 0; i < cells.Length; i++)
+            {
+                var cell = new TextBlock { Text = cells[i], Classes = { "figure" }, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
+                Grid.SetColumn(cell, i + 1);
+                grid.Children.Add(cell);
+            }
+            ProviderUsageList.Children.Add(grid);
+        }
     }
 
     private static void ShowBucket(UsageBucket bucket, TextBlock calls, TextBlock quotaErrors, TextBlock tokensIn, TextBlock tokensOut)
@@ -456,25 +531,28 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         VersionText.Text = "Versão " + (System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "desconhecida");
-        _settingsEditor = new SettingsEditor(_database, Notify);
+        // As abas de Configurações que não vêm de SettingsLayout (Currículos, Respostas salvas, Aparência) nascem no XAML; o editor as põe depois das suas.
+        var extraTabs = SettingsTabs.Items.OfType<TabItem>().ToList();
+        SettingsTabs.Items.Clear();
+        _settingsEditor = new SettingsEditor(_database, Notify) { ExtraTabs = extraTabs };
+        SettingsTabs.SelectionChanged += (_, e) => { if (ReferenceEquals(e.Source, SettingsTabs)) LoadSettingsExtraTab(); };
         GuidesButton.Click += (_, _) => GuidesWindow.Show(this, null);
         JobsList.ItemsSource = _jobs;
         // Linhas são contêineres reaproveitados: nenhum deles pode voltar à lista com a opacidade da saída esmaecida (vaga invisível, mas selecionável).
         JobsList.ContainerClearing += (_, e) => e.Container.ClearValue(Avalonia.Visual.OpacityProperty);
         JobsList.ContainerPrepared += (_, e) => e.Container.ClearValue(Avalonia.Visual.OpacityProperty);
-        ShowViews(Page.Jobs); // abre em "Vagas › Vale a pena olhar"
-        StatusBox.SelectionChanged += (_, _) =>
+        RebuildViewChips(); // abre em "Vagas › Para revisar"
+        JobViewChips.SelectionChanged += (_, e) =>
         {
-            if (_swappingViews || StatusBox.SelectedIndex < 0) return;
-            var views = _page == Page.Triage ? TriageViews : JobViews;
-            _status = views[StatusBox.SelectedIndex].Key;
-            _jobsTitle = views[StatusBox.SelectedIndex].Label;
-            if (_page == Page.Triage) _triageStatus = _status; else _jobsStatus = _status;
+            e.Handled = true; // a seleção das listas de dentro sobe até aqui
+            if (_swappingViews || JobViewChips.SelectedItem is not ListBoxItem { Tag: string key } || key == _status) return;
+            _status = key;
             _pageNumber = 1;
             UpdateJobControls();
             RenderJobsHeader();
             _ = ReloadJobsAsync();
         };
+        BulkToggleButton.Click += (_, _) => BulkExpander.IsVisible = !BulkExpander.IsVisible;
         JobsList.SelectionChanged += (_, _) => ShowDetail(JobsList.SelectedItem as JobRecord);
         SortBox.ItemsSource = SortOptions.Select(o => o.Label).ToList();
         SortBox.SelectedIndex = 0;
@@ -503,7 +581,8 @@ public partial class MainWindow : Window
 
         var navItems = Pages.Select((p, i) => new NavItem(NavGlyphs[p.Page], p.Label, $"{p.Label} (Ctrl+{(i + 1) % 10})")).ToList();
         _jobsNav = navItems[Array.FindIndex(Pages, p => p.Page == Page.Jobs)];
-        _queueNav = navItems[Array.FindIndex(Pages, p => p.Page == Page.Queue)];
+        _queueNav = navItems[Array.FindIndex(Pages, p => p.Page == Page.Activity)];
+        _applyNav = navItems[Array.FindIndex(Pages, p => p.Page == Page.Apply)];
         NavList.ItemsSource = navItems;
         NavList.SelectedIndex = Array.FindIndex(Pages, p => p.Page == Page.Jobs);
         NavList.SelectionChanged += (_, _) => { if (NavList.SelectedIndex >= 0) Navigate(Pages[NavList.SelectedIndex].Page); };
@@ -517,16 +596,18 @@ public partial class MainWindow : Window
         {
             switch (change)
             {
-                case QueueChanged: if (_page == Page.Queue) _ = LoadQueueAsync(); else _ = RefreshQueueBadgeAsync(); break;
-                case LinkedInQueueChanged: RenderQueueBadge(); if (_page == Page.Queue) RenderLinkedInQueue(); break;
-                case IndeedQueueChanged: RenderQueueBadge(); if (_page == Page.Queue) RenderIndeedQueue(); break;
+                case QueueChanged: if (_page == Page.Activity) _ = LoadQueueAsync(); else _ = RefreshQueueBadgeAsync(); break;
+                case LinkedInQueueChanged: RenderQueueBadge(); if (_page == Page.Activity) RenderLinkedInQueue(); break;
+                case IndeedQueueChanged: RenderQueueBadge(); if (_page == Page.Activity) RenderIndeedQueue(); break;
+                case ApplyRunsChanged: _ = RenderApplyRunsAsync(); break;
+                case SettingsChanged when _page == Page.Activity: ShowQueueTab(); break; // "Parar tudo" / "Retomar"
                 case LogAppended appended: _logs.Insert(0, appended.Entry); if (_logs.Count > 500) _logs.RemoveAt(_logs.Count - 1); break;
                 case LogsCleared: _logs.Clear(); break;
-                case JobsChanged: _ = ReloadJobsAsync(); if (_page == Page.Overview) _ = LoadOverviewAsync(); break;
-                case SettingsChanged when _page == Page.Usage: _ = LoadUsageAsync(); break;
-                case QuotaChanged when _page == Page.Usage: _ = LoadUsageAsync(); break;
+                case JobsChanged: if (_page == Page.Apply) _ = RenderApplyRunsAsync(); _ = ReloadJobsAsync(); if (_page == Page.Overview) _ = LoadOverviewAsync(); break;
+                case SettingsChanged when OnUsageTab: _ = LoadUsageAsync(); break;
+                case QuotaChanged when OnUsageTab: _ = LoadUsageAsync(); break;
                 case CollectorChanged: RefreshCollector(); if (_page == Page.Overview) _ = LoadOverviewAsync(); break;
-                case ResumesChanged when _page == Page.Resumes: _ = LoadResumesAsync(); break;
+                case ResumesChanged when OnResumesTab: _ = LoadResumesAsync(); break;
             }
         });
         _ = ReloadJobsAsync();
@@ -562,24 +643,34 @@ public partial class MainWindow : Window
                         JobsList.SelectedIndex = _jobs.Count > 0 ? 0 : -1; await Task.Delay(200);
                         Program.Log($"SMOKE {label}: {_jobs.Count} vagas, título='{JobsTitle.Text}', detalhe {DetailBody.Text?.Length ?? 0} caracteres, botões={JobButtons.IsVisible}, lote={BulkExpander.IsVisible}");
                         break;
-                    case Page.Queue:
+                    case Page.Activity:
                         QueueTabs.SelectedIndex = 0; await Task.Delay(300);
                         QueueList.SelectedIndex = _queueRows.Count > 0 ? 0 : -1; await Task.Delay(900);
-                        Program.Log($"SMOKE {label} › IA: {_queueRows.Count} itens, título='{JobsTitle.Text}', detalhe {QueueDetailBody.Text?.Length ?? 0} caracteres");
+                        Program.Log($"SMOKE {label} › IA: {_queueRows.Count} itens, título='{JobsTitle.Text}', detalhe {QueueDetailContent.Children.Count} blocos");
                         QueueTabs.SelectedIndex = 1; await Task.Delay(500);
                         LinkedInList.SelectedIndex = _linkedInRows.Count > 0 ? 0 : -1; await Task.Delay(300);
                         Program.Log($"SMOKE {label} › LinkedIn: {_linkedInRows.Count} itens, subtítulo='{JobsSubtitle.Text}', cabeçalho='{QueueLinkedInTab.Header}', detalhe {LinkedInDetailBody.Text?.Length ?? 0} caracteres");
                         QueueTabs.SelectedIndex = IndeedTabIndex; await Task.Delay(500);
                         IndeedList.SelectedIndex = _indeedRows.Count > 0 ? 0 : -1; await Task.Delay(300);
                         Program.Log($"SMOKE {label} › Indeed: {_indeedRows.Count} itens, subtítulo='{JobsSubtitle.Text}', cabeçalho='{QueueIndeedTab.Header}', detalhe {IndeedDetailBody.Text?.Length ?? 0} caracteres");
+                        QueueTabs.SelectedIndex = LogsTabIndex; await Task.Delay(500);
+                        Program.Log($"SMOKE {label} › Logs: {_logs.Count} linhas");
+                        QueueTabs.SelectedIndex = UsageTabIndex; await Task.Delay(900);
+                        Program.Log($"SMOKE {label} › Uso e cotas: apify='{ApifyText.Text}' barra={ApifyBar.Value:0} ia='{AiTitle.Text}' backup={BackupText.Text?.Length}");
                         QueueTabs.SelectedIndex = 0;
                         break;
+                    case Page.Apply:
+                        ApplyList.SelectedIndex = _applyRows.Count > 0 ? 0 : -1; await Task.Delay(600);
+                        Program.Log($"SMOKE {label}: {_applyRows.Count} itens, subtítulo='{JobsSubtitle.Text}', selo={_applyNav?.Badge}, perguntas={ApplyQuestionsHost.Children.Count}, detalhe {ApplyDetailBody.Text?.Length ?? 0} caracteres");
+                        break;
                     case Page.Overview: Program.Log($"SMOKE {label}: {OverviewHost.Children.Count} blocos"); break;
-                    case Page.Triage: Program.Log($"SMOKE {label}: {_jobs.Count} vagas, título='{JobsTitle.Text}', subtítulo='{JobsSubtitle.Text}'"); break;
-                    case Page.Logs: Program.Log($"SMOKE {label}: {_logs.Count} linhas"); break;
-                    case Page.Usage: Program.Log($"SMOKE {label}: apify='{ApifyText.Text}' barra={ApifyBar.Value:0} ia='{AiTitle.Text}' backup={BackupText.Text?.Length}"); break;
-                    case Page.Resumes: Program.Log($"SMOKE {label}: {ResumesHost.Children.Count} cartões"); break;
-                    case Page.Settings: Program.Log($"SMOKE {label}: {SettingsTabs.ItemCount} abas"); break;
+                    case Page.Settings:
+                        Program.Log($"SMOKE {label}: {SettingsTabs.ItemCount} abas");
+                        SettingsTabs.SelectedItem = SettingsResumesTab; await Task.Delay(700);
+                        Program.Log($"SMOKE {label} › Currículos: {ResumesHost.Children.Count} cartões");
+                        SettingsTabs.SelectedItem = SettingsSavedTab; await Task.Delay(500);
+                        SettingsTabs.SelectedIndex = 0;
+                        break;
                     case Page.Assistant: Program.Log($"SMOKE {label}: visível={AssistantPane.IsVisible}"); break;
                 }
             }

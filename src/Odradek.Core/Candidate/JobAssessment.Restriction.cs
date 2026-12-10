@@ -18,6 +18,11 @@ public static partial class JobAssessment
 
     public const string RestrictionWarningKey = "geo_restriction_warning_only";
 
+    // "Dá para trabalhar de quase qualquer lugar dentro do país da contratação": quem está noutro país fica de fora. A IA costuma ler
+    // essa frase como se não dissesse nada sobre estrangeiros (vaga 1223, "Remote US").
+    [GeneratedRegex(@"\b(anywhere|remotely|remote|from home)\b[^.!?\n]{0,60}\bwithin (the|your|their) country of (employment|hire)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex WithinCountryOfEmployment();
+
     private const string RestrictionSkepticRule =
         "\n- The candidate chose to treat the posting's limits on where applicants may live as a warning only: do not object about the candidate's location or residency.";
 
@@ -62,9 +67,10 @@ public static partial class JobAssessment
         // 2) o "trecho de restrição" é só o local da vaga ("Brasília, Federal District, Brazil"): não restringe nada; valem as regras de cidade
         if ($" {Core.Text.NormalizeText(job.Location)} ".Contains($" {quote} ", StringComparison.Ordinal) && !RestrictionOnly().IsMatch(quote)) return true;
 
-        // 3) presencial ou híbrida na própria cidade do candidato ("moradores das cidades vizinhas também são considerados")
-        var city = Core.Text.NormalizeText(Cfg(cfg, "candidate_city"));
-        return city.Length > 0 && S(stated["workplace"]) is "onsite" or "hybrid"
-            && Core.Text.NormalizeText($"{job.Location} {S(stated["job_city"])}").Contains(city, StringComparison.Ordinal);
+        // 3) presencial ou híbrida na cidade do candidato ou na região metropolitana dela ("moradores das cidades vizinhas também são considerados")
+        var area = AcceptedCities(cfg);
+        var where = Core.Text.NormalizeText($"{job.Location} {S(stated["job_city"])}");
+        return area.Count > 0 && S(stated["workplace"]) is "onsite" or "hybrid"
+            && area.Any(place => where.Contains(place, StringComparison.Ordinal));
     }
 }

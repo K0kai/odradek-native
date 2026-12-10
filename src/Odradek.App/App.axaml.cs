@@ -22,8 +22,8 @@ public partial class App : Application
     public override void OnFrameworkInitializationCompleted()
     {
         var theme = Environment.GetEnvironmentVariable("ODRADEK_THEME")?.ToLowerInvariant(); // só para conferir o visual
-        if (theme is "light" or "dark" or "dracula")
-            RequestedThemeVariant = theme switch { "dark" => Avalonia.Styling.ThemeVariant.Dark, "dracula" => Palette.Dracula, _ => Avalonia.Styling.ThemeVariant.Light };
+        if (theme is "light" or "dark" or "dracula" or "midnight")
+            RequestedThemeVariant = theme switch { "dark" => Avalonia.Styling.ThemeVariant.Dark, "dracula" => Palette.Dracula, "midnight" => Palette.Midnight, _ => Avalonia.Styling.ThemeVariant.Light };
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown; // fechar a janela só esconde; "Sair" encerra
@@ -113,7 +113,12 @@ public partial class App : Application
     /// <summary>Liga a fila de IA, a rotina diária e a reanálise de perfis antigos. Falha aqui não derruba a janela: vai para o log.</summary>
     private static void StartEngines() => _ = Task.Run(() =>
     {
-        try { Program.Engines.Start(); Program.Log("Motores iniciados (fila de IA, rotina diária)."); }
+        try
+        {
+            Program.Engines.Apply.Notifier = new ApplyNotifier();
+            Program.Engines.Start();
+            Program.Log("Motores iniciados (fila de IA, rotina diária, candidatura automática).");
+        }
         catch (Exception ex) { Program.Log("Falha ao iniciar os motores: " + ex); }
     });
 

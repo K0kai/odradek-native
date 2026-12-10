@@ -25,6 +25,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Odradek.Core\Odradek.Core.csproj" />
     <ProjectReference Include="..\Odradek.LocalApi\Odradek.LocalApi.csproj" />
+    <ProjectReference Include="..\Odradek.Apply\Odradek.Apply.csproj" />
   </ItemGroup>
 
   <ItemGroup>

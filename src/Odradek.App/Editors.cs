@@ -6,6 +6,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Odradek.Core;
 using Odradek.Core.Actions;
+using Odradek.Core.Ai;
 using Odradek.Core.Collector;
 using Odradek.Core.Data;
 
@@ -72,7 +73,7 @@ public static class Ui
         control.PropertyChanged += (_, e) =>
         {
             if (e.Property == TextBox.TextProperty || e.Property == ToggleButton.IsCheckedProperty
-                || e.Property == SelectingItemsControl.SelectedIndexProperty || e.Property == Avalonia.Controls.Primitives.RangeBase.ValueProperty) changed();
+                || e.Property == CalendarDatePicker.SelectedDateProperty || e.Property == SelectingItemsControl.SelectedIndexProperty || e.Property == Avalonia.Controls.Primitives.RangeBase.ValueProperty) changed();
         };
 }
 
@@ -102,6 +103,9 @@ public sealed class SettingsEditor(Database db, Action<string, bool> notify)
 
     private readonly List<TabState> _tabs = [];
 
+    /// <summary>Abas que não vêm de <see cref="SettingsLayout"/> (Currículos, Respostas salvas, Aparência): ficam depois das editáveis.</summary>
+    public IReadOnlyList<TabItem> ExtraTabs { get; init; } = [];
+
     /// <summary>Alguma aba tem rascunho não salvo (a tela não reconstrói as abas nesse caso).</summary>
     public bool Dirty => _tabs.Any(t => t.Entries.Any(e => e.Dirty));
 
@@ -115,18 +119,21 @@ public sealed class SettingsEditor(Database db, Action<string, bool> notify)
         {
             var state = new TabState { Tab = tab, Item = new TabItem { Header = tab.Label } };
             var panel = new StackPanel { Spacing = 12, Margin = new Thickness(0, 12, 12, 12), Width = 720, HorizontalAlignment = HorizontalAlignment.Left };
-            var top = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
-            top.Children.Add(state.Save);
-            top.Children.Add(state.State);
-            panel.Children.Add(top);
             state.Save.Click += async (_, _) => await SaveAsync(state);
             foreach (var section in tab.Sections) panel.Children.Add(BuildSection(state, section, values));
-            state.Item.Content = new ScrollViewer { Content = panel };
+            // O Salvar fica numa barra fixa embaixo da aba: acompanha o usuário enquanto ele rola e está sempre perto do campo que ele mexeu.
+            var footer = new Border { Classes = { "savebar" }, Child = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { state.Save, state.State } } };
+            var page = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
+            page.Children.Add(new ScrollViewer { Content = panel });
+            Grid.SetRow(footer, 1);
+            page.Children.Add(footer);
+            state.Item.Content = page;
             _tabs.Add(state);
             Refresh(state);
         }
-        host.ItemsSource = _tabs.Select(t => t.Item).ToList();
-        host.SelectedIndex = Math.Min(selected, _tabs.Count - 1);
+        var all = _tabs.Select(t => t.Item).Concat(ExtraTabs).ToList();
+        host.ItemsSource = all;
+        host.SelectedIndex = Math.Min(selected, all.Count - 1);
     }
 
     private static void OpenGuide(Control from, string id) => GuidesWindow.Show(TopLevel.GetTopLevel(from) as Window, id);
@@ -152,6 +159,7 @@ public sealed class SettingsEditor(Database db, Action<string, bool> notify)
         foreach (var field in section.Fields)
         {
             if (field.Key == "__extension_token_hash__") { card.Children.Add(BuildExtension()); continue; }
+            if (field.Kind == FieldKind.Providers) { card.Children.Add(BuildProviders(state, values)); continue; }
             var (control, entry) = BuildField(field, values);
             card.Children.Add(control);
             if (field.Kind == FieldKind.Filter) card.Children.Add(BuildFilterAction(state, field, values));
@@ -312,6 +320,159 @@ public sealed class SettingsEditor(Database db, Action<string, bool> notify)
         }
     }
 
+    /// <summary>Uma linha da lista de provedores: o que a tela deixa mudar, sobre a predefinição.</summary>
+    private sealed class ProviderRow(AiProviderEntry baseEntry, CheckBox enabled, TextBox models, CheckBox vision, ComboBox mode, CheckBox decisions, CheckBox general, CheckBox calibrate)
+    {
+        public static readonly string[] Modes = [AiProviders.ModeSchema, AiProviders.ModeObject, AiProviders.ModePrompt];
+        public AiProviderEntry Base { get; } = baseEntry;
+        public CheckBox Enabled { get; } = enabled;
+        public TextBox Models { get; } = models;
+        public CheckBox Vision { get; } = vision;
+        public ComboBox Mode { get; } = mode;
+        public CheckBox Decisions { get; } = decisions;
+        public CheckBox General { get; } = general;
+        public CheckBox Calibrate { get; } = calibrate;
+        public Entry? Key { get; set; }
+
+        public AiProviderEntry Current() => Base with
+        {
+            Enabled = Enabled.IsChecked == true,
+            Models = Base.Id == AiProviders.TokenHarbor ? Base.Models : AiProviders.ParseModels(Models.Text),
+            Vision = Vision.IsChecked == true,
+            JsonMode = Mode.SelectedIndex >= 0 ? Modes[Mode.SelectedIndex] : Base.JsonMode,
+            UseForDecisions = Decisions.IsChecked == true,
+            UseForGeneral = General.IsChecked == true,
+            Calibrate = Calibrate.IsChecked == true,
+        };
+    }
+
+    /// <summary>
+    /// Provedores gratuitos depois do principal: ligar, ordem, chave, modelos, imagem e formato de JSON, com um botão Testar que faz uma chamada
+    /// mínima ao provedor (e, se marcado, uma com imagem). Os limites são os da predefinição, mostrados só para leitura.
+    /// </summary>
+    private Control BuildProviders(TabState state, IReadOnlyDictionary<string, string> values)
+    {
+        values.TryGetValue(AiProviders.SettingKey, out var stored);
+        values.TryGetValue("tokenharbor_fallback_models", out var harborModels);
+        var rows = new List<ProviderRow>();
+        var list = new StackPanel { Spacing = 8 };
+        Entry? providersEntry = null;
+        void Changed() { if (providersEntry is not null && _refreshers.TryGetValue(providersEntry, out var refresh)) refresh(); }
+
+        foreach (var provider in AiProviders.Load(stored, harborModels))
+        {
+            var enabled = new CheckBox { Content = provider.Name, IsChecked = provider.Enabled, FontWeight = FontWeight.SemiBold };
+            var models = new TextBox { Text = string.Join(", ", provider.Models), MinWidth = 320, TextWrapping = TextWrapping.Wrap };
+            var vision = new CheckBox { Content = "Aceita imagem (captcha e resgate)", IsChecked = provider.Vision };
+            var modeIndex = Math.Max(0, Array.IndexOf(ProviderRow.Modes, provider.JsonMode));
+            var mode = new ComboBox { ItemsSource = new[] { "JSON estrito (schema)", "JSON simples + schema no texto", "Só o texto" }, SelectedIndex = modeIndex, MinWidth = 260 };
+            var decisions = new CheckBox { Content = "Triagem e resgate", IsChecked = provider.UseForDecisions };
+            ToolTip.SetTip(decisions, "Decide quais vagas valem a pena e destrava candidaturas. Os modelos de reserva vêm desligados aqui: só o Gemini e o TokenHarbor decidem, até um teste mostrar que o modelo concorda com o Gemini.");
+            var general = new CheckBox { Content = "Demais funções", IsChecked = provider.UseForGeneral };
+            ToolTip.SetTip(general, "Assistente, cartas, filtros, análise de currículo e preenchimento de formulários.");
+            var calibrate = new CheckBox { Content = "Calibrar a triagem", IsChecked = provider.Calibrate };
+            ToolTip.SetTip(calibrate, "Acrescenta regras de auditoria ao pedido de triagem (obrigatório é o que está em Requisitos, listar cada requisito uma vez, não hesitar em parcial) e recusa respostas com lista repetida ou parcial demais. Medido contra o Gemini; ligue nos modelos que ficam abaixo ou 'fora de calibre'.");
+            var row = new ProviderRow(provider, enabled, models, vision, mode, decisions, general, calibrate);
+            rows.Add(row);
+            foreach (var control in new Control[] { enabled, models, vision, mode, decisions, general, calibrate }) Ui.OnEdited(control, Changed);
+
+            var up = new Button { Content = "▲", Classes = { "quiet" } };
+            var down = new Button { Content = "▼", Classes = { "quiet" } };
+            var moves = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
+            moves.Children.Add(up); moves.Children.Add(down);
+            var header = new DockPanel();
+            DockPanel.SetDock(moves, Dock.Right);
+            header.Children.Add(moves);
+            header.Children.Add(enabled);
+
+            var card = new StackPanel { Spacing = 6 };
+            card.Children.Add(header);
+            var scope = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
+            scope.Children.Add(decisions); scope.Children.Add(general); scope.Children.Add(calibrate);
+            card.Children.Add(scope);
+            card.Children.Add(new TextBlock { Text = "Limites gratuitos: " + AiProviders.Describe(provider.Limits, provider.Local), Classes = { "muted" }, FontSize = 11, TextWrapping = TextWrapping.Wrap });
+            if (provider.Id == AiProviders.TokenHarbor)
+                card.Children.Add(new TextBlock { Text = "A chave e os modelos ficam na seção TokenHarbor, logo abaixo.", Classes = { "muted" }, FontSize = 11 });
+            else
+            {
+                if (provider.Cli)
+                    card.Children.Add(new TextBlock { Text = "Usa o app do ChatGPT/Codex instalado neste computador e a conta que ele já tem: não precisa de chave. Conta no limite da sua conta do ChatGPT; cada chamada abre o agente (alguns segundos a mais). Para a triagem, ligue só depois do teste de concordância com o Gemini.", Classes = { "muted" }, FontSize = 11, TextWrapping = TextWrapping.Wrap });
+                else if (!provider.Local)
+                {
+                    var (keyControl, keyEntry) = BuildField(new SettingField(AiProviders.KeyFieldPrefix + provider.Id, "Chave", FieldKind.Secret, Secret: AiProviders.SecretName(provider.Id)), values);
+                    row.Key = keyEntry;
+                    if (keyEntry is not null) state.Entries.Add(keyEntry);
+                    card.Children.Add(keyControl);
+                }
+                else card.Children.Add(new TextBlock { Text = "Roda neste computador (Ollama): não usa chave. Entra no teste e na lista só depois de ligado.", Classes = { "muted" }, FontSize = 11, TextWrapping = TextWrapping.Wrap });
+                card.Children.Add(Ui.Labeled("Modelos (em ordem)", models));
+                var options = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
+                options.Children.Add(vision);
+                options.Children.Add(Ui.Labeled("Formato de JSON", mode));
+                card.Children.Add(options);
+            }
+
+            var image = new CheckBox { Content = "Testar também com imagem", IsEnabled = provider.Vision || provider.Id == AiProviders.TokenHarbor };
+            var test = new Button { Content = "Testar" };
+            var result = new TextBlock { TextWrapping = TextWrapping.Wrap, Classes = { "muted" }, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 520 };
+            vision.PropertyChanged += (_, e) => { if (e.Property == ToggleButton.IsCheckedProperty) image.IsEnabled = vision.IsChecked == true; };
+            test.Click += async (_, _) =>
+            {
+                var current = row.Current();
+                var typed = row.Key?.Read().Trim() ?? "";
+                var key = typed.Length > 0 ? typed : SecretStore.Get(AiProviders.SecretName(current.Id));
+                var withImage = image.IsChecked == true && image.IsEnabled; // lido na thread da interface: dentro do Task.Run o controle não pode ser acessado
+                var runtime = new AiProviderRuntime(current with { Enabled = true }, key);
+                test.IsEnabled = false; result.Text = "Testando…";
+                try
+                {
+                    var outcome = await Task.Run(() => Program.Engines.Ai.TestAsync(runtime, withImage));
+                    result.Text = $"{(outcome.Ok ? "✓" : "✗")} {outcome.Message}" + (outcome.Elapsed > TimeSpan.Zero ? $" ({outcome.Elapsed.TotalSeconds:0.0} s)" : "");
+                }
+                catch (Exception ex) { result.Text = "✗ " + ex.Message; }
+                finally { test.IsEnabled = true; }
+            };
+            var testBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+            testBar.Children.Add(test);
+            if (provider.Local)
+            {
+                // O modelo local ocupa RAM e placa de vídeo: o app o descarrega sozinho depois de alguns minutos parado, e este botão faz na hora.
+                var unload = new Button { Content = "Descarregar da memória" };
+                ToolTip.SetTip(unload, "Tira o modelo da RAM e da placa de vídeo agora. O app já faz isso sozinho depois de 5 minutos sem uso e ao fechar.");
+                unload.Click += async (_, _) =>
+                {
+                    unload.IsEnabled = false; result.Text = "Descarregando…";
+                    try { result.Text = (await Task.Run(() => Program.Engines.Ai.UnloadLocalAsync())).Message; }
+                    catch (Exception ex) { result.Text = "✗ " + ex.Message; }
+                    finally { unload.IsEnabled = true; }
+                };
+                testBar.Children.Add(unload);
+            }
+            testBar.Children.Add(image); testBar.Children.Add(result);
+            card.Children.Add(testBar);
+
+            var view = Ui.Card(card);
+            list.Children.Add(view);
+            void Move(int delta)
+            {
+                var from = rows.IndexOf(row);
+                var to = from + delta;
+                if (to < 0 || to >= rows.Count) return;
+                (rows[from], rows[to]) = (rows[to], rows[from]);
+                list.Children.Move(from, to);
+                Changed();
+            }
+            up.Click += (_, _) => Move(-1);
+            down.Click += (_, _) => Move(1);
+        }
+
+        string Read() => AiProviders.Serialize(rows.Select(r => r.Current()));
+        var field = new SettingField(AiProviders.SettingKey, "", FieldKind.Providers);
+        providersEntry = new Entry(field, Read, _ => { });
+        state.Entries.Add(providersEntry);
+        return list;
+    }
+
     private readonly Dictionary<Entry, Action> _refreshers = [];
     private readonly Dictionary<Entry, Action> _secretViews = []; // atualiza o selo de cada chave (depois de digitar, de trocar o provedor e de salvar)
     private Func<string>? _providerRead;
@@ -385,6 +546,7 @@ public sealed class SettingsEditor(Database db, Action<string, bool> notify)
         try
         {
             var notice = await Task.Run(() => new SettingsActions(db).Save(data));
+            try { Program.Engines.Ai.ResetProviderCache(); } catch (Exception) { } // chave, ordem ou modelo novos valem na próxima chamada
             foreach (var entry in changed)
             {
                 if (entry.Field.Kind == FieldKind.Secret) { entry.Reset(""); continue; }

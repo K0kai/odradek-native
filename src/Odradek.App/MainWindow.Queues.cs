@@ -1,8 +1,10 @@
 using System.Collections.ObjectModel;
 using Avalonia.Controls;
 using Avalonia.Threading;
+using Odradek.Core.Actions;
 using Odradek.Core.Collector;
 using Odradek.Core.Data;
+using Odradek.Core.Queue;
 
 namespace Odradek.App;
 
@@ -24,19 +26,79 @@ public partial class MainWindow
     private DispatcherTimer? _linkedInTimer; // só para a contagem regressiva da espera
     private JobRecord? _focusJob; // "Ver vaga": a vaga a mostrar quando a lista de Vagas carregar
 
-    private bool OnLinkedInTab => _page == Page.Queue && QueueTabs.SelectedIndex == LinkedInTabIndex;
+    private bool OnLinkedInTab => _page == Page.Activity && QueueTabs.SelectedIndex == LinkedInTabIndex;
 
     private void WireQueueTabs()
     {
         LinkedInList.ItemsSource = _linkedInRows;
+        QueuePauseButton.Click += (_, _) =>
+        {
+            ResetConfirmations();
+            _ = RunAsync(() =>
+            {
+                var queue = new QueueActions(_database);
+                if (QueuePause.IsPaused(_database, QueuePause.Ai)) { queue.Resume(); return "Fila de IA retomada."; }
+                queue.Pause();
+                return "Fila de IA parada. O que estava em andamento voltou para a fila.";
+            });
+        };
+        QueueResumeOneButton.Click += (_, _) =>
+        {
+            ResetConfirmations();
+            if (QueueList.SelectedItem is not QueueRow row) return;
+            var id = row.Item.Id;
+            _ = RunAsync(() => new QueueActions(_database).ResumeOne(id)
+                ? "Item retomado."
+                : "Este item não pode ser retomado agora.", RenderQueueItemButtons);
+        };
+        QueueStopOneButton.Click += (_, _) =>
+        {
+            ResetConfirmations();
+            if (QueueList.SelectedItem is not QueueRow row) return;
+            var id = row.Item.Id;
+            _ = RunAsync(() => new QueueActions(_database).StopOne(id)
+                ? "Item parado. Ele fica na fila até você retomar."
+                : "Este item não pode ser parado agora.", RenderQueueItemButtons);
+        };
+        LinkedInStopOneButton.Click += (_, _) =>
+        {
+            ResetConfirmations();
+            if (Program.LinkedIn is not { } queue || LinkedInList.SelectedItem is not LinkedInRow row) return;
+            _ = RunAsync(() => queue.StopOne(row.Id)
+                ? "Vaga parada. Ela fica na fila até você retomar."
+                : "Esta vaga não está mais na fila.");
+        };
+        LinkedInResumeOneButton.Click += (_, _) =>
+        {
+            ResetConfirmations();
+            if (Program.LinkedIn is not { } queue || LinkedInList.SelectedItem is not LinkedInRow row) return;
+            _ = RunAsync(() => queue.ResumeOne(row.Id)
+                ? "Vaga retomada."
+                : "Esta vaga não pode ser retomada agora.");
+        };
+        LinkedInPauseButton.Click += (_, _) =>
+        {
+            ResetConfirmations();
+            if (Program.LinkedIn is not { } queue) return;
+            _ = RunAsync(() =>
+            {
+                if (queue.Snapshot().Paused) { queue.Unpause(); return "Leitura das vagas do LinkedIn retomada."; }
+                queue.Pause();
+                return "Leitura parada. As vagas continuam na fila.";
+            });
+        };
         QueueTabs.SelectionChanged += (_, e) =>
         {
             if (!ReferenceEquals(e.Source, QueueTabs)) return; // a seleção das listas de dentro também sobe até aqui
             ResetConfirmations();
             ShowQueueTab();
-            if (!OnLinkedInTab && !OnIndeedTab) _ = LoadQueueAsync();
+            LoadActivityTab();
         };
         WireIndeedTab();
+        WireApplyTab();
+        WireSavedAnswersTab();
+        WireBulkCancel();
+        WireBulkIgnore();
         LinkedInList.SelectionChanged += (_, _) => { if (!_updatingLinkedIn) ShowLinkedInDetail(LinkedInList.SelectedItem as LinkedInRow); };
         LinkedInResumeButton.Click += (_, _) => { ResetConfirmations(); Program.LinkedIn?.SkipWait(); };
         WireConfirm(LinkedInClearButton, LinkedInClearCancel,
@@ -55,16 +117,28 @@ public partial class MainWindow
     /// <summary>Desenha o que a subaba escolhida mostra (a lista de IA é lida à parte, por <see cref="LoadQueueAsync"/>).</summary>
     private void ShowQueueTab()
     {
+        SetPauseButton(QueuePauseButton, QueuePause.IsPaused(_database, QueuePause.Ai));
+        RenderQueueItemButtons();
         RenderLinkedInQueue();
         RenderIndeedQueue();
         RenderQueueSubtitle();
     }
 
+    /// <summary>"Parar este" no item que anda; "Retomar este" no que está parado (por ele mesmo ou pela fila).</summary>
+    private void RenderQueueItemButtons()
+    {
+        var item = (QueueList.SelectedItem as QueueRow)?.Item;
+        var waiting = item?.Status is "pending" or "retry_wait";
+        var blocked = waiting && (QueuePause.IsHeld(item!.NextRunAt) || QueuePause.IsPaused(_database, QueuePause.Ai) && !QueueRuntime.IsReleased(_database, item.Id));
+        QueueResumeOneButton.IsVisible = blocked;
+        QueueStopOneButton.IsVisible = item?.Status == "running" || waiting && !blocked;
+    }
+
     private void RenderQueueSubtitle()
     {
-        if (_page != Page.Queue) return;
-        JobsTitle.Text = "Filas";
-        var text = _aiSummary;
+        if (_page != Page.Activity) return;
+        JobsTitle.Text = "Atividade";
+        var text = QueuePause.IsPaused(_database, QueuePause.Ai) && _aiSummary.Length > 0 ? "Parada por você  ·  " + _aiSummary : _aiSummary;
         if (OnLinkedInTab)
         {
             text = Program.LinkedIn?.Snapshot() is { } now
@@ -77,8 +151,17 @@ public partial class MainWindow
                 ? $"Pendentes: {now.Pending.Count}  ·  Importadas: {now.Inserted}  ·  Já conhecidas: {now.Duplicates}  ·  Descartadas: {now.Dropped}  ·  Com falha: {now.Failed}"
                 : "";
         }
+        if (OnLogsTab || OnUsageTab) text = "";
         JobsSubtitle.Text = text;
         JobsSubtitle.IsVisible = text.Length > 0;
+    }
+
+    /// <summary>O mesmo botão para e retoma; o texto diz o que o clique faz.</summary>
+    private static void SetPauseButton(Button button, bool paused)
+    {
+        button.Content = paused ? "Retomar" : "Parar tudo";
+        button.Tag = paused ? "\uE768" : "\uE71A";
+        button.Classes.Set("primary", paused);
     }
 
     /// <summary>Selo do menu: o que ainda falta nas filas; cada subaba mostra o seu número.</summary>
@@ -87,7 +170,7 @@ public partial class MainWindow
         long linkedIn = Program.LinkedIn?.Pending ?? 0;
         long indeed = Program.Indeed?.Pending ?? 0;
         var total = _aiActive + linkedIn + indeed;
-        if (_queueNav is not null && _queueNav.Badge != total) _queueNav.Badge = total;
+        if (_queueNav is not null && _queueNav.Badge != total) { _queueNav.Badge = total; if (_page == Page.Overview) _ = LoadOverviewAsync(); }
         QueueIndeedTab.Header = indeed > 0 ? $"Vagas do Indeed ({indeed})" : "Vagas do Indeed";
         QueueAiTab.Header = _aiActive > 0 ? $"Processamento de IA ({_aiActive})" : "Processamento de IA";
         QueueLinkedInTab.Header = linkedIn > 0 ? $"Vagas do LinkedIn ({linkedIn})" : "Vagas do LinkedIn";
@@ -102,7 +185,9 @@ public partial class MainWindow
         foreach (var id in now.CurrentBatch) rows.Add(new LinkedInRow(id, $"Vaga {id}", "Lendo agora", null, null));
         var position = 0;
         foreach (var id in now.Pending)
-            if (!reading.Contains(id)) rows.Add(new LinkedInRow(id, $"Vaga {id}", $"Na fila · posição {++position}", null, null));
+            if (!reading.Contains(id))
+                rows.Add(new LinkedInRow(id, $"Vaga {id}", now.Stopped?.Contains(id) == true ? "Parada por você"
+                    : now.Released?.Contains(id) == true ? "Retomada · a próxima a ser lida" : $"Na fila · posição {++position}", null, null));
         foreach (var done in now.History)
         {
             var outcome = done.Outcome;
@@ -147,6 +232,7 @@ public partial class MainWindow
         RenderLinkedInState(now);
         ShowLinkedInDetail(LinkedInList.SelectedItem as LinkedInRow);
         RenderQueueSubtitle();
+        ShowLinkedInBulkCounts();
         UpdateLinkedInTimer();
     }
 
@@ -154,7 +240,8 @@ public partial class MainWindow
     {
         var seconds = now.WaitingSeconds;
         var left = seconds < 60 ? $"{seconds} s" : $"{seconds / 60} min {seconds % 60:00} s";
-        var state = now.Wait switch
+        SetPauseButton(LinkedInPauseButton, now.Paused);
+        var state = now.Paused ? "Parada por você." : now.Wait switch
         {
             LinkedInWait.RateLimit => $"Esperando {left}: o LinkedIn pediu calma.",
             LinkedInWait.Network => $"Esperando {left}: sem acesso à rede ou ao banco.",
@@ -167,6 +254,12 @@ public partial class MainWindow
 
     private void ShowLinkedInDetail(LinkedInRow? row)
     {
+        var now = Program.LinkedIn?.Snapshot();
+        var waiting = row is { Outcome: null } && now is not null;
+        var blocked = waiting && (now!.Stopped?.Contains(row!.Id) == true || now.Paused && !now.CurrentBatch.Contains(row!.Id) && now.Released?.Contains(row.Id) != true);
+        LinkedInResumeOneButton.Content = now is { Paused: true } ? "Ler só esta" : "Retomar esta";
+        LinkedInResumeOneButton.IsVisible = blocked;
+        LinkedInStopOneButton.IsVisible = waiting && !blocked;
         LinkedInOpenButton.IsVisible = row is not null;
         LinkedInViewJobButton.IsVisible = row?.Outcome?.JobId is not null;
         if (row is null) { LinkedInDetailTitle.Text = "Selecione uma vaga da fila"; LinkedInDetailBody.Text = ""; return; }

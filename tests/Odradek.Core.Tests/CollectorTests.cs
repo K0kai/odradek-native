@@ -111,12 +111,31 @@ public class JobCollectorTests
             finally { closed = true; }
             await Task.CompletedTask;
         }
-        var collector = Collector(t, _ => Source());
+        var collector = Collector(t, _ => Source(), name: "apify");
         await RunAsync(collector, maxApply: 2);
         Assert.Equal(2, t.Scalar<int>("SELECT COUNT(*) FROM jobs"));
         Assert.True(closed);
         Assert.Equal(2, produced);
-        Assert.Equal("Busca concluída: 2 vaga(s) nova(s). Limite de 2 atingido; coleta encerrada. Clique em Iniciar para executar outra vez.", collector.Snapshot().Message);
+        Assert.Equal("Busca concluída: 2 vaga(s) nova(s). Limite de 2 vaga(s) do Apify atingido; Apify encerrado. Clique em Iniciar para executar outra vez.", collector.Snapshot().Message);
+    }
+
+    [Theory]
+    [InlineData("free,apify")]
+    [InlineData("apify,free")]
+    public async Task Run_limit_counts_only_apify_jobs_and_never_starves_the_free_sources(string order)
+    {
+        using var t = new TempDb();
+        new SettingsStore(t.Db).SetMany(new Dictionary<string, string> { ["sources"] = order, ["keywords"] = "" });
+        var providers = new Dictionary<string, JobSources.Provider>
+        {
+            ["free"] = _ => Jobs(Job("Free A"), Job("Free B"), Job("Free C"), Job("Free D")),
+            ["apify"] = _ => Jobs(Job("Paid A"), Job("Paid B"), Job("Paid C"), Job("Paid D")),
+        };
+        var collector = new JobCollector(t.Db, providers);
+        await RunAsync(collector, maxApply: 2);
+        Assert.Equal(4, t.Scalar<int>("SELECT COUNT(*) FROM jobs WHERE title LIKE 'Free %'"));
+        Assert.Equal(2, t.Scalar<int>("SELECT COUNT(*) FROM jobs WHERE title LIKE 'Paid %'"));
+        Assert.Contains("Limite de 2 vaga(s) do Apify atingido", collector.Snapshot().Message);
     }
 
     [Fact]
@@ -168,7 +187,7 @@ public class JobCollectorTests
     }
 
     [Fact]
-    public async Task Auto_apply_sends_the_new_jobs_to_the_triage_queue_and_respects_the_limit()
+    public async Task Auto_apply_sends_the_new_jobs_to_the_triage_queue_without_the_apify_limit()
     {
         using var t = new TempDb();
         var collector = Collector(t, _ => Jobs(Job("Dev A"), Job("Dev B")));
@@ -182,7 +201,7 @@ public class JobCollectorTests
         var again = Collector(t, _ => Jobs(Job("Dev C")), evaluate: limit => { received = limit; return "nota"; });
         new SettingsStore(t.Db).Set("auto_apply", "1");
         await RunAsync(again, maxApply: 5);
-        Assert.Equal(5, received);
+        Assert.Null(received); // o limite por execução é só do Apify: a triagem não herda esse teto
         Assert.EndsWith("Auto-apply: nota Clique em Iniciar para executar outra vez.", again.Snapshot().Message);
 
         new SettingsStore(t.Db).Set("auto_apply", "0");
@@ -308,7 +327,7 @@ public class JobSourcesTests
         var logs = t.Db.Open().Query<string>("SELECT message FROM event_logs ORDER BY id").ToList();
         Assert.Contains("Coleta planejada: Principal (1 filtro(s)), 2 execução(ões) Apify.", logs);
         Assert.Contains("LinkedIn Jobs: Software Engineer (24h, lote 1): 1 vaga(s) descartada(s) no filtro (fechadas / sem candidaturas).", logs);
-        Assert.Contains("LinkedIn Jobs: Software Engineer (24h, lote 1): 1 vaga(s) da Índia descartada(s) antes de entrar na coleta.", logs);
+        Assert.Contains("LinkedIn Jobs: Software Engineer (24h, lote 1): 1 vaga(s) da Índia ou de título bloqueado descartada(s) antes de entrar na coleta.", logs);
         Assert.Contains(logs, m => m.StartsWith("Actor LinkedIn Jobs: ") && m.EndsWith("vaga(s) úteis."));
     }
 
@@ -465,7 +484,9 @@ public class JobSourcesTests
     public void The_default_actors_are_linkedin_then_indeed_and_only_the_old_default_list_gets_upgraded()
     {
         var ids = ApifyActors.Load(new Dictionary<string, string>()).Select(a => a["id"]!.GetValue<string>()).ToList();
-        Assert.Equal(["curious_coder~linkedin-jobs-scraper", "misceres~indeed-scraper"], ids);
+        Assert.Equal(["curious_coder~linkedin-jobs-scraper", "misceres~indeed-scraper", .. Enumerable.Repeat("viralanalyzer~brazil-jobs-scraper", 4)], ids);
+        var boards = ApifyActors.Defaults().Skip(2).Select(a => a["input_template"]!["sources"]!.GetValue<string>()).ToList();
+        Assert.Equal(["infojobs", "vagascom", "gupy", "apinfo"], boards); // nunca "all" nem "linkedin": o LinkedIn é do actor próprio
         Assert.True(ApifyActors.IsLegacyDefault("""[{"id": "curious_coder~linkedin-jobs-scraper", "label": "LinkedIn Jobs", "enabled": true, "input_mode": "linkedin_search", "count": 25}]"""));
         Assert.True(ApifyActors.IsLegacyDefault("""[{"id":"curious_coder~linkedin-jobs-scraper","label":"LinkedIn Jobs","enabled":true,"input_mode":"linkedin_search","count":25},{"id":"misceres~indeed-scraper","label":"Indeed","enabled":true,"input_mode":"custom","count":25,"input_template":{"position":"{{keyword}}"}}]"""));
         Assert.False(ApifyActors.IsLegacyDefault("""[{"id":"curious_coder~linkedin-jobs-scraper","label":"LinkedIn Jobs","enabled":true,"input_mode":"linkedin_search","count":40}]""")); // count escolhido por você
@@ -491,6 +512,94 @@ public class JobSourcesTests
         const string Custom = """[{"id":"curious_coder~linkedin-jobs-scraper","count":50}]""";
         Reopen(Custom);
         Assert.Equal(Custom, settings.Get("apify_actors_json")); // lista editada à mão não é mexida
+    }
+
+    [Fact]
+    public void The_previous_linkedin_and_indeed_default_gains_the_brazil_jobs_actor_once_and_edited_lists_stay()
+    {
+        Assert.True(ApifyActors.IsPreviousDefault(ApifyActors.PreviousDefaultJson));
+        Assert.False(ApifyActors.IsPreviousDefault(ApifyActors.DefaultsJson()));
+        Assert.False(ApifyActors.IsPreviousDefault(ApifyActors.PreviousDefaultJson.Replace("\"enabled\":true,\"input_mode\":\"custom\"", "\"enabled\":false,\"input_mode\":\"custom\""))); // Indeed desligado à mão
+        Assert.False(ApifyActors.IsPreviousDefault("não é json"));
+
+        using var t = new TempDb();
+        var settings = new SettingsStore(t.Db);
+        Assert.Contains("viralanalyzer~brazil-jobs-scraper", settings.Get("apify_actors_json")); // banco novo já nasce com ele
+        void Reopen(string saved)
+        {
+            using (var c = t.Db.Open())
+            {
+                c.Execute("UPDATE settings SET value=@saved WHERE key='apify_actors_json'", new { saved });
+                c.Execute("DELETE FROM settings WHERE key='brazil_jobs_actor_v1_migrated'");
+            }
+            t.Db.Initialize();
+        }
+        Reopen(ApifyActors.PreviousDefaultJson);
+        Assert.Equal(ApifyActors.DefaultsJson(), settings.Get("apify_actors_json")); // a lista padrão anterior ganha o actor
+        const string Edited = """[{"id":"curious_coder~linkedin-jobs-scraper","label":"LinkedIn Jobs","enabled":true,"input_mode":"linkedin_search","count":40}]""";
+        Reopen(Edited);
+        Assert.Equal(Edited, settings.Get("apify_actors_json")); // lista editada não é mexida
+    }
+
+    [Fact]
+    public async Task Each_brazil_board_is_its_own_actor_with_its_own_slice_and_never_asks_for_linkedin()
+    {
+        string Secondary() => LinkedInFilters.ValidateForm(new JsonObject { ["name"] = "Suporte", ["keywords"] = new JsonArray("IT Support"), ["experience_levels"] = new JsonArray(2) }.ToJsonString(), "secondary");
+        var (t, http, sources) = Setup(h => h
+            .On("GET", "users/me/usage/monthly", UsageOk)
+            .On("POST", "actors/viralanalyzer~brazil-jobs-scraper/runs", """{"data":{"id":"run1","status":"READY","defaultDatasetId":"ds1"}}""")
+            .On("GET", "actor-runs/run1", """{"data":{"status":"SUCCEEDED","defaultDatasetId":"ds1"}}""")
+            .On("GET", "datasets/ds1/items?clean=1", "[]"),
+            new() { ["apify_actors_json"] = new JsonArray(ApifyActors.Defaults().Skip(2).Select(a => (JsonNode?)a).ToArray()).ToJsonString(), ["apify_job_count"] = "20",
+                    ["linkedin_main_share"] = "70", ["linkedin_main_filter_json"] = MainFilter("Backend Developer"), ["linkedin_secondary_filter_json"] = Secondary(),
+                    ["locations"] = "remote, brazil", ["candidate_country"] = "Brasil", ["candidate_city"] = "Belo Horizonte" });
+        using var _ = t;
+        await Collect(sources.Apify);
+        var inputs = http.Requests.Where(r => r.Method == "POST" && r.Url.Contains("viralanalyzer~brazil-jobs-scraper")).Select(r => JsonNode.Parse(r.Body!)!.AsObject()).ToList();
+        Assert.Equal(16, inputs.Count); // 4 sites × 2 filtros × 2 locais (remote e a cidade; o Brasil inteiro conteria os dois)
+        Assert.DoesNotContain(inputs, i => i["sources"]!.GetValue<string>() is "all" or "linkedin");
+        Assert.DoesNotContain(inputs, i => (i["city"]!.GetValue<string>(), i["workModality"]!.GetValue<string>()) == ("", "all"));
+        foreach (var board in new[] { "infojobs", "vagascom", "gupy", "apinfo" })
+        {
+            var byKeyword = inputs.Where(i => i["sources"]!.GetValue<string>() == board).GroupBy(i => i["keyword"]!.GetValue<string>().ToLowerInvariant())
+                .ToDictionary(g => g.Key, g => g.Select(i => i["maxListings"]!.GetValue<int>()).ToList());
+            Assert.Equal([7, 7], byKeyword["backend developer"]); // cada site tem os seus 20: Principal 70% = 14, em 2 locais
+            Assert.Equal([3, 3], byKeyword["it support"]);        // Secundário 30% = 6, em 2 locais
+        }
+    }
+
+    [Fact]
+    public async Task Brazil_jobs_maps_remote_and_city_to_its_own_fields_and_normalizes_its_items()
+    {
+        var items = """
+            [{"id":"infojobs-11359558","title":"Desenvolvedor Backend","company":"Acme","location":"Belo Horizonte - MG","city":"Belo Horizonte","state":"MG","description":null,"descriptionSnippet":"APIs em .NET","datePosted":"2026/12/09 03:00:00","validThrough":"2027/03/09 03:00:00","source":"InfoJobs","url":"https://www.infojobs.com.br/vaga-de-desenvolvedor__11359558.aspx"},
+             {"id":"gupy-1","title":"Dev Java","company":"Z","location":null,"city":"Recife","state":"PE","description":"Java","datePosted":"2026/09/01 03:00:00","validThrough":"2026/10/01 03:00:00","source":"Gupy","url":"https://z.gupy.io/jobs/1"},
+             {"message":"Nenhuma vaga encontrada para os filtros informados"}]
+            """;
+        var (t, http, sources) = Setup(h => h
+            .On("GET", "users/me/usage/monthly", UsageOk)
+            .On("POST", "actors/viralanalyzer~brazil-jobs-scraper/runs", """{"data":{"id":"run1","status":"READY","defaultDatasetId":"ds1"}}""")
+            .On("GET", "actor-runs/run1", """{"data":{"status":"SUCCEEDED","defaultDatasetId":"ds1"}}""")
+            .On("GET", "datasets/ds1/items?clean=1", items),
+            new() { ["apify_actors_json"] = new JsonArray(ApifyActors.BrazilJobsActor("infojobs", "InfoJobs")).ToJsonString(), ["apify_job_count"] = "30",
+                    ["linkedin_main_filter_json"] = MainFilter("Backend Developer"), ["locations"] = "remote, brazil", ["candidate_country"] = "Brasil", ["candidate_city"] = "Belo Horizonte" });
+        using var _ = t;
+        var jobs = await Collect(sources.Apify);
+        var inputs = http.Requests.Where(r => r.Method == "POST" && r.Url.Contains("viralanalyzer~brazil-jobs-scraper")).Select(r => JsonNode.Parse(r.Body!)!.AsObject()).ToList();
+        Assert.Equal([("", "remote"), ("Belo Horizonte", "all")], // sem a busca no Brasil inteiro, que conteria as duas
+            inputs.Select(i => (i["city"]!.GetValue<string>(), i["workModality"]!.GetValue<string>())).ToList());
+        Assert.All(inputs, i => Assert.Equal(System.Text.Json.JsonValueKind.Number, i["maxListings"]!.GetValueKind())); // inteiro: 0 ou ausente seria sem limite
+        Assert.All(inputs, i => Assert.True(i["includeDescription"]!.GetValue<bool>()));
+        var job = Assert.Single(jobs.DistinctBy(j => j.Url)); // a do Gupy já passou do prazo; o item de aviso não é vaga
+        Assert.Equal(("Desenvolvedor Backend", "Acme", "Belo Horizonte - MG", "APIs em .NET", "2026-12-09T03:00:00+00:00"), (job.Title, job.Company, job.Location, job.Description, job.PostedAt));
+        Assert.StartsWith("Apify:InfoJobs", job.Source);
+    }
+
+    [Fact]
+    public void City_and_modality_actors_search_the_whole_country_only_without_remote_or_city()
+    {
+        Assert.Equal(["remote", "Belo Horizonte"], LinkedInSearch.CityAndModalityLocations(["remote", "brazil", "Belo Horizonte"]));
+        Assert.Equal(["brazil"], LinkedInSearch.CityAndModalityLocations(["brazil", "Brasil"]));
     }
 
     [Theory]

@@ -23,6 +23,66 @@ public static class Format
     }
 
     /// <summary>"24/11 00:51:10" para a lista de logs.</summary>
+    /// <summary>
+    /// A mensagem técnica de uma coleta ("Busca concluída: 0 vaga(s) nova(s). Avisos: apify: RuntimeError Auto-apply: 29 vaga(s) enfileirada(s)… worker(s)…")
+    /// em uma frase curta; a contagem já aparece em outra coluna e o texto completo fica na dica.
+    /// </summary>
+    public static string RunSummary(string message)
+    {
+        var parts = new List<string>();
+        var warning = System.Text.RegularExpressions.Regex.Match(message, @"Avisos?:\s*(\w+):\s*(\w+)");
+        if (warning.Success) parts.Add($"{warning.Groups[1].Value} falhou ({warning.Groups[2].Value})");
+        var queued = System.Text.RegularExpressions.Regex.Match(message, @"(\d+) vaga\(s\) enfileirada\(s\) para triagem");
+        if (queued.Success) parts.Add($"{queued.Groups[1].Value} na fila de triagem");
+        else if (message.Contains("nenhuma vaga nova para enfileirar", StringComparison.Ordinal)) parts.Add("nenhuma vaga nova para a triagem");
+        if (parts.Count == 0)
+        {
+            var rest = System.Text.RegularExpressions.Regex.Replace(message, @"^Busca concluída:\s*\d+ vaga\(s\) nova\(s\)\.?\s*", "").Trim();
+            if (rest.Length > 0) parts.Add(rest);
+        }
+        return string.Join(" · ", parts);
+    }
+
+    /// <summary>"169" → "3 min"; abaixo de um minuto e meio, em segundos.</summary>
+    public static string WaitText(int seconds) => seconds < 90 ? $"{Math.Max(1, seconds)} s" : $"{(int)Math.Round(seconds / 60.0)} min";
+
+    /// <summary>"nenhum modelo respondeu (modelo: HTTP 429; …)" → o motivo em português, com o código entre parênteses para quem for investigar.</summary>
+    public static string ProviderReason(string reason)
+    {
+        var code = System.Text.RegularExpressions.Regex.Match(reason, @"HTTP (\d{3})");
+        if (code.Success)
+        {
+            var text = code.Groups[1].Value switch
+            {
+                "429" => "sem cota agora", "410" => "modelo removido pelo provedor", "404" => "modelo não encontrado", "402" => "sem créditos",
+                "401" or "403" => "chave recusada", "400" => "pedido recusado", var c when c.StartsWith('5') => "provedor fora do ar", _ => "",
+            };
+            if (text.Length > 0) return $"{text} ({code.Groups[1].Value})";
+        }
+        var skipped = System.Text.RegularExpressions.Regex.Match(reason, @"pulado: pedido de ~(\d+) tokens passa do contexto \((\d+)\)");
+        if (skipped.Success) return $"pulado: texto grande demais para este modelo (cabem {skipped.Groups[2].Value} tokens)";
+        if (reason.Contains("cancel", StringComparison.OrdinalIgnoreCase) || reason.Contains("timeout", StringComparison.OrdinalIgnoreCase)) return $"demorou demais ({reason})";
+        return reason;
+    }
+
+    /// <summary>Último passo de um item com falha, em uma frase para a linha da lista; o texto técnico completo fica no histórico do detalhe.</summary>
+    public static string QueueFailureHint(string step)
+    {
+        if (step.Contains("AiUnavailable", StringComparison.OrdinalIgnoreCase) || step.Contains("IA indisponível", StringComparison.OrdinalIgnoreCase))
+        {
+            var retry = System.Text.RegularExpressions.Regex.Match(step, @"retry em ~(\d+)s");
+            return retry.Success ? $"IA sem resposta · nova tentativa em {WaitText(int.Parse(retry.Groups[1].Value))}" : "IA sem resposta";
+        }
+        return ProgressTimes(step);
+    }
+
+    /// <summary>O nome de cada status em toda a tela (o mesmo no detalhe, no Início e nas pílulas de Vagas). Os rótulos do Core ficam nos registros e nos logs.</summary>
+    public static string StatusLabel(string key) => key switch
+    {
+        "new" => "Nova", "review" => "Em triagem", "worth" => "Para revisar", "saved" => "Salva", "prepared" => "Carta preparada",
+        "applied" => "Candidatada", "ignored" => "Ignorada", "blocked" => "Envio indisponível", _ => key,
+    };
+
     public static string? LogTime(string? value) =>
         Clock.TryParse(value, out var utc) ? TimeZoneInfo.ConvertTimeFromUtc(utc, Brasilia).ToString("dd/MM HH:mm:ss", CultureInfo.InvariantCulture) : value;
 
@@ -35,7 +95,7 @@ public static class Format
         var nl = Environment.NewLine;
         var sb = new StringBuilder(job.Title);
         sb.Append(nl).Append($"{job.Company} · {job.Location} · {SourceName(job.Source)}");
-        sb.Append(nl).Append("Status: ").Append(Defaults.Statuses.FirstOrDefault(s => s.Key == job.Status).Label ?? job.Status);
+        sb.Append(nl).Append("Status: ").Append(StatusLabel(job.Status));
         if (job.MatchScore is { } score) sb.Append(" · nota ").Append(score);
         if (job.Url.Length > 0) sb.Append(nl).Append("Link: ").Append(job.Url);
         if (job.ContactEmails.Count > 0) sb.Append(nl).Append("Contato: ").Append(string.Join(", ", job.ContactEmails));

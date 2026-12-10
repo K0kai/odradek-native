@@ -38,6 +38,53 @@ public static partial class Geo
     /// <summary>Só os nomes, no máximo 5, na ordem dada.</summary>
     public static List<string> PreferredCountries(string? raw) => ParsePreferred(raw).Take(PreferredCountriesMax).Select(p => p.Name).ToList();
 
+    // Municípios das regiões metropolitanas, já normalizados (sem acento e sem pontuação), como o resto do código compara locais.
+    // Quem mora numa capital aceita trabalhar na região dela: sem esta lista, uma vaga em Contagem ou Betim era lida como
+    // "fora de Belo Horizonte" e descartada pelo local (48 vagas foram descartadas assim, uma delas com nota 100).
+    private static readonly Dictionary<string, string[]> MetroAreas = new(StringComparer.Ordinal)
+    {
+        ["belo horizonte"] =
+        [
+            "belo horizonte", "betim", "brumadinho", "caete", "capim branco", "confins", "contagem", "esmeraldas", "florestal", "ibirite",
+            "igarape", "itaguara", "itatiaiucu", "jaboticatubas", "juatuba", "lagoa santa", "mario campos", "mateus leme", "matozinhos",
+            "nova lima", "nova uniao", "pedro leopoldo", "raposos", "ribeirao das neves", "rio acima", "rio manso", "sabara", "santa luzia",
+            "sao joaquim de bicas", "sao jose da lapa", "sarzedo", "taquaracu de minas", "vespasiano", "greater belo horizonte",
+        ],
+        ["sao paulo"] =
+        [
+            "sao paulo", "greater sao paulo area", "aruja", "barueri", "biritiba mirim", "caieiras", "cajamar", "carapicuiba", "cotia", "diadema",
+            "embu das artes", "embu guacu", "ferraz de vasconcelos", "francisco morato", "franco da rocha", "guararema", "guarulhos",
+            "itapevi", "itapecerica da serra", "itaquaquecetuba", "jandira", "juquitiba", "mairipora", "maua", "mogi das cruzes", "osasco",
+            "pirapora do bom jesus", "poa", "ribeirao pires", "rio grande da serra", "salesopolis", "santa isabel", "santana de parnaiba",
+            "santo andre", "sao bernardo do campo", "sao caetano do sul", "sao lourenco da serra", "suzano", "taboao da serra",
+            "vargem grande paulista",
+        ],
+        ["rio de janeiro"] =
+        [
+            "rio de janeiro", "greater rio de janeiro", "belford roxo", "cachoeiras de macacu", "duque de caxias", "guapimirim", "itaborai",
+            "itaguai", "japeri", "mage", "marica", "mesquita", "nilopolis", "niteroi", "nova iguacu", "paracambi", "petropolis", "queimados",
+            "rio bonito", "sao goncalo", "sao joao de meriti", "seropedica", "tangua",
+        ],
+    };
+
+    /// <summary>As cidades que contam como "onde eu moro": a cidade em si e a região metropolitana dela (<c>[]</c> sem cidade).</summary>
+    public static IReadOnlyList<string> AreaCities(string? city)
+    {
+        var key = Text.NormalizeText(city);
+        if (key.Length == 0) return [];
+        return MetroAreas.TryGetValue(key, out var area) ? area : [key];
+    }
+
+    /// <summary>A cidade já é o nome de uma região que o programa conhece (para a mensagem dizer "e região").</summary>
+    public static bool HasMetroArea(string? city) => MetroAreas.ContainsKey(Text.NormalizeText(city));
+
+    /// <summary>O texto de um local cita alguma cidade da área (comparação sobre texto normalizado).</summary>
+    public static bool InArea(string? location, IReadOnlyList<string> area)
+    {
+        var haystack = Text.NormalizeText(location);
+        return haystack.Length > 0 && area.Any(city => haystack.Contains(city, StringComparison.Ordinal));
+    }
+
     internal static HashSet<string> CountryNames(string name)
     {
         var key = Text.NormalizeText(name);

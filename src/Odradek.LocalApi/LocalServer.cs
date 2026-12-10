@@ -50,7 +50,9 @@ public sealed class LocalServer : IAsyncDisposable
         var app = builder.Build();
         app.Use(async (context, next) =>
         {
-            if (context.Request.Path != "/health") Interlocked.Exchange(ref _lastRequestTicks, DateTime.UtcNow.Ticks); // o /health é só sonda (inclusive a do atualizador)
+            // O /health é só sonda (inclusive a do atualizador) e a consulta de cookies é a ronda de 30 s da extensão: nenhum dos dois é uso.
+            if (context.Request.Path != "/health" && context.Request.Path != "/api/auto-apply/cookie-requests")
+                Interlocked.Exchange(ref _lastRequestTicks, DateTime.UtcNow.Ticks);
             await next();
         });
         MapRoutes(app, _services);

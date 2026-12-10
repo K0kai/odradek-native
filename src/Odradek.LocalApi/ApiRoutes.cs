@@ -287,6 +287,19 @@ public static partial class ApiRoutes
             return body is null ? error! : Reply(services.Extension().ImportIndeed(body));
         });
 
+        // ---------------------------------------------------------------- candidatura automática (extensão)
+        app.MapGet("/api/auto-apply/cookie-requests", () => Reply(ExtensionApi.CookieRequests()));
+        app.MapPost("/api/auto-apply/cookies", async (HttpContext context) =>
+        {
+            var (body, error) = await ReadObject(context.Request);
+            return body is null ? error! : Reply(ExtensionApi.DeliverCookies(body));
+        });
+        app.MapPost("/api/autofill-profile", async (HttpContext context) =>
+        {
+            var (body, error) = await ReadObject(context.Request);
+            return body is null ? error! : Reply(services.Extension().SaveProfile(body));
+        });
+
         // ---------------------------------------------------------------- Qpid
         app.MapGet("/api/qpid/status", () => Reply(services.Qpid().Status()));
         app.MapGet("/api/qpid/capabilities", () => Reply(QpidApi.Capabilities()));

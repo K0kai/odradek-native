@@ -238,11 +238,11 @@ public sealed partial class PanelQueries(Database db)
         }
     }
 
-    /// <summary>Decisões antigas gravaram provedor "gemini" com modelo "tokenharbor/x": corrige só na exibição.</summary>
+    /// <summary>Decisões gravaram provedor "gemini" com modelo "tokenharbor/x" (ou "mistral/x"): corrige só na exibição.</summary>
     public static (string Provider, string Model) SplitModelLabel(string provider, string label)
     {
         var slash = (label ?? "").IndexOf('/');
-        if (slash >= 0 && label![..slash] == "tokenharbor" && slash + 1 < label.Length) return ("tokenharbor", label[(slash + 1)..]);
+        if (slash >= 0 && Odradek.Core.Ai.AiProviders.IsKnownId(label![..slash]) && slash + 1 < label.Length) return (label[..slash], label[(slash + 1)..]);
         return (provider, label ?? "");
     }
 

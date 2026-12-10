@@ -15,16 +15,19 @@ public sealed partial class SettingsActions(Database db)
 {
     private static readonly Dictionary<string, string[]> Groups = new()
     {
-        ["search"] = ["keywords", "locations", "sources", "adzuna_countries", "apify_monthly_credit_limit_usd", "apify_job_count", "apify_actors_json",
+        ["search"] = ["keywords", "locations", "title_blocklist", "sources", "adzuna_countries", "apify_monthly_credit_limit_usd", "apify_job_count", "apify_actors_json",
             "geo_eligibility_enabled", "geo_accept_visa_sponsorship", "geo_restriction_warning_only", "linkedin_search_worldwide", "linkedin_main_share", "linkedin_max_age_days", "linkedin_preferred_countries", "linkedin_filter_prompt",
             "linkedin_main_filter_json", "transferable_prompt", "secondary_area_hint", "linkedin_secondary_filter_json"],
         ["profile"] = ["candidate_name", "candidate_email", "candidate_phone", "candidate_phone_country_code", "candidate_linkedin", "candidate_city", "candidate_street",
             "candidate_postal_code", "candidate_state", "candidate_country", "candidate_current_company", "candidate_cpf", "salary_expectation_brl",
             "salary_expectation_usd", "salary_currency_preference", "salary_pj_multiplier", "candidate_contract_type", "candidate_gender",
             "candidate_race", "candidate_lgbtq", "candidate_pcd", "candidate_diversity_note", "portfolio_profile_url"],
-        ["ai"] = ["ai_provider", "ai_model", "tokenharbor_fallback_models", "candidate_facts_pt", "candidate_facts_en", "job_selection_optimism", "job_selection_prompt"],
-        ["automation"] = ["auto_apply", "minimum_match_score", "queue_max_workers", "queue_max_attempts", "queue_ttl_hours", "transferable_minimum_score"],
+        ["ai"] = ["ai_provider", "ai_model", "tokenharbor_fallback_models", "ai_providers_json", "ai_primary_decisions", "ai_primary_general", "candidate_facts_pt", "candidate_facts_en", "job_selection_optimism", "job_selection_prompt"],
+        ["automation"] = ["auto_apply", "auto_cover_letter", "minimum_match_score", "queue_max_workers", "queue_max_attempts", "queue_ttl_hours", "transferable_minimum_score", "triage_reserve_final_below", "ai_shadow_providers", "ai_shadow_daily_limit"],
         ["smtp"] = ["smtp_host", "smtp_port", "smtp_user", "smtp_from", "smtp_use_tls"],
+        // Candidatura automática pelo navegador (Configurações › Triagem).
+        ["apply"] = ["auto_apply_browser", "apply_confirm_submit", "apply_browser_headless", "apply_accept_consent", "apply_captcha_ai", "apply_rescue_ai", "apply_recipes",
+            "apply_daily_cap", "apply_daily_cap_linkedin", "apply_daily_cap_indeed", "apply_min_gap_minutes", "apply_browser_path"],
     };
 
     /// <summary>Chaves que vão para o cofre (nome do campo → nome do segredo; "api_key" depende do provedor).</summary>
@@ -34,7 +37,7 @@ public sealed partial class SettingsActions(Database db)
     [GeneratedRegex(@"^[^\W\d_][^\W\d_ .'-]*(?: [^\W\d_][^\W\d_ .'-]*)*\z")] private static partial Regex CountryName();
     [GeneratedRegex(@"^[^\W\d_]+(?:[ .'-]+[^\W\d_]+)*\z")] private static partial Regex CityName();
 
-    public static bool IsSecretKey(string key) => SecretKeys.Contains(key);
+    public static bool IsSecretKey(string key) => SecretKeys.Contains(key) || key.StartsWith(Ai.AiProviders.KeyFieldPrefix, StringComparison.Ordinal);
 
     public string Save(IReadOnlyDictionary<string, string> incoming)
     {
@@ -47,10 +50,13 @@ public sealed partial class SettingsActions(Database db)
             }
         foreach (var key in SecretKeys)
             if (incoming.TryGetValue(key, out var value) && Validate.Length(value) > 8192) throw new ActionException($"Valor inválido para {key}");
+        var providerKeys = incoming.Where(kv => kv.Key.StartsWith(Ai.AiProviders.KeyFieldPrefix, StringComparison.Ordinal)).ToList();
+        foreach (var (key, value) in providerKeys)
+            if (Validate.Length(value) > 8192 || !Ai.AiProviders.IsValidId(key[Ai.AiProviders.KeyFieldPrefix.Length..])) throw new ActionException($"Valor inválido para {key}");
 
         bool Has(string group) => Groups[group].Any(incoming.ContainsKey) || group switch
         {
-            "ai" => new[] { "api_key", "tokenharbor_api_key", "adzuna_app_id", "adzuna_app_key", "apify_token" }.Any(incoming.ContainsKey),
+            "ai" => providerKeys.Count > 0 || new[] { "api_key", "tokenharbor_api_key", "adzuna_app_id", "adzuna_app_key", "apify_token" }.Any(incoming.ContainsKey),
             "smtp" => incoming.ContainsKey("smtp_password"),
             "automation" => incoming.ContainsKey("backup_database_url"),
             _ => false,
@@ -64,6 +70,8 @@ public sealed partial class SettingsActions(Database db)
         if (Has("ai"))
         {
             if (form.TryGetValue("ai_provider", out var provider) && provider is not ("gemini" or "openai")) throw new ActionException("Provedor de IA inválido");
+            foreach (var key in new[] { "ai_primary_decisions", "ai_primary_general" })
+                if (form.ContainsKey(key)) form[key] = form[key] == "1" ? "1" : "0";
             if (form.TryGetValue("tokenharbor_fallback_models", out var raw))
             {
                 var models = ParseModelList(raw);
@@ -71,6 +79,12 @@ public sealed partial class SettingsActions(Database db)
                     throw new ActionException("Modelos do TokenHarbor: use até 6 IDs separados por vírgula (ex.: deepseek-v4.1-flash:free)");
                 form["tokenharbor_fallback_models"] = string.Join(", ", models);
             }
+            if (form.TryGetValue("ai_providers_json", out var providersJson))
+            {
+                try { form["ai_providers_json"] = Ai.AiProviders.Normalize(providersJson); }
+                catch (FormatException exc) { throw new ActionException(exc.Message); }
+            }
+            foreach (var (field, value) in providerKeys) secrets.Add((Ai.AiProviders.SecretName(field[Ai.AiProviders.KeyFieldPrefix.Length..]), value));
             // O texto igual ao padrão não é guardado: assim o app acompanha o padrão quando ele melhora.
             if (form.TryGetValue("job_selection_prompt", out var selectionPrompt) && selectionPrompt.Trim() == Engines.TriageService.DefaultJobSelectionPrompt.Trim()) form["job_selection_prompt"] = "";
             if (form.TryGetValue("job_selection_optimism", out var optimism)) form["job_selection_optimism"] = NormalizeOptimism(optimism).ToString(CultureInfo.InvariantCulture);
@@ -83,9 +97,16 @@ public sealed partial class SettingsActions(Database db)
         }
         if (Has("automation"))
         {
-            foreach (var (key, lo, hi) in new[] { ("minimum_match_score", 0, 100), ("queue_max_workers", 1, 8), ("queue_max_attempts", 1, 200), ("queue_ttl_hours", 1, 168), ("transferable_minimum_score", 0, 100) })
+            foreach (var (key, lo, hi) in new[] { ("minimum_match_score", 0, 100), ("queue_max_workers", 1, 8), ("queue_max_attempts", 1, 200), ("queue_ttl_hours", 1, 168), ("transferable_minimum_score", 0, 100), ("triage_reserve_final_below", 0, 100), ("ai_shadow_daily_limit", 1, 500) })
                 if (form.TryGetValue(key, out var v) && !Validate.InRange(v, lo, hi)) throw new ActionException($"Valor inválido para {key}: use {lo} a {hi}");
-            if (form.ContainsKey("auto_apply")) form["auto_apply"] = form["auto_apply"] == "1" ? "1" : "0";
+            if (form.TryGetValue("ai_shadow_providers", out var shadow))
+            {
+                var ids = shadow.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(p => p.ToLowerInvariant()).Distinct().ToList();
+                if (ids.Any(id => !System.Text.RegularExpressions.Regex.IsMatch(id, "^[a-z0-9_-]{1,40}$"))) throw new ActionException("Provedores da medição em sombra: use os ids dos provedores de reserva, separados por vírgula (por exemplo codex, openrouter).");
+                form["ai_shadow_providers"] = string.Join(",", ids);
+            }
+            foreach (var key in new[] { "auto_apply", "auto_cover_letter" })
+                if (form.ContainsKey(key)) form[key] = form[key] == "1" ? "1" : "0";
             var backup = Secret("backup_database_url").Trim();
             if (backup.Length > 0)
             {
@@ -94,6 +115,21 @@ public sealed partial class SettingsActions(Database db)
                 secrets.Add(("backup_database_url", backup));
             }
             notices.Add(backup.Length > 0 ? "Automação e backup salvos." : "Automação salva.");
+        }
+        if (Has("apply"))
+        {
+            foreach (var key in new[] { "auto_apply_browser", "apply_confirm_submit", "apply_browser_headless", "apply_accept_consent", "apply_captcha_ai", "apply_rescue_ai", "apply_recipes" })
+                if (form.ContainsKey(key)) form[key] = form[key] == "1" ? "1" : "0";
+            foreach (var (key, lo, hi) in new[] { ("apply_daily_cap", 0, 200), ("apply_daily_cap_linkedin", 0, 100), ("apply_daily_cap_indeed", 0, 100), ("apply_min_gap_minutes", 0, 120) })
+                if (form.TryGetValue(key, out var v) && !Validate.InRange(v, lo, hi)) throw new ActionException($"Valor inválido para {key}: use {lo} a {hi}");
+            if (form.TryGetValue("apply_browser_path", out var browser))
+            {
+                browser = browser.Trim().Trim('"');
+                if (browser.Length > 0 && (!browser.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(browser)))
+                    throw new ActionException("Navegador da automação: informe o caminho de um .exe que exista (ou deixe vazio para usar o Edge)");
+                form["apply_browser_path"] = browser;
+            }
+            notices.Add("Candidatura automática salva.");
         }
         if (Has("smtp"))
         {
@@ -119,13 +155,18 @@ public sealed partial class SettingsActions(Database db)
             notices.Add("Perfil salvo.");
         }
 
-        new SettingsStore(db).Save(form);
+        var store = new SettingsStore(db);
+        var blocklistBefore = form.ContainsKey(TitleFilter.SettingKey) ? store.Get(TitleFilter.SettingKey) : null;
+        store.Save(form);
         foreach (var (name, value) in secrets)
         {
             if (value.Length == 0) continue; // vazio = manter o segredo atual
             try { SecretStore.Set(name, value); }
             catch (Exception ex) { throw new ActionException($"Não foi possível gravar no Cofre de Credenciais do Windows: {ex.Message}"); }
         }
+        // Lista negra nova ou alterada: o que já está na fila e casa sai agora, sem gastar IA.
+        if (form.TryGetValue(TitleFilter.SettingKey, out var blocklist) && blocklist != blocklistBefore && new QueueActions(db).IgnoreBlockedTitles() is > 0 and var ignored)
+            notices.Add($"{ignored} vaga(s) da fila ignorada(s) pela lista negra de títulos.");
         return notices.Count == 0 ? "Nada para salvar." : string.Join(' ', notices);
     }
 

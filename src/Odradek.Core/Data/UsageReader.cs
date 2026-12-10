@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
+using Odradek.Core.Ai;
 
 namespace Odradek.Core.Data;
 
@@ -28,12 +29,20 @@ public sealed record StorageInfo(long DbBytes, long WalBytes, long FreeBytes, lo
     public long TotalBytes => DbBytes + WalBytes;
 }
 
-public sealed record UsageData(AiUsage Ai, ApifyQuota? Apify, BackupInfo? Backup, StorageInfo? Storage);
+/// <summary>Uso de um provedor da cadeia de reserva (Mistral, Groq...), do dia e do mês UTC, com os limites gratuitos para comparar.</summary>
+public sealed record ProviderUsage(string Id, string Name, AiProviderLimits Limits, bool Local, UsageBucket Day, UsageBucket Month);
+
+public sealed record UsageData(AiUsage Ai, ApifyQuota? Apify, BackupInfo? Backup, StorageInfo? Storage)
+{
+    /// <summary>Provedores de reserva ligados e com chave (ou com uso no mês), na ordem da cadeia.</summary>
+    public IReadOnlyList<ProviderUsage> Chain { get; init; } = [];
+}
 
 /// <summary>Leitura da tela "Uso e cotas" (porte de <c>usage_api_payload</c> e <c>summarize_ai_usage</c>, só o que está no banco).</summary>
 public static class UsageReader
 {
-    public static UsageData Read(Database db, DateTime? now = null)
+    /// <param name="hasKey">Diz se há chave salva para o provedor (padrão: Cofre e variáveis de ambiente); os testes trocam.</param>
+    public static UsageData Read(Database db, DateTime? now = null, Func<string, bool>? hasKey = null)
     {
         var settings = new SettingsStore(db).All();
         string Get(string key) => settings.TryGetValue(key, out var v) ? v : "";
@@ -45,7 +54,14 @@ public static class UsageReader
         var month = Bucket(store, "months", $"{provider}|{when:yyyy-MM}");
         var ai = new AiUsage(provider, Get("ai_model"), when.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture),
             when.ToString("MM/yyyy", CultureInfo.InvariantCulture), day, month);
-        return new UsageData(ai, Apify(Parse(Get("apify_quota_snapshot_json"))), Backup(Parse(Get("standby_last_sync_json"))), Storage(db));
+        hasKey ??= name => { try { return SecretStore.Has(name); } catch (Exception) { return false; } };
+        var chain = AiProviders.Load(Get(AiProviders.SettingKey), Get("tokenharbor_fallback_models"))
+            .Where(e => e.Enabled)
+            .Select(e => new ProviderUsage(e.Id, e.Name, e.Limits, e.Local,
+                Bucket(store, "days", $"{e.Id}|{when:yyyy-MM-dd}"), Bucket(store, "months", $"{e.Id}|{when:yyyy-MM}")))
+            .Where(u => u.Local || hasKey(u.Id) || u.Month.CallsOk + u.Month.CallsError > 0)
+            .ToList();
+        return new UsageData(ai, Apify(Parse(Get("apify_quota_snapshot_json"))), Backup(Parse(Get("standby_last_sync_json"))), Storage(db)) { Chain = chain };
     }
 
     /// <summary>Tamanho em disco do banco e dos arquivos auxiliares do SQLite (0 para o que não existe). Só olha o sistema de arquivos.</summary>

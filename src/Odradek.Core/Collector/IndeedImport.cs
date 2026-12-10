@@ -8,8 +8,11 @@ using Odradek.Core.Engines;
 
 namespace Odradek.Core.Collector;
 
-/// <summary>Uma vaga do Indeed lida na aba do usuário, já completa. <see cref="Host"/> é o domínio onde ela foi vista (ex.: <c>br.indeed.com</c>).</summary>
-public sealed record IndeedCard(string Id, string Title, string Company, string Location, string Description, string Posted, string Host);
+/// <summary>
+/// Uma vaga do Indeed lida na aba do usuário, já completa. <see cref="Host"/> é o domínio onde ela foi vista (ex.: <c>br.indeed.com</c>).
+/// <see cref="Remote"/>: a página marcou a vaga como remota ("Home office", "Remoto"). Esse selo fica fora da descrição e do local, então só a extensão o vê.
+/// </summary>
+public sealed record IndeedCard(string Id, string Title, string Company, string Location, string Description, string Posted, string Host, bool Remote = false);
 
 /// <summary>
 /// Importa as vagas do Indeed que a extensão leu na aba do usuário. Diferente do LinkedIn, o Indeed não tem página pública que o app consiga
@@ -44,7 +47,8 @@ public static partial class IndeedImport
         var id = Text.PyStr(item["id"]).Trim();
         var host = item["host"] is null ? DefaultHost : Text.PyStr(item["host"]).Trim().ToLowerInvariant();
         if (!IsValidId(id) || !IndeedHost().IsMatch(host)) return null;
-        return new IndeedCard(id, Field("title", 300), Field("company", 200), Field("location", 200), Field("description", LinkedInImport.MaxDescription), Field("posted", 60), host);
+        return new IndeedCard(id, Field("title", 300), Field("company", 200), Field("location", 200), Field("description", LinkedInImport.MaxDescription), Field("posted", 60), host,
+            item["remote"] is JsonValue flag && flag.TryGetValue<bool>(out var remote) && remote);
     }
 
     /// <summary>Jobkeys que o banco já conhece, inclusive das vagas que o Apify trouxe (a URL delas pode ser a do site da empresa: aí vale o <c>source_id</c>).</summary>
@@ -52,7 +56,7 @@ public static partial class IndeedImport
     {
         var known = new HashSet<string>(StringComparer.Ordinal);
         using var connection = db.Open();
-        foreach (var (url, sourceId) in connection.Query<(string? Url, string? SourceId)>("SELECT url, source_id FROM jobs WHERE url LIKE '%indeed.%' OR source LIKE '%indeed%'"))
+        foreach (var (url, sourceId) in connection.Query<(string? Url, string? SourceId)>("SELECT url, source_id FROM jobs WHERE url LIKE '%indeed.%' OR source LIKE '%indeed%' UNION ALL SELECT url, source_id FROM job_aliases WHERE url LIKE '%indeed.%' OR source LIKE '%indeed%'"))
         {
             if (ExtractJobKey(url) is { } fromUrl) known.Add(fromUrl);
             if (IsValidId(sourceId)) known.Add(sourceId!);
@@ -73,6 +77,7 @@ public static partial class IndeedImport
     public static ImportSummary Run(Database db, IReadOnlyList<IndeedCard> cards, Func<string>? evaluateNew = null, Action<ImportOutcome, IndeedCard>? report = null)
     {
         var known = KnownIds(db);
+        var blockedTitles = TitleFilter.Terms(new SettingsStore(db).Get(TitleFilter.SettingKey));
         var seen = new HashSet<string>(StringComparer.Ordinal);
         int duplicates = 0, dropped = 0, failed = 0;
         var inserts = new List<long>();
@@ -94,8 +99,9 @@ public static partial class IndeedImport
             var plain = Text.CleanJobHtml(card.Description);
             if (ApifyItems.TextIndicatesClosed(plain)) { Done(card, ImportResult.Dropped, "a vaga foi encerrada"); continue; }
             if (RegionFilter.ExcludedReason(card.Location, card.Title, plain) is { Length: > 0 } excluded) { Done(card, ImportResult.Dropped, excluded); continue; }
+            if (TitleFilter.BlockedTerm(card.Title, blockedTitles) is { Length: > 0 } blockedTitle) { Done(card, ImportResult.Dropped, $"título bloqueado: {blockedTitle}"); continue; }
             var job = new CollectedJob(Source, card.Id, card.Title, card.Company, card.Location, card.Description, $"https://{card.Host}/viewjob?jk={card.Id}",
-                PostedIso(card.Posted), FilterId);
+                PostedIso(card.Posted), FilterId, card.Remote ? "1" : ""); // "1": a triagem não cobra "informar trabalho remoto" de quem a página já marcou como remota
             if (JobStore.Insert(db, job) is { } id) Done(card, ImportResult.Inserted, jobId: id);
             else Done(card, ImportResult.Duplicate); // mesma empresa, título e local já gravados: o fingerprint ignora a query da URL, onde fica o jk
         }
@@ -157,7 +163,7 @@ public static partial class IndeedImport
     }
 
     /// <summary>
-    /// <c>{"ids":["…"]}</c> consulta quais vagas o app ainda não tem; <c>{"jobs":[{"id","title","company","location","description","posted"?,"host"?}]}</c> grava.
+    /// <c>{"ids":["…"]}</c> consulta quais vagas o app ainda não tem; <c>{"jobs":[{"id","title","company","location","description","posted"?,"host"?,"remote"?}]}</c> grava.
     /// As outras formas só alimentam a tela de Filas: <c>{"queue":[…]}</c> (o que a aba vai ler), <c>{"skipped":[{"id","reason"}]}</c> e <c>{"finished":"done"}</c>.
     /// Quando há fila, as respostas trazem <c>cancelled</c>: o usuário a esvaziou e a extensão deve parar.
     /// </summary>

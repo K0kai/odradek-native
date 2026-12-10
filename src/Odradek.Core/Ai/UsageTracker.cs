@@ -77,7 +77,11 @@ public sealed class UsageTracker(Database db)
                 return (Math.Max(0, tin), Math.Max(0, tout));
             }
             default:
-                return (0, 0);
+            {
+                // Provedores compatíveis com o Chat Completions (Mistral, Groq, NVIDIA, OpenRouter, Ollama, TokenHarbor).
+                var usage = result["usage"] as JsonObject;
+                return (Math.Max(0, Int(usage?["prompt_tokens"])), Math.Max(0, Int(usage?["completion_tokens"])));
+            }
         }
     }
 

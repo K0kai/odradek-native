@@ -3,7 +3,7 @@ using Odradek.Core.Data;
 namespace Odradek.Core.Collector;
 
 /// <summary>Em que pé está o envio do Indeed. <see cref="Stalled"/>: estava recebendo e a extensão sumiu (painel ou aba fechados).</summary>
-public enum IndeedState { Idle, Receiving, Stalled, Done, Blocked, LeftPage, Unreadable, Failed }
+public enum IndeedState { Idle, Receiving, Stalled, Done, Blocked, LeftPage, Unreadable, Failed, Stopped }
 
 /// <summary>Uma vaga que a extensão avisou que vai ler.</summary>
 public sealed record IndeedPending(string Id, string Title, string Company, string Location, string Host);
@@ -101,6 +101,21 @@ public sealed class IndeedQueue(Database db, Func<DateTime>? clock = null)
             _state = reason;
         }
         Changed();
+    }
+
+    /// <summary>"Parar tudo": pede à extensão que pare; o que não foi lido continua na lista. Devolve quantas ficaram sem ler.</summary>
+    public int Stop()
+    {
+        int left;
+        lock (_gate)
+        {
+            if (_state != IndeedState.Receiving || _pending.Count == 0) return 0;
+            _cancelled = true;
+            _state = IndeedState.Stopped;
+            left = _pending.Count;
+        }
+        Changed();
+        return left;
     }
 
     /// <summary>Tira da lista o que ainda não chegou e pede à extensão que pare. Devolve quantas saíram.</summary>

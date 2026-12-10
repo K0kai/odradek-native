@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAiRelleQFNCS5FaMEQylfRKFTvjEHlROLqBnCAl8WWxmQx2MjtiwNWPc8xFyp5EPQRb8LThs6fPD9nMFFI51FEhhZn4VGovazpiVnLIK0YnNAedI8g5gdky/8UXb6xhrOjA3LmX30+lrTRZtPgFgfXB6cvpMlpiuvbn5XXV1cTzB8+iEG34q176oHGu/Y76zi8RDb7Nik/aZ9moMBiG5xJUD4J3xizp4awpuGZJ4q4GayKjoBEfeaSQGweBVV1gSl8qNuJuqipGH5X7TO1tpWhW+T8ow1wNv9ExR0J5XMB9uwtjvJgfUW1Ws45VRZL+jwAYN7vGC3uI4fkwHSBquRpQIDAQAB",
   "name": "Odradek Autofill",
-  "version": "0.5.0",
+  "version": "0.6.5",
   "minimum_chrome_version": "141",
   "description": "A versatile assistant that helps you review and complete job application forms.",
   "permissions": [
@@ -11,7 +11,9 @@
     "sidePanel",
     "tabs",
     "scripting",
-    "contextMenus"
+    "contextMenus",
+    "cookies",
+    "alarms"
   ],
   "host_permissions": [
     "http://*/*",

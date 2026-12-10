@@ -25,6 +25,7 @@ public delegate Task<string> QueueHandler(QueueJob job, CancellationToken ct);
 public static class QueueRuntime
 {
     internal static readonly ConcurrentDictionary<(Database Db, long Id), CancellationTokenSource> Running = new();
+    private static readonly ConcurrentDictionary<(Database Db, long Id), bool> Held = new();
     public static event Action<Database>? WakeRequested;
     public static bool IsRunning(Database db, long id) => Running.ContainsKey((db, id));
     public static IReadOnlyCollection<long> RunningIds(Database db) => Running.Keys.Where(k => ReferenceEquals(k.Db, db)).Select(k => k.Id).ToArray();
@@ -36,6 +37,29 @@ public static class QueueRuntime
         if (Running.TryGetValue((db, id), out var source))
             try { source.Cancel(); } catch (ObjectDisposedException) { }
     }
+
+    /// <summary>Interrompe porque a fila foi parada: o item volta a pendente em vez de ficar "running".</summary>
+    public static void Hold(Database db, long id)
+    {
+        Held[(db, id)] = true;
+        Interrupt(db, id);
+    }
+
+    internal static bool TakeHeld(Database db, long id) => Held.TryRemove((db, id), out _);
+
+    // Itens retomados um a um com a fila parada. Só na memória: ao reabrir o app, voltam a esperar a fila.
+    private static readonly ConcurrentDictionary<(Database Db, long Id), bool> Released = new();
+    public static bool IsReleased(Database db, long id) => Released.ContainsKey((db, id));
+    internal static long[] ReleasedIds(Database db) => Released.Keys.Where(k => ReferenceEquals(k.Db, db)).Select(k => k.Id).ToArray();
+    internal static void Release(Database db, long id) => Released[(db, id)] = true;
+    internal static void Unrelease(Database db, long id) => Released.TryRemove((db, id), out _);
+    internal static void UnreleaseAll(Database db) { foreach (var id in ReleasedIds(db)) Unrelease(db, id); }
+
+    // Item em execução que o usuário mandou parar: ao ser interrompido, fica parado em vez de só voltar à fila.
+    private static readonly ConcurrentDictionary<(Database Db, long Id), bool> Stopping = new();
+    internal static void RequestStop(Database db, long id) => Stopping[(db, id)] = true;
+    internal static bool IsStopRequested(Database db, long id) => Stopping.ContainsKey((db, id));
+    internal static bool TakeStop(Database db, long id) => Stopping.TryRemove((db, id), out _);
 }
 
 public sealed class QueueEngineOptions
@@ -244,17 +268,20 @@ public sealed partial class QueueEngine : IDisposable
 
     private sealed record Claimed(long Id, string Kind, string Payload, long Attempts, long MaxAttempts, string? ExpiresAt);
 
-    private List<Claimed> ClaimBatch(int limit)
+    /// <param name="only">Com a fila parada, os únicos itens que podem andar (e nada expira: o resto está esperando você).</param>
+    private List<Claimed> ClaimBatch(int limit, long[]? only = null)
     {
         var now = Iso(Now);
         var paused = ActivePauses().Keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
         var skip = paused.Count > 0 ? $" AND kind NOT IN ({string.Join(",", paused.Select((_, i) => $"@p{i}"))})" : "";
-        var args = new DynamicParameters(new { now, limit });
+        if (only is not null) skip += " AND id IN @only";
+        var args = new DynamicParameters(new { now, limit, only });
         for (var i = 0; i < paused.Count; i++) args.Add($"p{i}", paused[i]);
         var claimed = new List<Claimed>();
         using var connection = _db.Open();
         using var tx = connection.BeginTransaction();
-        connection.Execute("UPDATE queue_jobs SET status='failed', last_error='Expirado (TTL da fila)', updated_at=@now WHERE status IN ('pending','retry_wait') AND expires_at < @now", args, tx);
+        if (only is null)
+            connection.Execute("UPDATE queue_jobs SET status='failed', last_error='Expirado (TTL da fila)', updated_at=@now WHERE status IN ('pending','retry_wait') AND expires_at < @now", args, tx);
         var rows = connection.Query<Claimed>(
             $@"SELECT id AS Id, kind AS Kind, payload AS Payload, attempts AS Attempts, max_attempts AS MaxAttempts, expires_at AS ExpiresAt
                FROM queue_jobs WHERE status IN ('pending','retry_wait') AND next_run_at <= @now{skip} ORDER BY id ASC LIMIT @limit", args, tx).ToList();
@@ -306,9 +333,11 @@ public sealed partial class QueueEngine : IDisposable
                     foreach (var id in _inflight.Where(kv => kv.Value.IsCompleted).Select(kv => kv.Key).ToList()) _inflight.Remove(id);
                     capacity = Math.Max(0, workers - _inflight.Count);
                 }
-                if (capacity > 0)
+                var paused = QueuePause.IsPaused(_db, QueuePause.Ai);
+                var released = paused ? QueueRuntime.ReleasedIds(_db) : null;
+                if (capacity > 0 && released is not { Length: 0 })
                 {
-                    foreach (var row in ClaimBatch(capacity))
+                    foreach (var row in ClaimBatch(capacity, released))
                     {
                         var source = CancellationTokenSource.CreateLinkedTokenSource(stop);
                         QueueRuntime.Running[(_db, row.Id)] = source;
@@ -316,7 +345,7 @@ public sealed partial class QueueEngine : IDisposable
                         lock (_gate) _inflight[row.Id] = task;
                     }
                 }
-                delay = IdleWait();
+                delay = released is { Length: 0 } ? _options.IdlePoll : IdleWait(); // parada: só o "Retomar" (que acorda) interessa
                 errorDelay = TimeSpan.Zero;
             }
             catch (Exception exc) when (exc is not OperationCanceledException)
@@ -355,6 +384,8 @@ public sealed partial class QueueEngine : IDisposable
             try { FlushProgress(row.Id); } catch (Exception) { }
             lock (_gate) { _progress.Remove(row.Id); _progressFlushedAt.Remove(row.Id); }
             QueueRuntime.Running.TryRemove((_db, row.Id), out _);
+            QueueRuntime.TakeHeld(_db, row.Id);
+            QueueRuntime.TakeStop(_db, row.Id);
             source.Dispose();
             lock (_gate) _inflight.Remove(row.Id); // libera a vaga antes de acordar o dispatcher
             _db.Bus.Publish(new QueueChanged(row.Id));
@@ -384,6 +415,8 @@ public sealed partial class QueueEngine : IDisposable
             _log.Add("warning", "queue", $"Job #{id} ({kind}) já cancelado; não executa.");
             return;
         }
+        // parada (a fila ou este item) entre a reivindicação e o começo
+        if (QueueRuntime.IsStopRequested(_db, id) || QueuePause.IsPaused(_db, QueuePause.Ai) && !QueueRuntime.IsReleased(_db, id)) { Requeue(id); return; }
         if (!_handlers.TryGetValue(kind, out var handler))
         {
             Finish(id, "failed", attempts, $"Handler ausente para {kind}", "");
@@ -401,6 +434,7 @@ public sealed partial class QueueEngine : IDisposable
         }
         catch (Exception exc)
         {
+            if (QueueRuntime.TakeHeld(_db, id) && !IsCancelled(id)) { Requeue(id); return; }
             if (ct.IsCancellationRequested && exc is OperationCanceledException || IsCancelled(id))
             {
                 if (IsCancelled(id)) _log.Add("warning", "queue", $"Job #{id} ({kind}) cancelado durante execução.");
@@ -409,12 +443,13 @@ public sealed partial class QueueEngine : IDisposable
             var error = Describe(exc);
             var retryable = IsRetryableError(exc);
             var expires = Clock.TryParse(row.ExpiresAt, out var parsed) ? parsed : (DateTime?)null;
+            if (Park(row, exc, now, error)) return;
             if (retryable && attempts < maxAttempts && (expires is null || now < expires))
             {
                 var delay = BackoffSeconds(attempts, IsRateLimitError(exc));
-                if (IsRateLimitError(exc) || exc.GetType().Name.Contains("AiUnavailable", StringComparison.OrdinalIgnoreCase))
+                if ((IsRateLimitError(exc) || exc.GetType().Name.Contains("AiUnavailable", StringComparison.OrdinalIgnoreCase)) && exc is not AiException { PausesQueue: false })
                     PauseKind(kind, delay); // a IA está sem cota ou fora: o resto da fila não falha em série
-                AppendProgress(id, $"retry em ~{delay}s: {Text.Take(error, 180)}", flush: true);
+                AppendProgress(id, $"retry em ~{delay}s: {Text.Take(error, 1000)}", flush: true);
                 using (var connection = _db.Open())
                     connection.Execute("UPDATE queue_jobs SET status='retry_wait', attempts=@attempts, next_run_at=@next, last_error=@error, updated_at=@now WHERE id=@id AND status='running'",
                         new { attempts, next = Iso(now.AddSeconds(delay)), error = Text.Take(error, 1000), now = Iso(now), id });
@@ -422,15 +457,48 @@ public sealed partial class QueueEngine : IDisposable
             }
             else
             {
-                AppendProgress(id, $"falhou: {Text.Take(error, 200)}", flush: true);
+                AppendProgress(id, $"falhou: {Text.Take(error, 1000)}", flush: true);
                 Finish(id, "failed", attempts, Text.Take(error, 1000), "");
                 _log.Add("error", "queue", $"Job #{id} ({kind}) falhou em definitivo: {error}");
             }
         }
     }
 
+    /// <summary>Teto de quanto um item pode ficar guardado esperando um provedor; depois disso volta às tentativas normais (e pode falhar à vista).</summary>
+    public static readonly TimeSpan MaxParked = TimeSpan.FromDays(7);
+
+    /// <summary>
+    /// Item que só espera um provedor específico voltar (a confirmação de um descarte de reserva com o Gemini sem cota): fica guardado até a hora que o
+    /// provedor indicou, mais alguns minutos aleatórios para os itens não voltarem todos juntos e baterem no limite do minuto. Não gasta tentativa, não
+    /// pausa o tipo e não expira enquanto espera. Devolve se guardou.
+    /// </summary>
+    private bool Park(Claimed row, Exception exc, DateTime now, string error)
+    {
+        if (exc is not AiException { PausesQueue: false, RetryAfter: { } wait } || wait < AiClient.LongCooldown) return false;
+        using var connection = _db.Open();
+        var created = connection.ExecuteScalar<string?>("SELECT created_at FROM queue_jobs WHERE id=@id", new { id = row.Id });
+        if (Clock.TryParse(created, out var since) && now - since > MaxParked) return false;
+        var next = now + wait + TimeSpan.FromSeconds(Random.Shared.Next(30, 600));
+        var expires = Clock.TryParse(row.ExpiresAt, out var old) && old > next.AddHours(6) ? old : next.AddHours(6);
+        AppendProgress(row.Id, $"guardado até {next.ToLocalTime():dd/MM HH:mm}: {Text.Take(exc.Message, 300)}", flush: true);
+        connection.Execute("UPDATE queue_jobs SET status='retry_wait', next_run_at=@next, expires_at=@expires, last_error=@error, updated_at=@now WHERE id=@id AND status='running'",
+            new { next = Iso(next), expires = Iso(expires), error = Text.Take(error, 1000), now = Iso(now), id = row.Id });
+        _log.Add("info", "queue", $"Job #{row.Id} ({row.Kind}) guardado até {next.ToLocalTime():dd/MM HH:mm}: {Text.Take(exc.Message, 300)}");
+        return true;
+    }
+
+    private void Requeue(long id)
+    {
+        var stopped = QueueRuntime.TakeStop(_db, id);
+        AppendProgress(id, stopped ? "parado por você" : "fila parada por você; volta a pendente", flush: true);
+        using var connection = _db.Open();
+        connection.Execute("UPDATE queue_jobs SET status='pending', next_run_at=COALESCE(@held, @now), expires_at=COALESCE(@held, expires_at), updated_at=@now WHERE id=@id AND status='running'",
+            new { now = Iso(Now), held = stopped ? QueuePause.HeldAt : null, id });
+    }
+
     private void Finish(long id, string status, int attempts, string lastError, string result)
     {
+        QueueRuntime.Unrelease(_db, id);
         using var connection = _db.Open();
         // Não sobrescreve um cancelamento manual feito durante a execução.
         connection.Execute("UPDATE queue_jobs SET status=@status, attempts=@attempts, last_error=@lastError, result=@result, updated_at=@now WHERE id=@id AND status='running'",

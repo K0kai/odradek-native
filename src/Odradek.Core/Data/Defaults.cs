@@ -9,11 +9,19 @@ public static class Defaults
     [
         ("keywords", "software engineer, desenvolvedor, developer, backend, frontend, full stack, data engineer, devops"),
         ("locations", "remote, remoto, brazil, brasil, worldwide, anywhere"),
+        // Títulos que saem antes da IA (palavra ou frase inteira). Só termos que nunca foram aprovados no histórico.
+        ("title_blocklist", "pizzaiolo, barman, cozinha, confeitaria, garçom, atendente de restaurante, corretor de imóveis, consultor de vendas, vendedor, " +
+            "assistente de loja, operador de loja, op de loja, motorista, manobra, preparador automotivo, instalador, auxiliar de logística, rastreadores, rastreamento veicular, " +
+            "celulares, estoquista, repositor, recepcionista, porteiro, zelador, vigilante, entregador, eletricista, mecânico, padeiro, açougueiro"),
+        // Carta de apresentação ao aprovar: 0 = só quando você pedir (ou quando a candidatura precisar dela), 1 = sempre (uma chamada de IA a mais por vaga).
+        ("auto_cover_letter", "0"),
         ("sources", "remotive,remoteok"),
         ("ai_provider", "gemini"),
         ("ai_model", "gemini-3.5-flash-lite"),
         // Último recurso quando todos os modelos do provedor falham; só vale com a chave do TokenHarbor salva.
         ("tokenharbor_fallback_models", "deepseek-v4.1-flash:free,mimo-v2.6-flash:free"),
+        // Provedores gratuitos depois do principal (Mistral, NVIDIA, Groq, OpenRouter, Ollama...): ordem, ligado, modelos e limites. Vazio = predefinições.
+        ("ai_providers_json", ""),
         ("candidate_name", ""), ("candidate_email", ""), ("candidate_phone", ""), ("candidate_phone_country_code", "55"), ("candidate_linkedin", ""),
         ("candidate_city", ""), ("candidate_street", ""), ("candidate_postal_code", ""), ("candidate_state", ""),
         ("candidate_country", ""), ("candidate_current_company", ""), ("candidate_cpf", ""),
@@ -41,10 +49,16 @@ public static class Defaults
         ("linkedin_filter_prompt", ""), ("ai_usage_json", ""), ("apify_quota_snapshot_json", ""),
         ("smtp_host", ""), ("smtp_port", "587"), ("smtp_user", ""), ("smtp_from", ""), ("smtp_use_tls", "1"),
         ("queue_max_workers", "3"), ("queue_max_attempts", "40"), ("queue_ttl_hours", "24"),
+        // Quais provedores entram em cada finalidade (os de reserva têm o próprio par de caixas em ai_providers_json); descarte de reserva abaixo desta nota é definitivo (0 desliga)
+        ("ai_primary_decisions", "1"), ("ai_primary_general", "1"), ("triage_reserve_final_below", "40"), ("ai_shadow_providers", ""), ("ai_shadow_daily_limit", "20"),
         ("worth_reverify_last_daily", ""), ("standby_sync_last_daily", ""), ("standby_last_sync_json", ""),
         // Perfil de diversidade (identidade NUNCA vem de IA; 'not_informed' = não informar)
         ("candidate_gender", "not_informed"), ("candidate_race", "not_informed"),
         ("candidate_lgbtq", "not_informed"), ("candidate_pcd", "no"), ("candidate_diversity_note", ""),
+        // Candidatura automática pelo navegador (Apply/ApplyRunner.cs): desligada por padrão; envio só com a sua aprovação até você desligar.
+        ("auto_apply_browser", "0"), ("apply_confirm_submit", "1"), ("apply_browser_headless", "0"), ("apply_accept_consent", "1"),
+        ("apply_daily_cap", "20"), ("apply_daily_cap_linkedin", "10"), ("apply_daily_cap_indeed", "10"), ("apply_min_gap_minutes", "3"),
+        ("apply_browser_path", ""), ("apply_captcha_ai", "0"), ("apply_rescue_ai", "1"), ("apply_recipes", "1"),
     ];
 
     public static readonly FormRuleRow[] FormRules =

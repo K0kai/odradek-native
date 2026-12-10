@@ -61,9 +61,21 @@ public sealed class ApifyClient(HttpClient http)
 
     public async Task<JsonNode?> FetchJsonAsync(string url, string? body = null, string? bearer = null, int timeoutSeconds = 25, CancellationToken ct = default)
     {
+        var raw = await SendAsync(url, body, bearer, "application/json", timeoutSeconds, ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(raw)) return new JsonObject();
+        try { return JsonNode.Parse(raw); }
+        catch (JsonException ex) { throw CollectorException.Runtime($"Resposta inválida ({ex.Message})"); }
+    }
+
+    /// <summary>Texto bruto da resposta (feeds RSS); os mesmos erros e prazo do <see cref="FetchJsonAsync"/>.</summary>
+    public Task<string> FetchTextAsync(string url, int timeoutSeconds = 25, CancellationToken ct = default) =>
+        SendAsync(url, null, null, "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8", timeoutSeconds, ct);
+
+    private async Task<string> SendAsync(string url, string? body, string? bearer, string accept, int timeoutSeconds, CancellationToken ct)
+    {
         using var request = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post, url);
         request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-        request.Headers.TryAddWithoutValidation("Accept", "application/json");
+        request.Headers.TryAddWithoutValidation("Accept", accept);
         if (bearer is not null) request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {bearer}");
         if (body is not null) request.Content = new StringContent(body, Encoding.UTF8, "application/json");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -81,9 +93,7 @@ public sealed class ApifyClient(HttpClient http)
         }
         catch (HttpRequestException ex) { throw CollectorException.Runtime($"Falha de rede ({ex.Message})"); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw CollectorException.Runtime("Falha de rede (tempo esgotado)"); }
-        if (string.IsNullOrWhiteSpace(raw)) return new JsonObject();
-        try { return JsonNode.Parse(raw); }
-        catch (JsonException ex) { throw CollectorException.Runtime($"Resposta inválida ({ex.Message})"); }
+        return raw;
     }
 
     private static JsonObject Data(JsonNode? payload) => payload is JsonObject o ? (o["data"] as JsonObject ?? o) : new JsonObject();

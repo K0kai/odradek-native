@@ -150,6 +150,32 @@ public static class LinkedInSearch
 
     // ------------------------------------------------------------ actors custom
 
+    /// <summary>
+    /// Chave da quantidade de um actor: a posição dele na lista (<c>_slot</c>, posta pela coleta), senão o id. Assim o mesmo actor listado
+    /// várias vezes (um por site, como os do Brasil) tem a sua própria fatia, como LinkedIn e Indeed.
+    /// </summary>
+    public static string ActorKey(JsonObject actor) => actor["_slot"] is { } slot ? "#" + S(slot) : S(actor["id"]);
+
+    /// <summary>Actor com cidade e modelo de trabalho em campos separados ({{city}}/{{work_modality}}) em vez de um local livre.</summary>
+    public static bool UsesCityAndModality(JsonObject actor)
+    {
+        var blob = actor["input_template"] is JsonObject or JsonArray ? actor["input_template"]!.ToJsonString() : "";
+        return blob.Contains("{{city}}", StringComparison.Ordinal) || blob.Contains("{{work_modality}}", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Para esses actors (de um país só), a busca no país inteiro contém a remota e a da cidade: pagaria as mesmas vagas duas vezes e traria
+    /// presenciais de outras cidades. O país só fica quando não há local remoto nem cidade.
+    /// </summary>
+    public static List<string> CityAndModalityLocations(IReadOnlyList<string> locations)
+    {
+        var specific = locations.Where(l => Geo.CountryCode(l).Length == 0).ToList();
+        return specific.Count > 0 ? specific : locations.Take(1).ToList();
+    }
+
+    /// <summary>"remote", "remoto", "worldwide"… (o local da busca que não é lugar nenhum).</summary>
+    public static bool IsRemoteLocation(string? location) => RemoteLocationWords.Contains(Text.NormalizeText(location));
+
     public static bool CustomActorUsesSearchPlaceholders(JsonObject actor)
     {
         var blob = actor["input_template"] is JsonObject or JsonArray ? actor["input_template"]!.ToJsonString() : "";
@@ -230,8 +256,8 @@ public static class LinkedInSearch
         var fitted = new List<PlannedRun>();
         foreach (var run in planned)
         {
-            var id = S(run.Actor["id"]);
-            if (S(run.Actor["input_mode"]) == "linkedin_search" || run.Actor["_ctx"] is null || actors.FirstOrDefault(a => S(a["id"]) == id) is not { } baseActor)
+            var key = ActorKey(run.Actor);
+            if (S(run.Actor["input_mode"]) == "linkedin_search" || run.Actor["_ctx"] is null || actors.FirstOrDefault(a => ActorKey(a) == key) is not { } baseActor)
             {
                 fitted.Add(run);
                 continue;
@@ -239,7 +265,7 @@ public static class LinkedInSearch
             var total = Math.Max(1, ApifyClient.RunLimit(baseActor));
             var index = run.Filter is null ? -1 : activeFilters.ToList().FindIndex(f => ReferenceEquals(f, run.Filter));
             var budget = index >= 0 && activeFilters.Count > 0 ? SplitApifyCount(total, activeFilters.Count, mainShare)[index] : total;
-            var peers = Math.Max(1, planned.Count(p => S(p.Actor["id"]) == id && ReferenceEquals(p.Filter, run.Filter)));
+            var peers = Math.Max(1, planned.Count(p => ActorKey(p.Actor) == key && ReferenceEquals(p.Filter, run.Filter)));
             fitted.Add(run with { Actor = Spread(run.Actor, ("count", Math.Max(1, (budget + peers - 1) / peers))) });
         }
         return fitted;
@@ -281,7 +307,7 @@ public static class LinkedInSearch
             if (S(actor["input_mode"]) != "linkedin_search")
             {
                 if (customLocations is { Count: > 0 } && CustomActorUsesSearchPlaceholders(actor))
-                    groups.Add(PlanCustomActorRuns(actor, active, fallbackKeywords ?? [], customLocations));
+                    groups.Add(PlanCustomActorRuns(actor, active, fallbackKeywords ?? [], UsesCityAndModality(actor) ? CityAndModalityLocations(customLocations) : customLocations));
                 else groups.Add([new PlannedRun(actor, null, null)]);
                 continue;
             }

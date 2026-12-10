@@ -175,8 +175,13 @@ function inEducationContext(el) {
   return false;
 }
 
+const NAME_KEYS = new Set(["firstName", "lastName", "fullName"]);
+const PRONUNCIATION_RE = /pronunc|phonetic|fonetic/;
+
 // A key that is not allowed is passed over, and matching goes on with the next alias or rule.
 function allowsKey(key, el) {
+  // "Name pronunciation" asks how to say the name, not for the name.
+  if (NAME_KEYS.has(key) && PRONUNCIATION_RE.test(foldText(hints(el).join(" ")))) return false;
   const education = Object.hasOwn(EDUCATION_PROPERTIES, key);
   if (key !== "birthDate" && !education) return true;
   if (["email", "url"].includes(el.type)) return false;
@@ -187,6 +192,10 @@ function allowsKey(key, el) {
   if (key === "educationStart" || key === "educationEnd") return !NOT_STUDY_DATE_RE.test(text) && inEducationContext(el);
   return true;
 }
+
+// Visa, sponsorship and work authorization are statements about the applicant: only a field the user named exactly
+// may answer them. A loose rule would see "country" in "authorized to work in the country of this position?".
+const WORK_AUTHORIZATION_RE = /\b(sponsorship|visas?|immigration|work (authori[sz]ation|permit)|authori[sz]ed|right to work|autorizacao (de|para) trabalh|autorizad[oa] a trabalhar|visto de trabalho)\b/;
 
 function matchKey(el, fields = []) {
   const parts = hints(el).map(normalizeHint).filter(Boolean);
@@ -202,6 +211,7 @@ function matchKey(el, fields = []) {
   for (const item of aliases) {
     if (parts.includes(item.normalized)) return item.key;
   }
+  if (WORK_AUTHORIZATION_RE.test(foldText(hints(el).join(" ")))) return null;
   for (const item of aliases) {
     if (parts.some((part) => fitsKey(item.key, part) && ` ${part} `.includes(` ${item.normalized} `))) return item.key;
   }

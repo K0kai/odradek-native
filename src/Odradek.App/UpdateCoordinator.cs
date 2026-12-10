@@ -87,7 +87,7 @@ internal sealed class UpdateCoordinator
     private bool IdleNow() =>
         Updater.IsIdle(
             windowVisible: _windowVisible(),
-            queueRunning: QueueRuntime.RunningIds(Program.Database).Count > 0,
+            queueRunning: QueueRuntime.RunningIds(Program.Database).Count > 0 || Program.Engines.Apply.IsBusy,
             collectorRunning: Program.Engines.Collector.Snapshot().State is "running" or "stopping",
             backupRunning: Program.Engines.Backup.IsRunning,
             lastApiRequestUtc: Program.Server.LastRequestUtc,

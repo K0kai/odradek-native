@@ -70,7 +70,16 @@ try {
     $ok = $false
     try {
         if (-not (Test-Path -LiteralPath (Join-Path $StagingDir 'Odradek.exe'))) { throw 'a pasta preparada não existe mais' }
-        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+        if (Test-Path -LiteralPath $old) {
+            # Um processo preso pode manter uma DLL da versão anterior aberta: a pasta não apaga, mas renomeia. Sai da frente com outro nome
+            # (o app apaga essas sobras quando conseguir) em vez de derrubar a troca.
+            try { Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction Stop }
+            catch {
+                $aside = "$old-locked-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
+                Rename-Item -LiteralPath $old -NewName (Split-Path -Leaf $aside) -ErrorAction Stop
+                Write-Log ("Pasta antiga presa (" + $_.Exception.Message + "); movida para " + $aside)
+            }
+        }
         Move-DirectoryWithRetry $InstallDir $old
         try { Move-DirectoryWithRetry $StagingDir $InstallDir }
         catch { Move-DirectoryWithRetry $old $InstallDir; throw }

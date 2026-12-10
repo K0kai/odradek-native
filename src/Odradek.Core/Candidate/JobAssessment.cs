@@ -8,7 +8,8 @@ namespace Odradek.Core.Candidate;
 public sealed record AssessJob(string Title, string Company, string Location, string Description, string Language = "", string SearchRemote = "");
 
 /// <summary>Chamada de IA que devolve JSON conforme o schema (o chamador resolve provedor, modelo e chave).</summary>
-public delegate Task<JsonObject> CallJson(string prompt, JsonObject schema, int maxOutputTokens, int? thinkingBudget, CancellationToken ct);
+/// <param name="accept">Confere a resposta de cada modelo: devolve o motivo para recusá-la (a cadeia tenta o próximo modelo) ou nulo para aceitar.</param>
+public delegate Task<JsonObject> CallJson(string prompt, JsonObject schema, int maxOutputTokens, int? thinkingBudget, CancellationToken ct, Func<JsonObject, string?>? accept = null);
 
 /// <summary>
 /// Triagem v2 (porte de <c>jobs/job_assessment.py</c>): a IA só extrai requisitos, responsabilidades e correspondências e CITA;
@@ -30,7 +31,7 @@ public static partial class JobAssessment
     private const int KitchenSinkMusts = 10;
     private static readonly (double X, double Y)[] OptimismCurve = [(0, 1.00), (50, 0.80), (75, 0.70), (100, 0.55)];
     private static readonly HashSet<string> NeverInflated = ["location", "authorization", "language", "clearance"];
-    private static readonly string[] Categories = ["skill", "experience_years", "seniority", "degree", "language", "location", "authorization", "clearance", "other"];
+    private static readonly string[] Categories = ["skill", "experience_years", "seniority", "degree", "language", "location", "authorization", "clearance", "soft_skill", "other"];
     private static readonly HashSet<string> Stopwords = new("a o e de do da dos das em no na nos nas um uma para por com sem ou que se ao as os the and or of to in for with on at an be is are will you your our we their this that from as by".Split(' '));
     private static readonly Dictionary<string, string> LanguageAliases = new()
     {
@@ -42,6 +43,9 @@ public static partial class JobAssessment
         ["brasil"] = "brazil", ["br"] = "brazil", ["brazil"] = "brazil", ["eua"] = "united states", ["usa"] = "united states", ["us"] = "united states",
         ["united states of america"] = "united states", ["uk"] = "united kingdom", ["reino unido"] = "united kingdom",
     };
+
+    /// <summary>Traço comportamental que o currículo não prova nem desmente ("boa comunicação"): sai da cobertura, nem a favor nem contra.</summary>
+    private static bool UnverifiableSoftSkill(JsonObject r) => S(r["category"]) == "soft_skill" && S(r["status"]) is "unmet" or "unknown";
 
     private static double Credit(string status) => status switch { "met" => 1.0, "transferable" => 0.75, "partial" => 0.5, _ => 0.0 };
     private static readonly string[] Statuses = ["met", "transferable", "partial", "unmet", "unknown"];
@@ -155,6 +159,7 @@ You audit ONE job posting against ONE candidate profile. You EXTRACT and CITE; a
 QUOTES: every `job_quote`, `realism_basis_quote`, `level_quote`, `*_quote` must be a SHORT fragment copied VERBATIM from the JOB TEXT. `resume_quote` must be copied VERBATIM from a quote/text of the candidate PROFILE evidence you cite. Items whose quotes cannot be found are discarded.
 
 1. requirements[]: the posting's requirements (ids Q1, Q2, ...). `kind`=must only when the posting states it as required/mandatory/"X+ years"/obligatório; when in doubt use nice. `category` as listed.
+   Category `soft_skill` is for generic behavioural traits only (communication, teamwork, collaboration, learning mindset, organisation, proactivity, "perfil colaborativo"); never for a technology, a duration, a degree or a language.
    Duration requirements (category experience_years, e.g. "5+ years of Python"): set `years_required` = the years asked FOR THAT requirement (0 for any other requirement). Set `education_credit_years` only when the posting says a degree/course can replace or add to experience for it (e.g. "3 years of experience or a related degree"), with the years it grants; otherwise 0. Never compute the candidate's years: the program does it from the dated roles.
 2. role_core: what the person will ACTUALLY DO day to day (responsibilities J1, J2, ... from the duties section, not the requirements list) and the posting's stated level label (intern/junior/senior...) with its quote.
 3. REALISM: judge each requirement against the posting ITSELF. Mark `inflated` only when the posting contradicts or does not support it, and give `realism_basis_quote` = verbatim quote from the posting that shows the contradiction (e.g. an "Internship" title next to "5+ years", a junior role demanding architect-level skills, a requirement unrelated to any listed duty). Otherwise `core`. location/authorization/language/clearance requirements are never inflated.
@@ -162,6 +167,7 @@ QUOTES: every `job_quote`, `realism_basis_quote`, `level_quote`, `*_quote` must 
    - met: the profile directly shows it. transferable: not done exactly, but the profile shows an equivalent capability (explain in `bridge`, one sentence). partial: related but incomplete. unmet: no evidence. unknown: cannot tell.
    - `evidence_ids`: ids from the profile ([R1], [R1.2], [S3], [T1]...). `resume_quote`: a SHORT fragment copied verbatim from the cited evidence's own text (a role line, a responsibility, a project, a certification...). For a SKILL id ([S*]) quote ONLY the skill name (e.g. "PostgreSQL", "React"): NEVER the usage statistics after the colon ("5m, last 2026-11", "portfolio projects 3m (P1)") and never a paraphrase, because those are not in the resume. met/transferable/partial WITHOUT valid evidence ids will be downgraded to unmet; a quote that cannot be found downgrades met/transferable to partial.
    - Cite the evidence that proves THIS requirement (the one naming the technology or capability asked for) and quote from it. Never quote a fragment about a different technology just because it is a real line of the resume.
+   - For a `soft_skill` requirement the profile never states the trait outright, so INFER it: when the profile shows any work with other people (a role, an internship, a team project, an open-source or portfolio project), answer transferable, cite that role/project in `evidence_ids` and give a one-sentence `bridge`. Answer unknown only when the profile has no work or project history at all.
    - Credit transferable capabilities generously but only when truly equivalent and evidenced (e.g. internal user support -> helpdesk, spreadsheet reporting -> data analysis).
    - Portfolio projects ([P*] items, or a skill line saying "portfolio projects") are real evidence the candidate can use that skill: they may support met/partial for a SKILL requirement. They do NOT count as professional experience: never use them to satisfy "X years of experience" requirements.
    - For an experience_years requirement, cite as `evidence_ids` the skill ([S*]) or role ([R*]) the duration must be measured on; the program checks the dated months against `years_required` and downgrades the status when the dates do not support it. With no skill or role cited, total professional experience is used.
@@ -446,12 +452,19 @@ JOB TEXT
             var quote = S(item["resume_quote"]).Replace(ResumeProfile.ExtraTag, "", StringComparison.Ordinal).Trim();
             var bridge = Cut(item["bridge"], 300);
             var note = "";
-            if (status is "met" or "transferable" or "partial" && evidence.Count == 0)
+            var soft = requirements.Any(r => S(r["id"]) == rid && S(r["category"]) == "soft_skill");
+            if (soft && status is "met" or "transferable" or "partial" && evidence.Count == 0)
+            {
+                // traço comportamental sem evidência: não dá para verificar no currículo, então fica fora da conta (nem a favor nem contra)
+                status = "unknown";
+                note = "traço comportamental, não verificável no currículo";
+            }
+            else if (status is "met" or "transferable" or "partial" && evidence.Count == 0)
             {
                 status = "unmet";
                 note = "sem evidência válida no perfil";
             }
-            else if (status is "met" or "transferable" && !QuoteSupported(quote, resumeNorm, evidence, index))
+            else if (!soft && status is "met" or "transferable" && !QuoteSupported(quote, resumeNorm, evidence, index))
             {
                 // A evidência citada existe no perfil verificado: só a transcrição do modelo falhou. Crédito parcial, nunca "não atendido".
                 status = "partial";
@@ -585,7 +598,8 @@ JOB TEXT
     {
         var cities = new List<string> { Core.Text.NormalizeText(Cfg(cfg, "candidate_city")) };
         cities.AddRange(Geo.ParsePreferred(Cfg(cfg, "linkedin_preferred_countries")).Select(p => Core.Text.NormalizeText(p.City)));
-        return cities.Where(c => c.Length > 0).Distinct().ToList();
+        // A cidade vale com a região metropolitana dela: quem mora em Belo Horizonte trabalha em Contagem ou Betim.
+        return cities.Where(c => c.Length > 0).Distinct().SelectMany(Geo.AreaCities).Distinct().ToList();
     }
 
     public static string AcceptedCityLabels(IReadOnlyDictionary<string, string> cfg)
@@ -597,7 +611,8 @@ JOB TEXT
         foreach (var name in names)
         {
             var key = Core.Text.NormalizeText(name);
-            if (key.Length > 0 && seen.Add(key)) labels.Add(name);
+            if (key.Length == 0 || !seen.Add(key)) continue;
+            labels.Add(Geo.HasMetroArea(key) ? $"{name} e região" : name);
         }
         return string.Join(" / ", labels);
     }
@@ -616,16 +631,22 @@ JOB TEXT
         var workplace = Core.Text.Truthy(stated["workplace"]) ? S(stated["workplace"]) : "unspecified";
         var eligibility = Core.Text.Truthy(stated["foreign_eligibility"]) ? S(stated["foreign_eligibility"]) : "unstated";
         var where = Core.Text.NormalizeText($"{job.Location} {S(stated["job_city"])}");
+        // A busca que trouxe a vaga já a marcou como remota: vale mais que a leitura do anúncio, que às vezes cita o escritório
+        // ("100% remoto" com endereço no texto) e sai como híbrida ou presencial. Sem isto, vaga remota achada por busca remota
+        // era descartada por local — 29 no banco, uma com nota 100 e outra com 98.
+        var remote = workplace == "remote" || job.SearchRemote == "1";
 
         if (eligibility == "restricted" && !WarnsRestrictions(cfg) && !RestrictionIncludesCandidate(stated, job, cfg)) return["vaga restrita a candidatos de locais que excluem o candidato"];
         if (IsForeign(stated, cfg, language))
         {
             if (SponsorshipAccepted(stated, job, cfg, language)) return [];
-            if (workplace is "onsite" or "hybrid" && !cities.Any(city => where.Contains(city, StringComparison.Ordinal))) return ["vaga no exterior não remota"];
+            if (remote && eligibility != "open_to_candidate" && !WarnsRestrictions(cfg) && S(stated["job_country"]).Length > 0
+                && WithinCountryOfEmployment().IsMatch(Core.Text.CleanJobHtml(job.Description)))
+                return ["vaga remota só dentro do país da contratação"];
+            if (!remote && workplace is "onsite" or "hybrid" && !Geo.InArea(job.Location, cities)) return ["vaga no exterior não remota"];
             return [];
         }
-        if (workplace == "remote") return [];
-        if (workplace == "unspecified" && job.SearchRemote == "1") return []; // o LinkedIn já filtrou esta vaga como remota
+        if (remote) return [];
         var cityLabel = AcceptedCityLabels(cfg);
         if (workplace == "unspecified")
         {
@@ -636,7 +657,7 @@ JOB TEXT
         }
         var label = workplace == "onsite" ? "presencial" : "híbrida";
         if (cities.Count == 0) return [$"vaga {label}: configure sua cidade no Perfil para avaliar"];
-        if (!cities.Any(item => where.Contains(item, StringComparison.Ordinal))) return [$"vaga {label} fora de {cityLabel}"];
+        if (!Geo.InArea(job.Location, cities) && !cities.Any(item => where.Contains(item, StringComparison.Ordinal))) return [$"vaga {label} fora de {cityLabel}"];
         return [];
     }
 
@@ -649,7 +670,7 @@ JOB TEXT
         var geoLanguage = language.Length > 0 ? language : job.Language;
         var sponsored = SponsorshipAccepted(stated, job, cfg, geoLanguage);
         var warned = RestrictionIsWarning(stated, job, cfg);
-        bool Counts(JsonObject r) => !(sponsored && SolvedBySponsorship(r)) && !(warned && SolvedByRestrictionWarning(r));
+        bool Counts(JsonObject r) => !(sponsored && SolvedBySponsorship(r)) && !(warned && SolvedByRestrictionWarning(r)) && !UnverifiableSoftSkill(r);
         var musts = reqs.Where(r => S(r["kind"]) == "must" && Counts(r)).ToList();
         var coreMusts = musts.Where(r => S(r["realism"]) == "core").ToList();
         var inflated = reqs.Where(r => S(r["realism"]) == "inflated").ToList();
@@ -684,6 +705,9 @@ JOB TEXT
         var score = (int)Math.Round(100 * (WeightMust * mustCov + WeightNice * niceCov + WeightFit * fitCredit), MidpointRounding.ToEven);
 
         var blocks = new List<string>();
+        // Bloqueios que são só uma ressalva de local ou de tempo de experiência: com nota alta e cobertura fechada, eles não
+        // descartam a vaga — ela vai para "Vale a pena olhar" e quem decide é o candidato (ver <see cref="WorthReviewing"/>).
+        var soft = new List<string>();
         var yearsReqs = reqs.Where(r => S(r["category"]) == "experience_years").ToList();
         var minYears = stated["min_years"]!.GetValue<double>();
         var yearsApplies = minYears > 0 && (yearsReqs.Count == 0 || yearsReqs.Any(r => S(r["realism"]) == "core"));
@@ -693,7 +717,11 @@ JOB TEXT
         var educationCredit = yearsReqs.Select(r => Number(r["education_credit_years"])).DefaultIfEmpty(0).Max(); // curso que a vaga aceita no lugar de experiência
         if (educationCredit > 0) candidateYears += Math.Min(educationCredit, ResumeProfile.EducationMonths(profile) / 12.0);
         if (yearsApplies && minYears > candidateYears + YearsTolerance)
-            blocks.Add($"experiência exigida {General(minYears)}+ anos > {Fixed1(candidateYears)} anos comprovados");
+        {
+            var yearsBlock = $"experiência exigida {General(minYears)}+ anos > {Fixed1(candidateYears)} anos comprovados";
+            blocks.Add(yearsBlock);
+            soft.Add(yearsBlock);
+        }
         var haveLanguages = CandidateLanguages(profile);
         if (haveLanguages.Count > 0)
         {
@@ -705,7 +733,9 @@ JOB TEXT
             }
         }
         if (!sponsored && S(stated["authorization"]) == "candidate_lacks") blocks.Add("exige autorização de trabalho que o candidato não tem");
-        blocks.AddRange(GeoBlocks(stated, job, cfg, geoLanguage));
+        var geoBlocks = GeoBlocks(stated, job, cfg, geoLanguage);
+        blocks.AddRange(geoBlocks);
+        soft.AddRange(geoBlocks);
         if (fit == "different" && transferPath == "none") blocks.Add("área diferente sem caminho transferível verificado");
         foreach (var req in coreMusts)
             if (S(req["category"]) is "degree" or "clearance" or "authorization" && S(req["status"]) == "unmet")
@@ -730,6 +760,7 @@ JOB TEXT
             ["must_ids"] = Strings(mustItems.Select(i => S(i["id"]))), ["inflated_ids"] = Strings(inflated.Select(r => S(r["id"]))),
         };
         if (sponsored) decision["visa_sponsorship_accepted"] = true;
+        if (soft.Count > 0) decision["soft_blocks"] = Strings(soft);
         if (warned) decision["warnings"] = Strings([$"restrição de candidatos por local (só aviso): \"{Core.Text.Take(S(stated["eligibility_quote"]), 120)}\""]);
         return decision;
     }
@@ -746,6 +777,23 @@ JOB TEXT
         var coverage = Math.Max(0.0, decision["must_cov"]!.GetValue<double>() - penalty);
         return ((JsonArray)decision["blocks"]!).Count == 0 && coverage >= decision["threshold"]!.GetValue<double>()
             && decision["score"]!.GetValue<int>() >= decision["min_score"]!.GetValue<int>();
+    }
+
+    /// <summary>Nota a partir da qual uma ressalva de local ou de tempo de experiência vira "Vale a pena olhar" em vez de descarte.</summary>
+    public const int SoftBlockReviewScore = 90;
+
+    /// <summary>
+    /// A vaga passa em tudo menos numa ressalva de local ou de tempo de experiência (e a nota é alta): não se descarta uma vaga
+    /// assim sozinho — ela vai para "Vale a pena olhar", com o motivo na anotação, e quem decide é o candidato.
+    /// </summary>
+    public static bool WorthReviewing(JsonObject decision, double penalty = 0.0)
+    {
+        var blocks = Arr(decision["blocks"]).Select(S).ToList();
+        var soft = Arr(decision["soft_blocks"]).Select(S).ToList();
+        if (blocks.Count == 0 || soft.Count != blocks.Count) return false; // há um bloqueio que não é ressalva: descarta
+        if (decision["low_confidence"]!.GetValue<bool>()) return false;
+        var coverage = Math.Max(0.0, decision["must_cov"]!.GetValue<double>() - penalty);
+        return coverage >= decision["threshold"]!.GetValue<double>() && decision["score"]!.GetValue<int>() >= SoftBlockReviewScore;
     }
 
     /// <summary>O item (requisito ou responsabilidade) cuja citação da vaga é a mesma da objeção, ou está contida nela; vence a mais específica.</summary>
@@ -803,7 +851,7 @@ JOB TEXT
             if (kind == "requirement_unmet" && target is not null)
             {
                 var category = S(target["category"]);
-                if (category == "experience_years") severity = "minor"; // CheckDurations e o bloqueio de anos mínimos já cuidam do tempo
+                if (category is "experience_years" or "soft_skill") severity = "minor"; // CheckDurations e o bloqueio de anos mínimos já cuidam do tempo
                 else
                 {
                     if (severity == "blocker" && !EliminatoryCategories.Contains(category)) severity = "major";
@@ -843,18 +891,90 @@ JOB TEXT
         if (warnings.Count > 0) parts.Insert(0, (pt ? "aviso: " : "warning: ") + string.Join("; ", warnings));
         var blocks = Arr(decision["blocks"]).Select(S).ToList();
         if (blocks.Count > 0) parts.Add((pt ? "bloqueios: " : "blockers: ") + string.Join("; ", blocks));
+        var threshold = decision["threshold"]!.GetValue<double>();
+        var coverage = decision["must_cov"]!.GetValue<double>();
+        // A penalidade vem antes das objeções: o texto é cortado no fim e é ela que explica a reprovação quando não há bloqueio.
+        if (decision["final_cov"] is { } finalNode && decision["skeptic_penalty"] is { } penaltyNode)
+        {
+            var final = finalNode.GetValue<double>();
+            var majors = decision["skeptic_majors"]?.GetValue<int>() ?? 0;
+            var verdict = final < threshold ? (pt ? "abaixo do mínimo" : "below the minimum") : (pt ? "ainda acima do mínimo" : "still above the minimum");
+            parts.Add(pt
+                ? $"penalidade da revisão cética: {majors} objeção(ões) grave(s) tiraram {Pct0(penaltyNode.GetValue<double>())} da cobertura ({Pct0(coverage)} → {Pct0(final)}, {verdict}: mín. {Pct0(threshold)})"
+                : $"skeptic-review penalty: {majors} major objection(s) took {Pct0(penaltyNode.GetValue<double>())} off coverage ({Pct0(coverage)} → {Pct0(final)}, {verdict}: min. {Pct0(threshold)})");
+            coverage = final;
+        }
         var big = objections.Where(o => S(o["severity"]) is "blocker" or "major").ToList();
         if (big.Count > 0)
             parts.Add((pt ? "revisão cética: " : "skeptic review: ")
                 + string.Join("; ", big.Take(3).Select(o => Core.Text.Take(S(o["reason"]), 100) is { Length: > 0 } r ? r : Core.Text.Take(S(o["job_quote"]), 60))));
-        parts.Add($"score {decision["score"]!.GetValue<int>()}/100 · cobertura {Pct0(decision["must_cov"]!.GetValue<double>())} (mín. {Pct0(decision["threshold"]!.GetValue<double>())}) · "
+        parts.Add($"score {decision["score"]!.GetValue<int>()}/100 · cobertura {Pct0(coverage)} (mín. {Pct0(threshold)}) · "
             + (pt ? "trilha " : "track ") + S(decision["track"]));
         return Core.Text.Take(string.Join(". ", parts), 1000);
     }
 
     // ------------------------------------------------------------ orquestração
 
-    public sealed record Outcome(int MatchScore, bool ShouldApply, bool LetterRequired, string Reason, JsonObject Assessment, IReadOnlyList<string> Bridges, string Track);
+    public sealed record Outcome(int MatchScore, bool ShouldApply, bool LetterRequired, string Reason, JsonObject Assessment, IReadOnlyList<string> Bridges, string Track,
+        bool WorthReviewing = false);
+
+    /// <summary>Menos obrigatórios que isto e não dá para dizer que a auditoria foi pulada.</summary>
+    private const int MinMustsForAuditCheck = 6;
+
+    /// <summary>Parcela dos obrigatórios sem nenhuma evidência a partir da qual a auditoria parece não ter sido feita.</summary>
+    private const double BareShare = 0.8;
+
+    /// <summary>
+    /// Detecta a auditoria do passo A que não foi feita: quase todos os obrigatórios sem evidência (nem "atende" nem "parcial"), enquanto o próprio
+    /// currículo cita alguns deles. Um modelo pequeno faz isso, e a vaga é reprovada com nota 0 por erro dele. Só recusa com as duas coisas juntas:
+    /// um currículo realmente distante da vaga também fica sem evidências, mas então nada do exigido aparece no texto dele.
+    /// Devolve o motivo (para a cadeia tentar o próximo modelo) ou nulo.
+    /// </summary>
+    public static string? AuditProblem(JsonObject raw, NormalizedText resumeNorm)
+    {
+        var musts = Arr(raw["requirements"]).OfType<JsonObject>().Where(r => S(r["kind"]) == "must" && S(r["text"]).Trim().Length > 0).ToList();
+        var matches = new Dictionary<string, JsonObject>();
+        foreach (var match in Arr(raw["matches"]).OfType<JsonObject>()) matches.TryAdd(S(match["requirement_id"]).Trim(), match);
+        if (UnaudittedShare(raw, musts, matches) is { } skipped) return skipped;
+        if (musts.Count < MinMustsForAuditCheck) return null;
+        var bare = musts.Where(r =>
+        {
+            matches.TryGetValue(S(r["id"]).Trim(), out var match);
+            var credited = match is not null && S(match["status"]) is "met" or "transferable" or "partial";
+            var cited = match is not null && Arr(match["evidence_ids"]).Any(e => S(e).Trim().Length > 0);
+            return !credited && !cited;
+        }).ToList();
+        if (bare.Count < musts.Count * BareShare) return null;
+        var contradicted = bare.Select(r => S(r["text"]).Trim()).Where(text => TermInResume(text, resumeNorm)).Distinct().Take(3).ToList();
+        if (contradicted.Count == 0) return null;
+        return $"{bare.Count} de {musts.Count} obrigatórios sem evidência, mas o currículo cita {string.Join(", ", contradicted)}";
+    }
+
+    /// <summary>
+    /// A auditoria que nem chegou a julgar: quase tudo que decide a vaga (os obrigatórios ou, sem eles, as responsabilidades) ficou sem entrada em matches ou
+    /// como "unknown" sem evidência. "Unmet" é um julgamento e vale; "unknown" em massa é o modelo desistindo, e a vaga cairia com nota 0 por erro dele.
+    /// </summary>
+    private static string? UnaudittedShare(JsonObject raw, List<JsonObject> musts, Dictionary<string, JsonObject> matches)
+    {
+        var items = musts.Count > 0 ? musts : Arr(raw["role_core"]?["responsibilities"]).OfType<JsonObject>().Where(r => S(r["text"]).Trim().Length > 0).ToList();
+        if (items.Count < MinItemsForUnauditedCheck) return null;
+        var blank = items.Count(r =>
+        {
+            matches.TryGetValue(S(r["id"]).Trim(), out var match);
+            return match is null || (S(match["status"]) is "unknown" or "" && !Arr(match["evidence_ids"]).Any(e => S(e).Trim().Length > 0));
+        });
+        return blank >= items.Count * BareShare ? $"{blank} de {items.Count} itens sem avaliação (a auditoria não foi feita)" : null;
+    }
+
+    private const int MinItemsForUnauditedCheck = 3;
+
+    /// <summary>O requisito curto ("Docker", "CI/CD") aparece inteiro no currículo. Frases longas não entram: só termos.</summary>
+    private static bool TermInResume(string term, NormalizedText resumeNorm)
+    {
+        var norm = Core.Text.NormalizeText(term);
+        if (norm.Length < 3 || norm.Split(' ').Length > 3) return false;
+        return resumeNorm.Text.Contains($" {norm} ", StringComparison.Ordinal);
+    }
 
     /// <summary>Passo A (auditoria) → decisão determinística → passo B cético (só se aprovada).</summary>
     public static async Task<Outcome> AssessAsync(AssessJob job, IReadOnlyDictionary<string, string> cfg, JsonObject profile, NormalizedText resumeNorm,
@@ -863,10 +983,13 @@ JOB TEXT
         var say = progress ?? (_ => { });
         var jobText = Core.Text.CleanJobHtml(job.Description);
         var jobNorm = NormalizedText.Of($"{job.Title}\n{job.Company}\n{job.Location}\n{jobText}");
-        var raw = await callJson(BuildAssessPrompt(job, jobText, profile, cfg, language, preferences), AssessSchema(AcceptsVisaSponsorship(cfg)), 8192, 1024, ct);
+        var raw = await callJson(BuildAssessPrompt(job, jobText, profile, cfg, language, preferences), AssessSchema(AcceptsVisaSponsorship(cfg)), 8192, 1024, ct,
+            reply => AuditProblem(reply, resumeNorm));
         var verified = Verify(raw, jobNorm, resumeNorm, profile);
         var decision = Decide(verified, profile, cfg, track, job, language);
         var approved = Approved(decision);
+        // Reprovada só por ressalva de local/tempo de experiência com nota alta: o candidato confere, não vai para o lixo.
+        var worthReviewing = !approved && WorthReviewing(decision);
         List<JsonObject> MustItems() =>
             verified.Requirements.Concat(verified.Responsibilities).Where(r => Arr(decision["must_ids"]).Select(S).Contains(S(r["id"]))).ToList();
         var musts = MustItems();
@@ -907,6 +1030,12 @@ JOB TEXT
             var penalty = Math.Min(MajorObjectionCap, MajorObjectionPenalty * majors);
             if (blockers > 0) ((JsonArray)decision["blocks"]!).Add("objeção bloqueante verificada na revisão cética");
             approved = Approved(decision, penalty);
+            if (penalty > 0) // sem isto a razão mostraria a cobertura do passo A e a reprovação por penalidade pareceria sem motivo
+            {
+                decision["skeptic_penalty"] = penalty;
+                decision["skeptic_majors"] = majors;
+                decision["final_cov"] = Math.Max(0.0, decision["must_cov"]!.GetValue<double>() - penalty);
+            }
             say($"Passo B (revisão cética): {objections.Count} objeção(ões) verificada(s) ({blockers} bloqueante(s), {majors} grave(s)) · resultado final: {(approved ? "aprovada" : "reprovada")}");
         }
         var bridges = verified.Requirements.Concat(verified.Responsibilities)
@@ -922,6 +1051,6 @@ JOB TEXT
             ["inflated_posting"] = decision["mostly_inflated"]!.DeepClone(),
         };
         return new Outcome(decision["score"]!.GetValue<int>(), approved, verified.CoverLetterRequired, BuildReason(verified, decision, objections, approved, language),
-            assessment, bridges, S(decision["track"]));
+            assessment, bridges, S(decision["track"]), worthReviewing);
     }
 }

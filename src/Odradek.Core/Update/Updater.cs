@@ -116,15 +116,23 @@ public sealed class Updater
         return null;
     }
 
-    /// <summary>Apaga a sobra da troca anterior (<c>.old</c>) e a de uma extração interrompida. Nunca lança.</summary>
+    /// <summary>
+    /// Apaga a sobra da troca anterior (<c>.old</c> e as <c>.old-locked-*</c> que um processo preso segurou) e a de uma extração interrompida.
+    /// Uma pasta ainda presa fica para a próxima abertura; a troca de versão não depende dela. Nunca lança.
+    /// </summary>
     public void CleanLeftovers()
     {
-        try
+        var parent = Path.GetDirectoryName(InstallDir);
+        var olds = new List<string> { InstallDir + ".old" };
+        if (parent is not null && Directory.Exists(parent))
+            olds.AddRange(Directory.GetDirectories(parent, Path.GetFileName(InstallDir) + ".old-locked-*"));
+        foreach (var old in olds)
         {
-            var old = InstallDir + ".old";
-            if (Directory.Exists(old)) Directory.Delete(old, true);
-            if (!File.Exists(StagedFile) && Directory.Exists(StagingDir)) Directory.Delete(StagingDir, true);
+            try { if (Directory.Exists(old)) Directory.Delete(old, true); }
+            catch (DirectoryNotFoundException) { /* o script da troca apagou primeiro */ }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _log($"Update: sobra ainda presa ({Path.GetFileName(old)}): {ex.Message}"); }
         }
+        try { if (!File.Exists(StagedFile) && Directory.Exists(StagingDir)) Directory.Delete(StagingDir, true); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _log("Update: não consegui limpar sobras: " + ex.Message); }
     }
 

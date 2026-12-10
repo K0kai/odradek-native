@@ -46,6 +46,21 @@ public class IndeedImportTests
         Assert.Equal(new ImportSummary(1, 1, 0, 0, 0, 0, ""), IndeedImport.Run(t.Db, [Card("aaaaaaaaaaaaaaa1")]));
     }
 
+    [Fact]
+    public void A_job_the_page_marks_as_remote_is_saved_as_a_remote_search_result()
+    {
+        using var t = new TempDb();
+        var json = (string id, string remote) => System.Text.Json.Nodes.JsonNode.Parse(
+            $$"""{"id":"{{id}}","title":"Dev","company":"Acme","location":"São Paulo, SP","description":"<p>C#</p>"{{remote}}}""");
+        Assert.True(IndeedImport.Card(json("eeeeeeeeeeeeeee1", ",\"remote\":true"))!.Remote);
+        Assert.False(IndeedImport.Card(json("eeeeeeeeeeeeeee2", ",\"remote\":\"true\""))!.Remote); // só o booleano vale
+        Assert.False(IndeedImport.Card(json("eeeeeeeeeeeeeee3", ""))!.Remote);
+
+        IndeedImport.Run(t.Db, [Card("eeeeeeeeeeeeeee1") with { Remote = true }, Card("eeeeeeeeeeeeeee2", title: "Dev Sr")]);
+        Assert.Equal("1", t.Scalar<string>("SELECT search_remote FROM jobs WHERE source_id='eeeeeeeeeeeeeee1'"));
+        Assert.Equal("", t.Scalar<string>("SELECT search_remote FROM jobs WHERE source_id='eeeeeeeeeeeeeee2'"));
+    }
+
     [Theory]
     [InlineData("2026-11-20", "2026-11-20")]
     [InlineData("2026-11-20T10:00:00Z", "2026-11-20")]
@@ -104,6 +119,19 @@ public class IndeedImportTests
 
 public class IndeedQueueTests
 {
+    [Fact]
+    public void Stopping_tells_the_extension_to_stop_and_keeps_what_was_not_read()
+    {
+        using var t = new TempDb();
+        var queue = new IndeedQueue(t.Db);
+        Assert.Equal(0, queue.Stop());
+        queue.Announce([new IndeedPending("a1", "Dev", "Acme", "BR", "br.indeed.com"), new IndeedPending("a2", "Dev", "Acme", "BR", "br.indeed.com")]);
+        Assert.Equal(2, queue.Stop());
+        queue.Finish(IndeedState.Done); // o aviso de fim da extensão não desfaz o "parado"
+        var now = queue.Snapshot();
+        Assert.Equal((true, IndeedState.Stopped, 2), (queue.Cancelled, now.State, now.Pending.Count));
+    }
+
     private static IndeedPending Pending(int n) => new($"{n:x16}", $"Dev {n}", "Acme", "Recife", "br.indeed.com");
 
     [Fact]

@@ -7,7 +7,8 @@ namespace Odradek.Core.Tests;
 
 public class LinkedInQueueTests : IDisposable
 {
-    private const string Guest = """<h2 class="top-card-layout__title">Dev Pleno</h2><a class="topcard__org-name-link">Acme</a><span class="topcard__flavor--bullet">Brasil</span><span class="posted-time-ago__text">2 days ago</span><div class="show-more-less-html__markup">Descrição da vaga com requisitos.</div>""";
+    // Cada id tem o seu texto: páginas iguais seriam a mesma vaga repostada, que não é gravada de novo (JobStore.SameAs).
+    private static string Guest(string url) => $"""<h2 class="top-card-layout__title">Dev Pleno</h2><a class="topcard__org-name-link">Acme</a><span class="topcard__flavor--bullet">Brasil</span><span class="posted-time-ago__text">2 days ago</span><div class="show-more-less-html__markup">Descrição da vaga com requisitos. Vaga {url[(url.TrimEnd('/').LastIndexOf('/') + 1)..]}.</div>""";
     private readonly TempDb _db = new();
     private readonly string _file = Path.Combine(Path.GetTempPath(), "odradek-queue-" + Guid.NewGuid().ToString("N") + ".json");
     private readonly List<LinkedInQueue> _queues = [];
@@ -28,7 +29,7 @@ public class LinkedInQueueTests : IDisposable
             {
                 var status = script.Count > 1 ? script.Dequeue() : script.Peek();
                 requests.Add((url[(url.LastIndexOf('/') + 1)..], status));
-                return Task.FromResult((status, status == 200 ? Guest : ""));
+                return Task.FromResult((status, status == 200 ? Guest(url) : ""));
             },
             delay: (span, _) => { waits.Add(span); return Task.CompletedTask; },
             pace: () => TimeSpan.FromSeconds(5));
@@ -55,6 +56,86 @@ public class LinkedInQueueTests : IDisposable
         Assert.Equal((5, false), (status["inserted"]!.GetValue<int>(), status["running"]!.GetValue<bool>()));
         Assert.All(waits, wait => Assert.Equal(TimeSpan.FromSeconds(5), wait)); // só a pausa normal, nenhum 429
         Assert.False(File.Exists(_file) && File.ReadAllText(_file).Contains("4000000101")); // a fila gravada ficou vazia
+    }
+
+    [Fact]
+    public async Task Stopping_keeps_the_jobs_in_the_queue_and_survives_reopening_until_resumed()
+    {
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new LinkedInQueue(_db.Db, null, _file,
+            fetch: async (url, ct) => { reading.TrySetResult(); await Task.Delay(Timeout.Infinite, ct); return (200, Guest(url)); },
+            delay: (_, _) => Task.CompletedTask, pace: () => TimeSpan.Zero);
+        _queues.Add(stopped);
+        stopped.Enqueue(["4000000901", "4000000902"]);
+        await reading.Task;
+        stopped.Pause();
+        await stopped.WhenIdle();
+        stopped.Enqueue(["4000000903"]); // o que chega depois também espera
+        Assert.Equal((3, false, true), (stopped.Pending, stopped.Snapshot().Running, stopped.Snapshot().Paused));
+        Assert.Equal(0, Jobs());
+
+        List<(string Id, int Status)> requests = [];
+        var reopened = Queue(requests, [], 200);
+        reopened.Resume(); // o que o app faz ao abrir
+        await reopened.WhenIdle();
+        Assert.Empty(requests);
+
+        reopened.Unpause();
+        await reopened.WhenIdle();
+        Assert.Equal((0, 3L), (reopened.Pending, Jobs()));
+    }
+
+    [Fact]
+    public async Task Resuming_one_job_reads_only_it_and_the_queue_stays_stopped()
+    {
+        List<(string Id, int Status)> requests = [];
+        List<TimeSpan> waits = [];
+        var queue = Queue(requests, waits, 200);
+        queue.Pause();
+        queue.Enqueue(["4000000911", "4000000912", "4000000913"]);
+
+        Assert.True(queue.ResumeOne("4000000912"));
+        await queue.WhenIdle();
+        Assert.Equal(["4000000912"], requests.Select(r => r.Id));
+        Assert.Equal((2, true, 1L), (queue.Pending, queue.Snapshot().Paused, Jobs()));
+        Assert.Empty(waits);
+        Assert.False(queue.ResumeOne("4000000912")); // já saiu da fila
+    }
+
+    [Fact]
+    public async Task Stopping_one_job_reads_the_others_and_it_stays_stopped_after_reopening()
+    {
+        List<(string Id, int Status)> requests = [];
+        var first = Queue(requests, [], 200);
+        first.Pause();
+        first.Enqueue(["4000000921", "4000000922"]);
+        Assert.True(first.StopOne("4000000921"));
+        first.Dispose();
+
+        var again = Queue(requests, [], 200);
+        again.Unpause();
+        await again.WhenIdle();
+        Assert.Equal(["4000000922"], requests.Select(r => r.Id));
+        Assert.Equal(["4000000921"], again.Snapshot().Stopped!);
+
+        Assert.True(again.ResumeOne("4000000921"));
+        await again.WhenIdle();
+        Assert.Equal((0, 2L), (again.Pending, Jobs()));
+    }
+
+    [Fact]
+    public void Bulk_removal_takes_only_the_marked_situations()
+    {
+        var queue = Queue([], [], 200);
+        queue.Pause();
+        queue.Enqueue(["4000000931", "4000000932", "4000000933"]);
+        queue.StopOne("4000000932");
+        Assert.Equal((2, 1), (queue.CancelCounts()["queued"], queue.CancelCounts()["stopped"]));
+
+        Assert.Equal(2, queue.Remove(["queued"]));
+        Assert.Equal(["4000000932"], queue.Snapshot().Pending);
+        Assert.Equal(1, queue.Remove(LinkedInQueue.CancelOptions.Select(o => o.Key).ToArray()));
+        Assert.Equal(0, queue.Pending);
     }
 
     [Fact]
@@ -161,7 +242,7 @@ public class LinkedInQueueTests : IDisposable
     private LinkedInQueue Blocked(Func<bool> open, TaskCompletionSource waiting)
     {
         var queue = new LinkedInQueue(_db.Db, null, _file,
-            fetch: (_, _) => Task.FromResult(open() ? (200, Guest) : (429, "")),
+            fetch: (url, _) => Task.FromResult(open() ? (200, Guest(url)) : (429, "")),
             delay: (span, ct) =>
             {
                 if (span.TotalSeconds < 60) return Task.CompletedTask;

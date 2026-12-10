@@ -1,0 +1,255 @@
+using System.Text.RegularExpressions;
+
+namespace Odradek.Core.Apply;
+
+/// <summary>
+/// Campos em que um valor errado é uma declaração falsa em nome do candidato: nunca vêm de um fato nem do que o site já trouxe
+/// preenchido (o LinkedIn repete respostas antigas). Pretensão salarial só com a resposta do usuário para aquela vaga; anos de
+/// experiência são respondidos de novo (resposta salva, Assistente ou usuário).
+/// </summary>
+public static partial class SensitiveFields
+{
+    [GeneratedRegex(@"\b(pretens[ãa]o|sal[áa]ri\w*|remunera[çc][ãa]o|valor[- ]hora|salary|salaries|compensation|(expected|desired) (pay|rate|ctc)|pay expectations?|hourly rate|rate expectations?)\b",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex SalaryLabel();
+
+    // "A qual tipo de contrato essa remuneração se refere?" pergunta o contrato, não o valor.
+    [GeneratedRegex(@"\b(tipo de contrat\w+|contract type|type of contract)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex ContractQuestion();
+
+    [GeneratedRegex(@"\b(quantos anos|anos de experi[êe]ncia|how many years|years of( \S+){0,3} experience)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex YearsLabel();
+
+    // "Quantos anos você tem?" é idade, não experiência.
+    [GeneratedRegex(@"\bde idade\b|\bhow old\b|quantos anos (voc[êe] )?tem\W*$", RegexOptions.IgnoreCase)]
+    private static partial Regex AgeLabel();
+
+    // Perguntas pessoais de cadastro de diversidade: a resposta é declaração do próprio candidato, então só ele a dá (uma vez, e fica salva).
+    // Só o começo do rótulo conta: alguns sites colam as opções nele ("Qual o seu gênero? Opcional Selecione... Cisgênero ...").
+    [GeneratedRegex(@"orienta[çc][ãa]o sexual|sexual orientation", RegexOptions.IgnoreCase)]
+    private static partial Regex OrientationLabel();
+
+    [GeneratedRegex(@"\b(sexo|sex)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex SexLabel();
+
+    [GeneratedRegex(@"\b(g[êe]nero|gender)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex GenderLabel();
+
+    // "Gênero textual" e "gender pay gap" não perguntam quem o candidato é.
+    [GeneratedRegex(@"g[êe]nero textual|gender (pay|gap)", RegexOptions.IgnoreCase)]
+    private static partial Regex NotGenderLabel();
+
+    [GeneratedRegex(@"\b(ra[çc]a|cor/ra[çc]a|etnia|ethnic\w*|race)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex RaceLabel();
+
+    [GeneratedRegex(@"\b(religi[ãa]o|religion|religious)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex ReligionLabel();
+
+    [GeneratedRegex(@"\b(defici[êe]ncia|disabilit\w+|pcd)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex DisabilityLabel();
+
+    // Como uma declaração (do perfil, "male", ou já dada pelo usuário, "Homem Cisgênero ...") aparece nas listas dos sites, do mais
+    // específico ao mais geral. "male" sozinho não diz cis nem trans: numa lista com os dois, não há opção única e a pergunta é do usuário.
+    private static readonly (string[] Keys, string[] Aliases)[] Declarations =
+    [
+        (["homem cisgenero", "homem cis", "cisgender man", "cis man"], ["homem cisgenero", "homem cis", "cisgender man", "cis man", "masculino", "male", "man", "homem"]),
+        (["mulher cisgenero", "mulher cis", "cisgender woman", "cis woman"], ["mulher cisgenero", "mulher cis", "cisgender woman", "cis woman", "feminino", "female", "woman", "mulher"]),
+        (["homem transgenero", "homem trans", "transgender man", "trans man"], ["homem transgenero", "homem trans", "transgender man", "trans man"]),
+        (["mulher transgenero", "mulher trans", "transgender woman", "trans woman"], ["mulher transgenero", "mulher trans", "transgender woman", "trans woman"]),
+        (["nao binario", "nao binarie", "non binary", "nonbinary"], ["nao binario", "nao binarie", "non binary", "nonbinary"]),
+        (["male", "masculino", "homem", "man"], ["masculino", "male", "homem", "man"]),
+        (["female", "feminino", "mulher", "woman"], ["feminino", "female", "mulher", "woman"]),
+        (["white", "branca", "branco"], ["branca", "branco", "white"]),
+        (["black", "preta", "preto", "negra", "negro"], ["preta", "preto", "negra", "negro", "black"]),
+        (["brown", "parda", "pardo", "mixed"], ["parda", "pardo", "brown", "mixed"]),
+        (["asian", "amarela", "amarelo", "asiatica", "asiatico"], ["amarela", "amarelo", "asian", "asiatica", "asiatico"]),
+        (["indigenous", "indigena"], ["indigena", "indigenous"]),
+        (["yes", "sim", "true"], ["sim", "yes"]),
+        (["no", "nao", "false"], ["nao", "no"]),
+    ];
+
+    private static bool StartsWithWords(string text, string start) => text == start || text.StartsWith(start + " ", StringComparison.Ordinal);
+
+    /// <summary>
+    /// A única opção da lista que corresponde à declaração, ou <c>null</c>. Nunca chuta: com duas opções possíveis (homem cis e homem trans
+    /// para "male"), ou nenhuma, a pergunta vai para o usuário. "Prefiro não responder" nunca é escolhido por aqui.
+    /// </summary>
+    public static string? DeclaredOption(IReadOnlyList<string> options, string declared)
+    {
+        var value = ActionValidator.Fold(declared);
+        if (value.Length == 0 || options.Count == 0) return null;
+        if (options.FirstOrDefault(o => ActionValidator.Fold(o) == value) is { } exact) return exact;
+        var folded = options.Select(o => (Option: o, Fold: ActionValidator.Fold(o))).ToList();
+        foreach (var (keys, aliases) in Declarations)
+        {
+            if (!keys.Any(k => StartsWithWords(value, k))) continue;
+            foreach (var alias in aliases)
+            {
+                var hits = folded.Where(o => StartsWithWords(o.Fold, alias)).Select(o => o.Option).Distinct().ToList();
+                if (hits.Count == 1) return hits[0];
+                if (hits.Count > 1) return null; // ambíguo: o usuário escolhe
+            }
+            return null;
+        }
+        // Declaração já com o texto do site (resposta salva do usuário): a opção que começa por ela.
+        var same = folded.Where(o => StartsWithWords(o.Fold, value) || StartsWithWords(value, o.Fold)).Select(o => o.Option).Distinct().ToList();
+        return same.Count == 1 ? same[0] : null;
+    }
+
+    /// <summary>O campo do perfil com a declaração de cada categoria pessoal.</summary>
+    public static string? ProfileFact(string category) => category switch
+    {
+        "gender" or "sex" => "cfg:candidate_gender",
+        "race" => "cfg:candidate_race",
+        "disability" => "cfg:candidate_pcd",
+        _ => null,
+    };
+
+    /// <summary><c>sexual_orientation</c>, <c>sex</c>, <c>gender</c>, <c>race</c>, <c>religion</c>, <c>disability</c> ou <c>null</c>: a pergunta pessoal que o rótulo faz.</summary>
+    public static string? PersonalCategory(string label)
+    {
+        var head = Text.Take(label, 140);
+        if (OrientationLabel().IsMatch(head)) return "sexual_orientation";
+        if (SexLabel().IsMatch(head)) return "sex";
+        if (GenderLabel().IsMatch(head) && !NotGenderLabel().IsMatch(head)) return "gender";
+        if (RaceLabel().IsMatch(head)) return "race";
+        if (ReligionLabel().IsMatch(head)) return "religion";
+        if (DisabilityLabel().IsMatch(head)) return "disability";
+        return null;
+    }
+
+    // Perguntas incomuns de uma vaga só: número de RG e nome dos pais (documentos e filiação) e o salário e os benefícios que o candidato tem hoje.
+    // Para essas, "salvar para as próximas vagas" começa desmarcado (o usuário pode marcar).
+    [GeneratedRegex(@"\b(rg|registro geral|filia[çc][ãa]o)\b|n[úu]mero (do|de) (rg|documento|identidade)|nome (completo )?(d[ao]|de) (m[ãa]e|pai)|\b(m[ãa]e|pai) e (pai|m[ãa]e)\b|(mother|father)'?s (full )?name",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex IdentityLabel();
+
+    [GeneratedRegex(@"(sal[áa]rio|remunera[çc][ãa]o|salary|compensation|pay)\s+(atual|actual|current)\b|\bcurrent\s+(salary|compensation|pay|ctc)\b|\be\s+benef[íi]cios\b|\bbenef[íi]cios\s*\(",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex CurrentPayLabel();
+
+    // Benefícios que o candidato tem hoje ou teve no último emprego, ou o pacote que espera: fato dele, que nenhum contexto traz.
+    [GeneratedRegex(@"pacote de benef[íi]cios|benefits package|\bbenef[íi]cios\b.{0,40}\b(atua(l|is)|[úu]ltimos?|anterior(es)?|recebe|possui|espera|deseja)\b|\b(current|previous|last|expected|desired) benefits\b|\bbenefits\b.{0,40}\b(current|previous|last|receive|expect)\w*",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex BenefitsLabel();
+
+    /// <summary>Salário ou benefícios que o candidato tem/teve ou espera: só ele responde (como a pretensão salarial).</summary>
+    public static bool IsOwnCompensation(string label)
+    {
+        var head = Text.Take(label, 600);
+        return BenefitsLabel().IsMatch(head) || CurrentPayLabel().IsMatch(head);
+    }
+
+    // Disponibilidade e modelo de trabalho (remoto, presencial, híbrido, início, viagem, mudança): decisão do candidato, nunca do Assistente.
+    [GeneratedRegex(@"\bdisponibilidade\b|\bdispon[íi]vel\b|\bavailab(le|ility)\b|modelo (de trabalho|remoto|h[íi]brido|presencial)|regime (de trabalho|remoto|h[íi]brido|presencial)|\bwork (model|arrangement|setup|location preference)\b|trabalhar (de forma |em regime |no modelo |de modo )?(remot|presencial|h[íi]brid)|\b(remote|hybrid|on-?site|in-office)\b.{0,30}\b(work|working|position|role|basis)\b|willing to (relocate|travel|work (remotely|on-?site|in))|\b(relocat\w+|mudan[çc]a de (cidade|estado)|viagens?|travel)\b|(quando|when) (voc[êe] )?(pode|poderia|can|could) (come[çc]ar|iniciar|start)|\bstart date\b|data de in[íi]cio",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex AvailabilityLabel();
+
+    [GeneratedRegex(@"^(remot[oa]|presencial|h[íi]brid[oa]|remote|hybrid|on-?site|home ?office)$", RegexOptions.IgnoreCase)]
+    private static partial Regex WorkModelOption();
+
+    /// <summary>Pergunta de disponibilidade ou modelo de trabalho (pelo rótulo, ou por opções do tipo Remota/Presencial/Híbrida): só o usuário responde.</summary>
+    public static bool IsAvailability(PageElement element) =>
+        AvailabilityLabel().IsMatch(Text.Take(element.Label, 400))
+        || element.OptionList.Count(o => WorkModelOption().IsMatch(o.Trim())) >= 2
+        || element.Kind == "checkbox" && element.Label.Split('—').Last().Trim() is var option && WorkModelOption().IsMatch(option);
+
+    // Parentes na empresa e indicação por funcionário: fato da vida do candidato que nenhum contexto traz; o Assistente inventava "não tenho".
+    [GeneratedRegex(@"\b(parentes?|familiares?|c[ôo]njuge|relatives?|family members?)\b|indicad[oa] por|foi indicad[oa]|referred by|referral from|conhece algu[ée]m (que trabalha|na empresa|aqui)|know (anyone|someone) (who works|at|here)",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex PersonalTiesLabel();
+
+    /// <summary>Parentes ou conhecidos na empresa, indicação: só o usuário responde.</summary>
+    public static bool IsPersonalTies(string label) => PersonalTiesLabel().IsMatch(Text.Take(label, 400));
+
+    // "Como soube da vaga?": a resposta é o site de onde a vaga veio, que o app sabe; o Assistente chutava.
+    [GeneratedRegex(@"como (voc[êe] )?(soube|ficou sabendo|conheceu|chegou|encontrou)|onde (voc[êe] )?(viu|soube|encontrou)|how did you (hear|find|learn|come across)|where did you (hear|find|see)|(fonte|origem) da (vaga|candidatura)|\breferral source\b|\bsource of (application|referral)\b",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex HeardFromLabel();
+
+    public static bool IsHeardFrom(string label) => HeardFromLabel().IsMatch(Text.Take(label, 300));
+
+    private static readonly (string Host, string Name)[] Sources =
+    [
+        ("indeed.", "Indeed"), ("linkedin.", "LinkedIn"), ("glassdoor.", "Glassdoor"), ("catho.", "Catho"), ("infojobs.", "InfoJobs"),
+        ("vagas.com", "Vagas.com"), ("programathor.", "ProgramaThor"), ("remotar.", "Remotar"), ("trampos.", "Trampos"),
+    ];
+
+    /// <summary>O nome do site de vagas de onde a candidatura partiu (pelo endereço da vaga), ou vazio se não for um site conhecido.</summary>
+    public static string SourceName(string url)
+    {
+        var host = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host.ToLowerInvariant() : "";
+        return Sources.FirstOrDefault(s => host.Contains(s.Host, StringComparison.Ordinal)).Name ?? "";
+    }
+
+    /// <summary>A pergunta é incomum e de uma vaga só: a resposta não é salva por padrão.</summary>
+    public static bool IsOneOff(string label)
+    {
+        var head = Text.Take(label, 600);
+        return IdentityLabel().IsMatch(head) || CurrentPayLabel().IsMatch(head);
+    }
+
+    private static bool Fillable(PageElement element) => element.Kind is "text" or "textarea" or "select" or "radio" or "combobox";
+
+    public static bool IsSalaryQuestion(string label) => SalaryLabel().IsMatch(label) && !ContractQuestion().IsMatch(label);
+    public static bool IsSalary(PageElement element) => Fillable(element) && IsSalaryQuestion(element.Label);
+    public static bool IsYears(PageElement element) => Fillable(element) && YearsLabel().IsMatch(element.Label) && !AgeLabel().IsMatch(element.Label);
+    public static bool NeedsOwnAnswer(PageElement element) => IsSalary(element) || IsYears(element);
+
+    private static readonly (string Name, Regex Pattern)[] Levels =
+    [
+        ("Estágio", Word(@"est[áa]gio|estagi[áa]ri[oa]|intern(ship)?")),
+        ("Trainee", Word("trainee")),
+        ("Júnior", Word(@"j[úu]nior|jr")),
+        ("Pleno", Word(@"pleno|mid[- ]level|mid[- ]senior")),
+        ("Sênior", Word(@"s[êe]nior|sr")),
+        ("Especialista", Word(@"especialista|specialist|staff|principal")),
+        ("Liderança", Word(@"tech lead|team lead|l[íi]der|lead")),
+    ];
+
+    private static readonly (string Name, Regex Pattern)[] Contracts =
+    [
+        ("CLT", Word("clt")),
+        ("PJ", Word(@"pj|pessoa jur[íi]dica")),
+        ("Estágio", Word(@"est[áa]gio|internship")),
+        ("Freelance/contractor", Word(@"freelancer?|contractor")),
+        ("Cooperado", Word("cooperad[oa]")),
+    ];
+
+    private static readonly (string Name, Regex Pattern)[] Currencies =
+    [
+        ("BRL (R$)", new Regex(@"R\$|\bBRL\b|\breais\b", RegexOptions.IgnoreCase)),
+        ("USD (US$)", new Regex(@"US\$|\bUSD\b|\bd[óo]lar(es)?\b|\bdollars?\b|(?<![RAC])\$\s?\d", RegexOptions.IgnoreCase)),
+        ("EUR (€)", new Regex(@"€|\bEUR\b|\beuros?\b", RegexOptions.IgnoreCase)),
+        ("GBP (£)", new Regex(@"£|\bGBP\b", RegexOptions.IgnoreCase)),
+        ("CAD", new Regex(@"\bCAD\b|C\$", RegexOptions.IgnoreCase)),
+    ];
+
+    private static Regex Word(string pattern) => new($@"(?<![\p{{L}}\p{{N}}])(?:{pattern})(?![\p{{L}}\p{{N}}])", RegexOptions.IgnoreCase);
+
+    private static string Found((string Name, Regex Pattern)[] table, params string[] texts)
+    {
+        // O primeiro texto que disser alguma coisa vale: o campo antes do título, o título antes da descrição.
+        foreach (var text in texts)
+        {
+            var names = table.Where(entry => entry.Pattern.IsMatch(text)).Select(entry => entry.Name).ToList();
+            if (names.Count > 0) return string.Join(" ou ", names);
+        }
+        return "";
+    }
+
+    // Na descrição, o nível só conta colado no cargo: "você vai aprender com os seniores" não diz o nível da vaga.
+    [GeneratedRegex(@"(?:desenvolvedora?|developer|engenheir[oa]|engineer|analista|vaga|n[íi]vel|level|senioridade|perfil)\s*(?:\([ao]\))?\s*[:\-–]?\s*(est[áa]gio|trainee|j[úu]nior|jr\b|pleno|mid[- ]level|mid[- ]senior|s[êe]nior|sr\b|especialista)",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex LevelInDescription();
+
+    /// <summary>O que o usuário precisa para dizer o valor: de qual vaga, senioridade, tipo de contratação e moeda.</summary>
+    public static string SalaryContext(ApplyJob job, string label)
+    {
+        var level = Found(Levels, label, job.Title, string.Join(' ', LevelInDescription().Matches(job.Description).Select(m => m.Groups[1].Value)));
+        var contract = Found(Contracts, label, job.Title, job.Description);
+        var currency = Found(Currencies, label, job.Title, job.Description);
+        static string Or(string value) => value.Length > 0 ? value : "não informada na vaga";
+        return $"Vaga #{job.JobId}: {Text.Take(job.Title, 120)} — {Text.Take(job.Company, 80)} · senioridade: {Or(level)} · contratação: {(contract.Length > 0 ? contract : "não informada na vaga")} · moeda: {Or(currency)}";
+    }
+}

@@ -11,7 +11,48 @@ namespace Odradek.Core.Api;
 /// <summary>Rotas que a extensão do navegador chama com o token de pareamento (<c>web/extension_token.py:EXTENSION_PATHS</c>).</summary>
 public sealed class ExtensionApi(Database db, Func<Assistant> assistant, Func<HttpClient>? http = null, LinkedInQueue? queue = null, IndeedQueue? indeedQueue = null)
 {
-    public static readonly IReadOnlyList<string> Paths = ["/api/assistant", "/api/autofill-resume", "/api/linkedin-import", "/api/indeed-import"];
+    public static readonly IReadOnlyList<string> Paths =
+    [
+        "/api/assistant", "/api/autofill-resume", "/api/linkedin-import", "/api/indeed-import",
+        "/api/auto-apply/cookie-requests", "/api/auto-apply/cookies", "/api/autofill-profile",
+    ];
+
+    public const int MaxProfileChars = 200_000;
+
+    /// <summary>Domínios cujos cookies a candidatura automática pediu (a extensão consulta a cada 30 s).</summary>
+    public static ApiResult CookieRequests() =>
+        ApiResult.Ok(new JsonObject { ["domains"] = new JsonArray(Apply.ApplyRuntime.PendingDomains().Select(d => (JsonNode?)d).ToArray()) });
+
+    /// <summary>
+    /// Cookies de um domínio pedido, lidos pela extensão no navegador do usuário (<c>{"domain", "cookies": [chrome.cookies.Cookie]}</c>).
+    /// Domínio que não foi pedido é recusado; nada é gravado em disco nem no log (fica só no perfil do navegador da candidatura).
+    /// </summary>
+    public static ApiResult DeliverCookies(JsonObject body)
+    {
+        var domain = Text.PyStr(body["domain"]).Trim().ToLowerInvariant();
+        if (domain.Length == 0 || body["cookies"] is not JsonArray list) return ApiResult.Error("Corpo inválido");
+        var cookies = list.OfType<JsonObject>().Take(400).Select(c => new Apply.BrowserCookie(
+            Text.PyStr(c["name"]), Text.PyStrRaw(c["value"] ?? JsonValue.Create("")), Text.PyStr(c["domain"]), Text.PyStr(c["path"]) is { Length: > 0 } p ? p : "/",
+            c["expirationDate"] is JsonValue e && e.TryGetValue<double>(out var exp) ? exp : null,
+            c["secure"] is JsonValue s && s.TryGetValue<bool>(out var secure) && secure,
+            c["httpOnly"] is JsonValue h && h.TryGetValue<bool>(out var httpOnly) && httpOnly,
+            Text.PyStr(c["sameSite"]))).Where(c => c.Name.Length > 0).ToList();
+        var accepted = Apply.ApplyRuntime.Deliver(domain, cookies);
+        return ApiResult.Ok(new JsonObject { ["ok"] = accepted, ["requested"] = accepted });
+    }
+
+    /// <summary>Perfil da extensão (<c>{profile, educations, fields, whitelist, phoneFormats}</c>) para a candidatura automática usar o mesmo preenchimento.</summary>
+    public ApiResult SaveProfile(JsonObject body)
+    {
+        var saved = new JsonObject();
+        foreach (var key in new[] { "profile", "educations", "fields", "whitelist", "phoneFormats" })
+            if (body[key] is { } node) saved[key] = node.DeepClone();
+        if (saved["profile"] is not JsonObject) return ApiResult.Error("Perfil ausente");
+        var json = saved.ToJsonString();
+        if (json.Length > MaxProfileChars) return ApiResult.Error("Perfil grande demais");
+        new SettingsStore(db).Set(Apply.ApplyProfile.SettingKey, json);
+        return ApiResult.Ok(new JsonObject { ["ok"] = true });
+    }
 
     /// <summary>Vagas do Indeed lidas pela extensão na aba do usuário (já com descrição). Ver <see cref="IndeedImport.Handle"/>.</summary>
     public ApiResult ImportIndeed(JsonObject body) => IndeedImport.Handle(db, body, indeedQueue);

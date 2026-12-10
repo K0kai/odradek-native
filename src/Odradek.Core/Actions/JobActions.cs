@@ -30,7 +30,7 @@ public sealed record BulkIgnoreCriteria(string JobId, string Country, string Fou
             c.PostedFrom.Length > 0 && c.PostedTo.Length > 0 && string.CompareOrdinal(c.PostedFrom, c.PostedTo) > 0)
             throw new ActionException("A data inicial deve ser anterior à final.");
         foreach (var match in new[] { c.MatchMin, c.MatchMax })
-            if (match.Length > 0 && !Validate.InRange(match, 0, 100)) throw new ActionException("O match deve estar entre 0 e 100.");
+            if (match.Length > 0 && !Validate.InRange(match, 0, 100)) throw new ActionException("A nota deve estar entre 0 e 100.");
         if (c.MatchMin.Length > 0 && c.MatchMax.Length > 0 && int.Parse(c.MatchMin) > int.Parse(c.MatchMax))
             throw new ActionException("O match mínimo deve ser menor ou igual ao máximo.");
         var any = new[] { c.JobId, c.Country, c.FoundFrom, c.FoundTo, c.PostedFrom, c.PostedTo, c.MatchMin, c.MatchMax }.Any(v => v.Length > 0);

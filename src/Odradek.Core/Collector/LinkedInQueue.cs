@@ -13,7 +13,8 @@ public sealed record LinkedInProcessed(ImportOutcome Outcome, DateTime Processed
 
 /// <summary>Foto da fila para a tela. <see cref="Pending"/> está na ordem de leitura e inclui o lote em leitura (<see cref="CurrentBatch"/>).</summary>
 public sealed record LinkedInQueueSnapshot(IReadOnlyList<string> Pending, IReadOnlyList<string> CurrentBatch, IReadOnlyList<LinkedInProcessed> History,
-    bool Running, int WaitingSeconds, LinkedInWait Wait, int Inserted, int Duplicates, int Dropped, int Failed);
+    bool Running, int WaitingSeconds, LinkedInWait Wait, int Inserted, int Duplicates, int Dropped, int Failed, bool Paused = false,
+    IReadOnlyList<string>? Released = null, IReadOnlyList<string>? Stopped = null);
 
 /// <summary>
 /// Fila em segundo plano das vagas do LinkedIn que a extensão encontrou: ela só manda as ids e termina na hora; o Odradek lê a página pública de cada
@@ -36,11 +37,15 @@ public sealed class LinkedInQueue : IDisposable
     private readonly object _gate = new();
     private readonly List<string> _ids = [];
     private readonly List<string> _batch = []; // lote em leitura (continua em _ids até cada vaga ter um desfecho)
+    private readonly HashSet<string> _released = new(StringComparer.Ordinal); // retomadas uma a uma com a fila parada
+    private readonly HashSet<string> _stopped = new(StringComparer.Ordinal); // paradas uma a uma (vão para o arquivo, como a fila)
     private readonly List<LinkedInProcessed> _history = []; // mais recentes primeiro; só na memória
     private CancellationTokenSource? _wake; // interrompe só a espera atual, sem parar a fila
     private LinkedInWait _wait;
     private readonly CancellationTokenSource _stop = new();
     private Task _worker = Task.CompletedTask;
+    private CancellationTokenSource? _work; // cancela só o trabalho atual ("Parar tudo"), não a fila
+    private bool _paused;
     private bool _running;
     private int _inserted, _duplicates, _dropped, _failed, _strikes;
     private DateTime? _waitingUntil;
@@ -57,16 +62,74 @@ public sealed class LinkedInQueue : IDisposable
         _delay = delay ?? ((span, ct) => Task.Delay(span, ct));
         _pace = pace ?? (() => TimeSpan.FromMilliseconds(Random.Shared.Next(5000, 8001)));
         _ids.AddRange(Load(_file));
+        _stopped.UnionWith(Load(_file, "held").Where(_ids.Contains));
+        _paused = QueuePause.IsPaused(db, QueuePause.LinkedIn);
+    }
+
+    /// <summary>"Parar tudo": interrompe a leitura agora. As vagas ficam na fila, e as novas que chegarem esperam.</summary>
+    public void Pause()
+    {
+        QueuePause.Set(_db, QueuePause.LinkedIn, true);
+        lock (_gate)
+        {
+            _paused = true;
+            _released.Clear();
+            _strikes = 0;
+            _ = _work?.CancelAsync();
+        }
+        Changed();
+    }
+
+    public void Unpause()
+    {
+        QueuePause.Set(_db, QueuePause.LinkedIn, false);
+        lock (_gate) { _paused = false; _released.Clear(); }
+        Resume();
+        Changed();
+    }
+
+    /// <summary>O que pode ser lido agora: nem parada uma a uma, nem (com a fila parada) sem ter sido retomada. Só dentro do lock.</summary>
+    private IEnumerable<string> Eligible() => _ids.Where(id => !_stopped.Contains(id) && (!_paused || _released.Contains(id)));
+
+    /// <summary>"Parar esta": ela fica na fila sem ser lida; as outras seguem.</summary>
+    public bool StopOne(string id)
+    {
+        lock (_gate)
+        {
+            if (!_ids.Contains(id)) return false;
+            _stopped.Add(id);
+            _released.Remove(id);
+            Save();
+            if (_batch.Contains(id)) _ = _work?.CancelAsync(); // o trabalho recomeça sem ela
+        }
+        Changed();
+        return true;
+    }
+
+    /// <summary>"Retomar esta": volta a ser lida; com a fila parada, só ela.</summary>
+    public bool ResumeOne(string id)
+    {
+        lock (_gate)
+        {
+            if (!_ids.Contains(id)) return false;
+            var wasStopped = _stopped.Remove(id);
+            if (_paused) _released.Add(id);
+            else if (!wasStopped) return false;
+            Save();
+        }
+        Resume();
+        Changed();
+        return true;
     }
 
     /// <summary>Há ids guardadas de uma execução anterior? (Sem montar nada: serve para decidir se vale retomar ao abrir o app.)</summary>
     public static bool HasSavedWork(string? file = null) => Load(file ?? DefaultFile).Count > 0;
 
-    private static List<string> Load(string file)
+    private static List<string> Load(string file, string key = "ids")
     {
         try
         {
-            if (!File.Exists(file) || JsonNode.Parse(File.ReadAllText(file)) is not JsonObject root || root["ids"] is not JsonArray ids) return [];
+            if (!File.Exists(file) || JsonNode.Parse(File.ReadAllText(file)) is not JsonObject root || root[key] is not JsonArray ids) return [];
             return ids.Select(node => Text.PyStr(node).Trim()).Where(LinkedInImport.IsValidId).Distinct(StringComparer.Ordinal).ToList();
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { return []; }
@@ -78,7 +141,8 @@ public sealed class LinkedInQueue : IDisposable
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
             var temp = _file + ".tmp";
-            File.WriteAllText(temp, new JsonObject { ["ids"] = new JsonArray(_ids.Select(id => (JsonNode)JsonValue.Create(id)!).ToArray()) }.ToJsonString());
+            static JsonArray Array(IEnumerable<string> ids) => new(ids.Select(id => (JsonNode)JsonValue.Create(id)!).ToArray());
+            File.WriteAllText(temp, new JsonObject { ["ids"] = Array(_ids), ["held"] = Array(_stopped) }.ToJsonString());
             File.Move(temp, _file, true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* a fila continua na memória; só não sobrevive ao fechar */ }
@@ -114,7 +178,7 @@ public sealed class LinkedInQueue : IDisposable
         lock (_gate)
         {
             var wait = _waitingUntil is { } until ? Math.Max(0, (int)Math.Ceiling((until - DateTime.UtcNow).TotalSeconds)) : 0;
-            return new LinkedInQueueSnapshot([.. _ids], [.. _batch], [.. _history], _running, wait, _wait, _inserted, _duplicates, _dropped, _failed);
+            return new LinkedInQueueSnapshot([.. _ids], [.. _batch], [.. _history], _running, wait, _wait, _inserted, _duplicates, _dropped, _failed, _paused, [.. _released], [.. _stopped]);
         }
     }
 
@@ -124,7 +188,7 @@ public sealed class LinkedInQueue : IDisposable
         return new JsonObject
         {
             ["ok"] = true, ["pending"] = now.Pending.Count, ["running"] = now.Running, ["waitingSeconds"] = now.WaitingSeconds,
-            ["inserted"] = now.Inserted, ["duplicates"] = now.Duplicates, ["dropped"] = now.Dropped, ["failed"] = now.Failed,
+            ["inserted"] = now.Inserted, ["duplicates"] = now.Duplicates, ["dropped"] = now.Dropped, ["failed"] = now.Failed, ["paused"] = now.Paused,
         };
     }
 
@@ -135,9 +199,42 @@ public sealed class LinkedInQueue : IDisposable
         lock (_gate)
         {
             removed = _ids.RemoveAll(id => !_batch.Contains(id));
+            _released.IntersectWith(_ids);
+            _stopped.IntersectWith(_ids);
             if (removed == 0) return 0;
             Save();
             if (_ids.Count == 0) { _strikes = 0; _ = _wake?.CancelAsync(); } // não há mais o que esperar
+        }
+        Changed();
+        return removed;
+    }
+
+    /// <summary>As situações do "Cancelar em lote" desta fila.</summary>
+    public static readonly (string Key, string Label)[] CancelOptions = [("queued", "Na fila"), ("stopped", "Paradas por você"), ("reading", "Lendo agora")];
+
+    private string CancelKey(string id) => _batch.Contains(id) ? "reading" : _stopped.Contains(id) ? "stopped" : "queued";
+
+    public Dictionary<string, int> CancelCounts()
+    {
+        lock (_gate) return _ids.GroupBy(CancelKey).ToDictionary(g => g.Key, g => g.Count());
+    }
+
+    /// <summary>Tira da fila as vagas nessas situações, inclusive as em leitura (o trabalho recomeça sem elas). Devolve quantas saíram.</summary>
+    public int Remove(IReadOnlyCollection<string> situations)
+    {
+        int removed;
+        lock (_gate)
+        {
+            var targets = _ids.Where(id => situations.Contains(CancelKey(id))).ToHashSet(StringComparer.Ordinal);
+            if (targets.Count == 0) return 0;
+            var reading = targets.Overlaps(_batch);
+            removed = _ids.RemoveAll(targets.Contains);
+            _batch.RemoveAll(targets.Contains);
+            _stopped.ExceptWith(targets);
+            _released.ExceptWith(targets);
+            Save();
+            if (reading) _ = _work?.CancelAsync();
+            else if (_ids.Count == 0) { _strikes = 0; _ = _wake?.CancelAsync(); } // não há mais o que esperar
         }
         Changed();
         return removed;
@@ -167,6 +264,8 @@ public sealed class LinkedInQueue : IDisposable
         {
             _ids.Remove(outcome.Id);
             _batch.Remove(outcome.Id);
+            _released.Remove(outcome.Id);
+            _stopped.Remove(outcome.Id);
             switch (outcome.Kind)
             {
                 case ImportResult.Inserted: _inserted++; break;
@@ -189,15 +288,17 @@ public sealed class LinkedInQueue : IDisposable
     {
         lock (_gate)
         {
-            if (_running || _ids.Count == 0 || _stop.IsCancellationRequested) return;
+            if (_running || !Eligible().Any() || _stop.IsCancellationRequested) return;
             _running = true;
-            _worker = Task.Run(WorkAsync);
+            var work = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            _work = work;
+            _worker = Task.Run(() => WorkAsync(work));
         }
     }
 
-    private async Task WorkAsync()
+    private async Task WorkAsync(CancellationTokenSource work)
     {
-        var ct = _stop.Token;
+        var ct = work.Token;
         var released = false; // já marcou "parado": depois disso outro trabalho pode ter começado, e o finally não pode mexer no estado dele
         try
         {
@@ -206,12 +307,9 @@ public sealed class LinkedInQueue : IDisposable
                 List<string> batch = [];
                 lock (_gate)
                 {
-                    if (_ids.Count == 0) { _running = false; released = true; }
-                    else
-                    {
-                        batch = _ids.Take(BatchSize).ToList();
-                        _batch.AddRange(batch);
-                    }
+                    batch = Eligible().Take(BatchSize).ToList();
+                    if (batch.Count == 0) { _running = false; released = true; }
+                    else _batch.AddRange(batch);
                 }
                 if (released) return;
                 Changed();
@@ -236,7 +334,9 @@ public sealed class LinkedInQueue : IDisposable
                     continue;
                 }
                 EndBatch(); // o que ficou "pending" (a primeira delas levou o 429) continua na fila
-                if (Pending == 0) _strikes = 0;
+                bool done;
+                lock (_gate) done = !Eligible().Any(); // nada mais a ler: sem espera
+                if (done) _strikes = 0;
                 else if (summary.Pending > 0) await Backoff(LinkedInWait.RateLimit, ct).ConfigureAwait(false);
                 else
                 {
@@ -245,11 +345,15 @@ public sealed class LinkedInQueue : IDisposable
                 }
             }
         }
-        catch (OperationCanceledException) { /* app fechando */ }
+        catch (OperationCanceledException) { /* app fechando ou fila parada */ }
         finally
         {
+            var interrupted = work.IsCancellationRequested;
             if (!released) lock (_gate) { _running = false; _waitingUntil = null; _batch.Clear(); }
+            lock (_gate) if (ReferenceEquals(_work, work)) _work = null;
+            work.Dispose();
             Changed();
+            if (interrupted) Resume(); // "Retomar" clicado antes de este trabalho terminar de parar
         }
     }
 

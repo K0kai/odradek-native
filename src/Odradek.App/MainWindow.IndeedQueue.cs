@@ -14,12 +14,19 @@ public partial class MainWindow
     private bool _updatingIndeed;
     private DispatcherTimer? _indeedTimer; // para perceber que a extensão parou de dar notícia
 
-    private bool OnIndeedTab => _page == Page.Queue && QueueTabs.SelectedIndex == IndeedTabIndex;
+    private bool OnIndeedTab => _page == Page.Activity && QueueTabs.SelectedIndex == IndeedTabIndex;
 
     private void WireIndeedTab()
     {
         IndeedList.ItemsSource = _indeedRows;
         IndeedList.SelectionChanged += (_, _) => { if (!_updatingIndeed) ShowIndeedDetail(IndeedList.SelectedItem as LinkedInRow); };
+        IndeedStopButton.Click += (_, _) =>
+        {
+            ResetConfirmations();
+            _ = RunAsync(() => (Program.Indeed?.Stop() ?? 0) is > 0 and var left
+                ? $"A extensão vai parar depois do lote em andamento; {left} vaga(s) ainda sem ler."
+                : "Nenhum envio do Indeed em andamento.");
+        };
         WireConfirm(IndeedClearButton, IndeedClearCancel,
             () => $"{Program.Indeed?.ClearPending() ?? 0} vaga(s) retirada(s) da fila.",
             () => Program.Indeed?.Pending ?? 0, nothing: "Nenhuma vaga aguardando na fila.");
@@ -69,12 +76,14 @@ public partial class MainWindow
 
     private void RenderIndeedState(IndeedQueueSnapshot now)
     {
+        IndeedStopButton.IsEnabled = now.State is IndeedState.Receiving or IndeedState.Stalled;
         var state = now.State switch
         {
             IndeedState.Receiving => "Recebendo da extensão.",
             IndeedState.Stalled => "A extensão parou de dar notícia. Confira se o painel e a aba do Indeed continuam abertos.",
             IndeedState.Done => "Envio concluído.",
-            IndeedState.Blocked => "Parado: o Indeed pediu uma verificação. Resolva na aba e envie de novo pela extensão.",
+            IndeedState.Stopped => "Parado por você. Para continuar, envie de novo pela extensão.",
+            IndeedState.Blocked => "Parado: o Indeed recusou a leitura das vagas (o painel da extensão diz o que ele respondeu: limite de pedidos, verificação ou recusa). Envie de novo pela extensão mais tarde.",
             IndeedState.LeftPage => "Parado: a aba saiu da página do Indeed.",
             IndeedState.Unreadable => "Parado: a extensão não conseguiu ler as páginas das vagas. O Indeed pode ter mudado o site.",
             IndeedState.Failed => "Parado por um erro. A mensagem aparece no painel da extensão.",
