@@ -124,7 +124,7 @@ internal static class Guides
                 new("Copie o token", "No Console, abra Settings › API & Integrations e copie o token pessoal da API.")
                     { Link = ("Abrir API & Integrations", "https://console.apify.com/settings/integrations") },
                 new("Cole no app", "Em Configurações › Contas e chaves › Apify e Adzuna, cole em “Apify token” e clique em “Salvar”. As chaves da Adzuna são opcionais e só valem para a fonte Adzuna."),
-                new("Ligue a fonte", "Em Configurações › Busca › Fontes de vagas, marque “Apify (LinkedIn e Indeed)”. Ela não vem marcada. Essa opção liga todos os actors ativos; para desligar um só, ponha \"enabled\": false nele, em “Actors do Apify (JSON)”."),
+                new("Ligue a fonte", "Em Configurações › Busca › Fontes de vagas, marque “Apify (LinkedIn e Indeed)”. Ela não vem marcada. Essa opção liga todos os actors ativos; para desligar um só, desmarque “Ativo” no cartão dele, em Configurações › Busca › Actors do Apify."),
                 new("Defina o teto de gasto", "“Limite mensal do Apify (USD)” começa em 5. O valor é comparado com o gasto do ciclo da sua conta inteira, não só o do Odradek. Ao chegar nele, o app para de iniciar buscas; com 0, não usa o Apify. A busca que já está rodando pode passar um pouco do teto."),
                 new("O limite de vagas vale só para o Apify", "“Vagas por busca (padrão)” e o limite de vagas por coleta (o parâmetro max_apply da API local) contam apenas as vagas vindas do Apify, a única fonte com cota mensal. As outras fontes não são limitadas, e a triagem avalia todas as vagas novas da coleta."),
                 new("Prepare a busca", "O LinkedIn precisa do filtro principal. Preencha também a cidade em Configurações › Perfil: sem ela, a busca de vagas presenciais e híbridas na sua cidade é pulada.") { Next = Filters },
@@ -168,27 +168,27 @@ internal static class Guides
         },
 
         new(Actors, "Actors do Apify (avançado)",
-            "A lista em Configurações › Busca › Avançado › “Actors do Apify (JSON)” diz quais actors rodam e o que cada um recebe. O padrão já funciona: só mexa para ajustar quantidades, desligar um actor ou adicionar outro.",
+            "Em Configurações › Busca › Actors do Apify, cada actor é um cartão: ligue ou desligue com “Ativo”, mude a ordem, remova ou adicione outro em “Adicionar”. Ao salvar, o app junta todos os cartões em uma só lista, e é ela que a coleta lê. O padrão já funciona: só mexa para ajustar quantidades, desligar um actor ou adicionar outro.",
             [
-                new("Os que vêm prontos", "LinkedIn Jobs (curious_coder~linkedin-jobs-scraper), Indeed (misceres~indeed-scraper) e quatro sites do Brasil pelo viralanalyzer~brazil-jobs-scraper: InfoJobs, Vagas.com, Gupy e APInfo, um actor por site (“sources”), cada um com a sua quantidade. O LinkedIn desse actor fica de fora, porque o actor do LinkedIn já o coleta. Copie o padrão para voltar a ele quando quiser: cole no campo, no lugar do texto atual, e salve.")
-                    { Copy = ("Copiar a lista padrão", ApifyActors.DefaultsJson()) },
-                new("Campos de cada actor", "“id”: dono~nome (dono/nome também vale).\n“label”: o nome que aparece nos Logs.\n“enabled”: false desliga sem apagar.\n“count”: vagas desse actor por coleta, de 1 a 100. Sem ele, vale “Vagas por busca (padrão)”. Cada entrada da lista tem a sua, mesmo repetindo o id.\n“input_mode”: linkedin_search ou custom.\n“input_template”: só no modo custom."),
+                new("Os que vêm prontos", "LinkedIn Jobs (curious_coder~linkedin-jobs-scraper), Indeed (misceres~indeed-scraper) e quatro sites do Brasil pelo viralanalyzer~brazil-jobs-scraper: InfoJobs, Vagas.com, Gupy e APInfo, um actor por site (“sources”), cada um com a sua quantidade. O LinkedIn desse actor fica de fora, porque o actor do LinkedIn já o coleta. Também vêm prontos Greenhouse, Lever e Ashby (actors da Fantastic.jobs), só com vagas remotas. Para voltar ao padrão, remova os cartões e adicione-os de novo pela lista “Adicionar”, ou copie a lista abaixo.")
+                    { Copy = ("Copiar a lista padrão (JSON)", ApifyActors.DefaultsJson()) },
+                new("Campos de cada actor", "“ID do actor”: dono~nome (dono/nome também vale).\n“Nome”: o que aparece nos Logs.\n“Ativo”: desmarcado, o actor fica guardado e a coleta o pula, sem gastar créditos.\n“Vagas”: vagas desse actor por coleta, de 1 a 100. Vazio usa “Vagas por busca (padrão)”. Cada cartão tem a sua, mesmo repetindo o id.\n“Modo”: busca do LinkedIn ou personalizado.\n“Entrada do actor”: o modelo JSON, só no modo personalizado."),
                 new("Modo linkedin_search", "O app monta os endereços de busca a partir dos filtros e os envia em “urls”. Use só com actors que aceitam endereços de busca do LinkedIn nesse formato."),
                 new("Modo custom", "Você escreve a entrada do actor em “input_template”, e o app troca os marcadores abaixo:\n{{keyword}} e {{location}}: o cargo e o local da execução.\n{{country_code}}: o país em duas letras (BR, US…).\n{{city}} e {{work_modality}}: para actors com cidade e modelo de trabalho em campos separados. Local remote dá cidade vazia e \"remote\"; outro local é a cidade, com \"all\". O país inteiro só é buscado quando não há local remoto nem cidade, porque conteria as outras buscas.\n{{count_number}}: a quantidade como número; precisa ser o valor inteiro do campo.\n{{count}}: a quantidade como texto.\n{{keywords}} e {{locations}}: até 3 itens dos campos “Palavras-chave” e “Locais extras”, separados por vírgula.\n{{max_age_days}}: a idade máxima em dias."),
                 new("Quantas vezes um actor custom roda", "Se o modelo usa {{keyword}} ou {{location}}, há uma execução para cada cargo em cada local, no máximo 6, e o “count” é dividido entre elas. Sem esses marcadores, ele roda uma vez. Os cargos vêm dos filtros (sem filtro, de “Palavras-chave”). São até 3 locais, nesta ordem: “Locais extras dos actors personalizados”, remote, país e cidade."),
-                new("Adicionar um actor", "Escolha um na Apify Store e veja o preço. Na aba Input, mude para JSON para ver os nomes exatos dos campos. Copie o modelo abaixo para a lista (separando os actors por vírgula) e ajuste o id e os nomes dos campos.")
+                new("Adicionar um actor", "Escolha um na Apify Store e veja o preço. Na aba Input, mude para JSON para ver os nomes exatos dos campos. Em “Adicionar”, escolha “Personalizado (em branco)”, cole o id do actor e ajuste os nomes dos campos na entrada. Ele cobra pelo que o actor devolver: comece com poucas vagas.")
                 {
                     Link = ("Abrir a Apify Store", "https://apify.com/store"),
-                    Copy = ("Copiar um modelo de actor", "{\"id\": \"dono~nome-do-actor\", \"label\": \"Meu actor\", \"enabled\": true, \"input_mode\": \"custom\", \"count\": 5, \"input_template\": {\"position\": \"{{keyword}}\", \"location\": \"{{location}}\", \"maxItems\": \"{{count_number}}\"}}"),
+                    Copy = ("Copiar um exemplo de entrada (JSON)", "{\"id\": \"dono~nome-do-actor\", \"label\": \"Meu actor\", \"enabled\": true, \"input_mode\": \"custom\", \"count\": 5, \"input_template\": {\"position\": \"{{keyword}}\", \"location\": \"{{location}}\", \"maxItems\": \"{{count_number}}\"}}"),
                 },
                 new("Teste com pouco", "Comece com um “count” baixo, salve, inicie a coleta e confira em Atividade › Logs se vieram vagas úteis e, em Atividade › Uso e cotas, quanto custou. Um actor que devolve os dados num formato que o app não reconhece pode cobrar e não gerar nenhuma vaga."),
             ])
         {
             Troubleshooting =
             [
-                ("“JSON de actors Apify inválido” ou “deve ser uma lista JSON”", "Confira aspas, vírgulas e colchetes. A lista começa com [ e termina com ], mesmo com um actor só."),
-                ("“em modo custom precisa de input_template”", "Acrescente “input_template” ou mude o “input_mode”."),
-                ("“Nenhum actor Apify habilitado”", "Ligue pelo menos um com \"enabled\": true."),
+                ("“o modelo da entrada deve ser um JSON válido”", "Confira aspas, vírgulas e chaves no campo “Entrada do actor” do cartão citado na mensagem."),
+                ("“em modo custom precisa de input_template”", "Preencha “Entrada do actor” no cartão ou mude o “Modo”."),
+                ("“Nenhum actor Apify habilitado”", "Marque “Ativo” em pelo menos um cartão."),
                 ("A execução falha logo no início", "Quase sempre é um campo com nome ou tipo diferente do que o actor espera. Compare com a aba Input dele."),
             ],
         },

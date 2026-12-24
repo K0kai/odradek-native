@@ -136,6 +136,7 @@ public sealed class JobActions(Database db)
     private const string PurgeHasContent = $"""
         {PurgeScope} AND (jobs.description <> ''
             OR EXISTS (SELECT 1 FROM cover_letters c WHERE c.job_id = jobs.id)
+            OR EXISTS (SELECT 1 FROM tailored_resumes t WHERE t.job_id = jobs.id)
             OR EXISTS (SELECT 1 FROM ai_decisions d WHERE d.job_id = jobs.id AND d.assessment_json <> ''))
         """;
 
@@ -154,6 +155,7 @@ public sealed class JobActions(Database db)
         using (var tx = connection.BeginTransaction())
         {
             count = connection.ExecuteScalar<int>($"SELECT COUNT(*) FROM jobs WHERE {PurgeHasContent}", transaction: tx);
+            connection.Execute($"DELETE FROM tailored_resumes WHERE job_id IN (SELECT jobs.id FROM jobs WHERE {PurgeScope})", transaction: tx);
             connection.Execute($"DELETE FROM cover_letters WHERE job_id IN (SELECT jobs.id FROM jobs WHERE {PurgeScope})", transaction: tx);
             connection.Execute($"UPDATE ai_decisions SET assessment_json = '' WHERE assessment_json <> '' AND job_id IN (SELECT jobs.id FROM jobs WHERE {PurgeScope})", transaction: tx);
             connection.Execute($"UPDATE jobs SET description = '' WHERE description <> '' AND {PurgeScope}", transaction: tx);

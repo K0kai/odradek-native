@@ -157,7 +157,7 @@ public sealed partial class AiClient
                 temperature, thinkingBudget, timeoutSeconds, token);
             if (FindExtra(provider.ToLowerInvariant().Trim())?.Entry.Calibrate == true)
             {
-                AiCalibration.Repair(schema, reply);
+                AiCalibration.Repair(schema, reply, prompt);
                 if (AiCalibration.OutputProblem(schema, reply) is { Length: > 0 } defect) throw new AiResponseException(RejectedPrefix + defect);
             }
             if (accept?.Invoke(reply) is { Length: > 0 } reason) throw new AiResponseException(RejectedPrefix + reason);
@@ -294,8 +294,17 @@ public sealed partial class AiClient
         exc is SkippedException skipped ? $"pulado: {skipped.Detail}"
         : exc is AiResponseException rejected ? (rejected.Message.StartsWith(RejectedPrefix, StringComparison.Ordinal) ? rejected.Message : "resposta inutilizável")
         : exc.HttpStatus == PaymentRequired ? $"HTTP 402: {Text.Take(exc.Message[(exc.Message.IndexOf("): ", StringComparison.Ordinal) + 3 is var at and > 2 ? at : 0)..], 300)}"
+        : exc.HttpStatus is >= 500 and var server ? $"HTTP {server}{ServerReason(exc.Message)}" // o motivo do provedor ("The model is overloaded"), que só "HTTP 503" escondia
         : exc.HttpStatus is { } s ? $"HTTP {s}"
         : exc.Message.Length > 0 ? Text.Take(exc.Message.Replace("IA indisponível: ", ""), 160) : exc.GetType().Name; // o motivo (tempo esgotado, limite da conta...), não o nome da classe
+
+    /// <summary>": motivo" que o provedor deu num erro 5xx (a parte depois de "(HTTP n): " da mensagem), ou vazio quando ele não explicou.</summary>
+    private static string ServerReason(string message)
+    {
+        var at = message.IndexOf("): ", StringComparison.Ordinal);
+        var reason = at < 0 ? "" : message[(at + 3)..].Trim();
+        return reason.Length == 0 || reason.StartsWith("O provedor não retornou", StringComparison.Ordinal) ? "" : ": " + Text.Take(reason, 160);
+    }
 
     // ---------------------------------------------------------------- velocidade observada (para quem tem gente esperando)
 
@@ -399,7 +408,12 @@ public sealed partial class AiClient
             if (provider == primary || IsTransient(exc) || exc.HttpStatus == RateLimit) weighed.Add(exc);
             if (exc is not AiResponseException and not SkippedException)
             {
-                StartCooldown(provider, candidate, CooldownFor(exc));
+                var rest = CooldownFor(exc);
+                // Provedor de reserva que estourou o prazo ou caiu (sem status HTTP): com a pausa curta ele era chamado de novo em cada rodada de repetição
+                // (21/12/2026: openrouter/free, 4 rodadas x 90 s = 405 s por vaga na fila, com os 3 workers presos). A pausa longa o tira das rodadas
+                // seguintes e das outras vagas até ele se recuperar.
+                if (provider != primary && exc.Transient && exc.HttpStatus is null && rest <= LongCooldown) rest = LongCooldown + TimeSpan.FromSeconds(1);
+                StartCooldown(provider, candidate, rest);
                 if (exc.DailyQuota && FindExtra(provider) is { } limited) Budget.ExhaustToday(limited.Entry, candidate);
             }
         }

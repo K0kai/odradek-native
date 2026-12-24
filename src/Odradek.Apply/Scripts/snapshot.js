@@ -26,11 +26,18 @@
   // Short text right before the control (label without "for", Vuetify, divs styled as labels).
   function nearbyText(el) {
     let node = el;
-    for (let depth = 0; depth < 4 && node; depth++) {
+    const mine = (el.matches(CONTROLS) ? 1 : 0) + fields(el);
+    // Vuetify: <label> sem "for" num bloco antes do campo, que fica 5 níveis abaixo dele (v-input > control > field > field__field > input).
+    // Além dos 4 primeiros níveis só se sobe enquanto o bloco não tem outro campo: o texto de um bloco com outro campo é dele.
+    for (let depth = 0; depth < 7 && node; depth++) {
+      if (depth >= 4 && fields(node) > mine) break;
       let sibling = node.previousElementSibling;
       for (let hops = 0; sibling && hops < 3; hops++, sibling = sibling.previousElementSibling) {
         const text = clean(sibling.innerText || sibling.textContent);
-        if (text && text.length <= 250 && !sibling.querySelector("input, select, textarea")) return text;
+        // Um título de pergunta pode ser longo (Gupy: "14. Você, ou algum parente seu (...) presta serviços à Vivo?", 328 caracteres):
+        // com o limite do texto solto ele era pulado e a pergunta ficava com o título da página.
+        const limit = sibling.matches("h1, h2, h3, h4, h5, h6, legend, [role='heading']") ? 600 : 250;
+        if (text && text.length <= limit && !sibling.querySelector("input, select, textarea")) return text;
       }
       node = node.parentElement;
       const own = node ? clean([...node.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join(" ")) : "";
@@ -65,14 +72,16 @@
   }
 
   // Frases de recusa de um campo. Estreitas de propósito: um texto de ajuda ("Informe seu nome") não é erro.
-  const ERROR_PHRASE = /^((valor|resposta|formato|n[uú]mero|e-?mail|telefone|data|url) inv[aá]lid|inv[aá]lid|(insira|informe|digite) um (n[uú]mero|valor v[aá]lido)|(insira|informe|digite) uma resposta v[aá]lida|(este )?campo [eé] obrigat[oó]rio|(selecione|escolha) (uma|um) [^.]{0,40}da lista|(please )?(select|choose) (a|an) [^.]{0,40}from the list|(please )?enter a (valid|whole|decimal|number)|please (enter|select|provide) a valid|this field is required)/i;
+  const ERROR_PHRASE = /^((valor|resposta|formato|n[uú]mero|e-?mail|telefone|data|url) inv[aá]lid|inv[aá]lid|(insira|informe|digite) um (n[uú]mero|valor v[aá]lido)|(insira|informe|digite) uma resposta v[aá]lida|(este )?campo [eé] obrigat[oó]rio|(selecione|escolha) (uma|um) [^.]{0,40}da lista|(selecione|escolha|choose|select) (uma|um|an?|one) (op[cç][aã]o|option) (para continuar|to continue)|(please )?(select|choose) (a|an) [^.]{0,40}from the list|(please )?enter a (valid|whole|decimal|number)|please (enter|select|provide) a valid|this field is required|(n[aã]o )?(deve|pode) (ser maior|ter mais|exceder|passar)[^.]{0,30}\d+ caracteres|(deve|pode) ter (no )?m[aá]ximo[^.]{0,20}\d+ caracteres|m[aá]ximo (de )?\d+ caracteres (permitidos|excedido)|(must|should|cannot|can't) (be (no more|at most|less|shorter)|exceed|have more)[^.]{0,30}\d+ characters|(is )?too long)/i;
   const CONTROLS = "input:not([type='hidden']), select, textarea";
+  // Quantos campos há dentro de um bloco. O campo de texto que cresce sozinho (Vuetify) traz um irmão aria-hidden só para medir a altura: não é outro campo.
+  const fields = (root) => [...root.querySelectorAll(CONTROLS)].filter((c) => c.getAttribute("aria-hidden") !== "true").length;
 
   // A mensagem de erro sem classe nem aria que a identifique (o LinkedIn usa classes embaralhadas): vale o texto logo abaixo
   // do campo, até aparecer o próximo campo.
   function errorBelow(el) {
     for (let node = el, depth = 0; node && depth < 5; depth++, node = node.parentElement) {
-      if (node !== el && node.querySelectorAll(CONTROLS).length > 1) break;
+      if (node !== el && fields(node) > 1) break;
       for (let sibling = node.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
         if (sibling.matches(CONTROLS) || sibling.querySelector(CONTROLS)) break;
         if (!visible(sibling)) continue;
@@ -81,6 +90,25 @@
       }
     }
     return "";
+  }
+
+  // O erro de um grupo de opções ("Escolha uma opção para continuar.", Indeed): a mensagem fica depois da última opção, não ao lado da primeira,
+  // e errorOf/errorBelow do primeiro botão só olham até o bloco que tem mais de um campo (o próprio grupo).
+  function groupError(radios) {
+    const own = errorOf(radios[0]);
+    if (own) return own;
+    let host = radios[0].parentElement;
+    while (host && !radios.every((radio) => host.contains(radio))) host = host.parentElement;
+    if (!host) return "";
+    // Dentro do bloco da pergunta, só quando ele guarda este grupo e mais nada (senão o erro seria de outra pergunta).
+    if (fields(host) <= radios.length) {
+      for (const node of host.querySelectorAll("*")) {
+        if (node.querySelector(CONTROLS) || node.matches("label, legend, button, option") || !visible(node)) continue;
+        const line = String(node.innerText || "").split("\n").map(clean).find((text) => text.length < 200 && ERROR_PHRASE.test(text));
+        if (line) return line;
+      }
+    }
+    return errorBelow(host);
   }
 
   // A classe que diz "erro": um nome como "field-error" ou "is-invalid". Utilitários do Tailwind/shadcn ("data-[invalid=true]:text-destructive",
@@ -101,7 +129,12 @@
         if (text && text.length < 200) { texts.push(text); break; }
       }
     }
-    if (!texts.length && el.matches("input, select, textarea")) texts.push(errorBelow(el));
+    // Vuetify: a mensagem fica em v-input__details, irmã do controle; no textarea o v-input está além dos níveis acima (vaga 2897).
+    if (!texts.length) {
+      const message = el.closest(".v-input--error")?.querySelector(".v-input__details .v-messages__message");
+      if (message && visible(message)) texts.push(clean(message.innerText));
+    }
+    if (!texts.length && el.matches("input, select, textarea, [role='combobox'], [aria-haspopup='listbox']")) texts.push(errorBelow(el));
     return texts.join(" ").slice(0, 200);
   }
 
@@ -120,14 +153,25 @@
   }
 
   const markedRequired = (label) => /(^|[\s_-])required([\s_-]|$)/i.test(label?.getAttribute("class") || "");
-  const required = (el, label) => Boolean(el.required || el.getAttribute("aria-required") === "true" || /\*\s*$|\*\s*\(/.test(label)
-    || [...(el.labels || [])].some(markedRequired));
+  const required = (el, label) => Boolean(el.required || el.getAttribute("aria-required") === "true" || /\*\s*$|\*\s*\(|\*\s*(obrigat[óo]rio|required)\s*$/i.test(label)
+    || [...(el.labels || [])].some((label) => markedRequired(label) || [...label.querySelectorAll("[class*='required' i]")].some(markedRequired)));
 
   // The question of a radio group: legend, radiogroup name, or the text of the smallest box around all its radios.
   function groupQuestion(radios) {
     const first = radios[0];
-    const legend = first.closest("fieldset")?.querySelector("legend");
-    if (legend) return clean(legend.innerText);
+    const fieldset = first.closest("fieldset");
+    const legend = fieldset?.querySelector("legend");
+    // Um fieldset com outros grupos de rádio é uma seção ("3. Questions", Pinpoint): a legenda dela não é a pergunta de nenhum.
+    let section = first.matches("input[type='radio'], [role='radio']") && fieldset
+      && [...fieldset.querySelectorAll("input[type='radio'], [role='radio']")].some((other) => !radios.includes(other));
+    // O formulário inteiro dentro de um fieldset ("Application Questions", Greenhouse) com as caixas de uma pergunta no meio: a legenda é a da
+    // seção. Com campos de outras perguntas fora do bloco das caixas, ela não é a pergunta delas.
+    if (!section && fieldset && first.matches("input[type='checkbox'], [role='checkbox']")) {
+      let own = first.parentElement;
+      while (own && own !== fieldset && !radios.every((radio) => own.contains(radio))) own = own.parentElement;
+      section = [...fieldset.querySelectorAll(CONTROLS)].some((other) => !radios.includes(other) && !validationProxy(other) && !(own && own !== fieldset && own.contains(other)));
+    }
+    if (legend && !section) return clean(legend.innerText);
     const group = first.closest("[role='radiogroup']");
     if (group) {
       const name = group.getAttribute("aria-label") || (group.getAttribute("aria-labelledby") || "").split(/\s+/).map((id) => byDomId(group, id)?.innerText || "").join(" ");
@@ -151,12 +195,20 @@
     return first.getAttribute("name") || "";
   }
 
+  // O mesmo aria-label em todas as opções do grupo é a pergunta (LinkedIn: "Está de acordo…?" em cada Sim/Não), não o nome de cada opção:
+  // com ele as opções saíam iguais à pergunta e o usuário recebia a pergunta repetida no lugar de Sim e Não.
+  function sameAriaOnSiblings(el, aria) {
+    if (!el.name || !el.matches("input[type='radio']")) return false;
+    const siblings = [...el.getRootNode().querySelectorAll("input[type='radio']")].filter((radio) => radio.name === el.name);
+    return siblings.length > 1 && siblings.every((radio) => clean(radio.getAttribute("aria-label")) === clean(aria));
+  }
+
   function optionLabel(el) {
     // Um <label for> vazio é só a caixinha desenhada (LinkedIn: o texto da opção é um <p> ao lado): não é o rótulo, segue procurando.
     const linked = el.labels && el.labels.length ? clean([...el.labels].map((label) => label.innerText).join(" ")) : "";
     if (linked) return linked;
     const aria = el.getAttribute("aria-label");
-    if (aria) return clean(aria);
+    if (aria && !sameAriaOnSiblings(el, aria)) return clean(aria);
     if (clean(el.closest("label")?.innerText)) return clean(el.closest("label").innerText);
     if (el.getAttribute("role") === "radio") return clean(el.innerText);
     const next = el.nextElementSibling;
@@ -184,12 +236,19 @@
   // O menor bloco acima da caixa que tem outras caixas e nenhum outro tipo de campo (com outros campos junto ele é o formulário).
   // Caixas dentro de um <fieldset> (ou role=group) são opções declaradas da mesma pergunta: valem opções longas ("Sim, tenho interesse e
   // disponibilidade para trabalhar em Belo Horizonte/MG") e listas grandes (o LinkedIn manda 115 cursos). Fora dele, só o padrão curto.
-  const declaredGroup = (el) => el.closest("fieldset, [role='group']");
+  // O Greenhouse desenha as opções numa <div class="checkbox-group-container"> (sem fieldset) e guarda a validação num <input> de texto escondido.
+  const declaredGroup = (el) => el.closest("fieldset, [role='group'], [class*='checkbox-group' i]");
+
+  // Campo de texto escondido (visually-hidden, aria-hidden, fora da ordem de tabulação) ao lado de um grupo de caixas: o rótulo da pergunta
+  // aponta para ele ("for=question_1[]_validation"), mas ninguém digita ali; lido como campo, a pergunta virava um texto livre sem opções.
+  const validationProxy = (el) => el.matches("input:not([type]), input[type='text']") && el.getAttribute("aria-hidden") === "true" && el.getAttribute("tabindex") === "-1"
+    && /(^|[\s_-])(visually-hidden|sr-only|screen-reader)([\s_-]|$)/i.test(el.getAttribute("class") || "");
 
   function checkboxBlock(el) {
     const box = sharedBox(el, BOXES, 4);
     const maxText = declaredGroup(el) ? 20000 : 1500;
-    if (!box || clean(box.innerText).length > maxText || box.querySelector("input:not([type='checkbox']):not([type='hidden']), select, textarea, [role='radio']")) return null;
+    if (!box || clean(box.innerText).length > maxText) return null;
+    if ([...box.querySelectorAll("input:not([type='checkbox']):not([type='hidden']), select, textarea, [role='radio']")].some((other) => !validationProxy(other))) return null;
     return box;
   }
 
@@ -279,8 +338,11 @@
   }
 
   function dialogTitle(dialog) {
-    const heading = dialog.querySelector("h1, h2, h3, [role='heading'], legend");
-    return clean(heading?.innerText || dialog.getAttribute("aria-label") || "").slice(0, 120);
+    // Nunca vazio: sem título, o app entendia que não havia janela. A da Sólides ("Vaga afirmativa") usa <h5>.
+    const labelledBy = (dialog.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean).map((id) => byDomId(dialog, id)?.innerText).join(" ");
+    const heading = dialog.querySelector("h1, h2, h3, [role='heading'], legend") || dialog.querySelector("h4, h5, h6");
+    const firstLine = (dialog.innerText || "").split("\n").map(clean).find(Boolean);
+    return (clean(labelledBy) || clean(heading?.innerText) || clean(dialog.getAttribute("aria-label")) || firstLine || "janela sem título").slice(0, 120);
   }
 
   // O elemento está coberto por outro no ponto do meio? Então clicar nele (ou marcá-lo) não faz nada: o clique morre na sobreposição.
@@ -346,10 +408,15 @@
 
   const CHOSEN = "[class*='single-value' i], [class*='singleValue' i], [class*='multi-value__label' i], [class*='multiValue' i] > :first-child, [class*='selection-item' i], [class*='chip__content' i]";
 
+  // "Selecione uma opção" desenhado na caixa de uma lista é o texto de exemplo, não uma escolha (Indeed: a pergunta parecia respondida e a IA
+  // ouvia "já está preenchido" em vez de escolher).
+  const PLACEHOLDER_TEXT = /^[\s\-–—]*(selecione|selecionar|escolha|escolher|select|choose|pick)\b[^.]{0,40}$/i;
+  const unlessPlaceholder = (text) => (PLACEHOLDER_TEXT.test(text) ? "" : text);
+
   // O que está escolhido: o texto desenhado na caixa ou o que está no próprio campo. Quando o site mostra só um pedaço da
   // opção clicada ("+55" para "Brazil +55"), vale a opção inteira, guardada em data-odr-chosen na hora da escolha.
   function comboValue(el) {
-    if (isDropdownHost(el)) return dropdownValue(el);
+    if (isDropdownHost(el)) return unlessPlaceholder(dropdownValue(el));
     if (!el.matches("input")) {
       // O rótulo flutuante e o texto de exemplo ficam dentro da caixa e não são o que foi escolhido.
       let text = clean(el.innerText);
@@ -357,13 +424,13 @@
         const drawnText = clean(node.innerText);
         if (drawnText) text = clean(text.split(drawnText).join(" "));
       }
-      return text;
+      return unlessPlaceholder(text);
     }
     const shell = comboShell(el);
     const drawn = shell === el ? [] : [...shell.querySelectorAll(CHOSEN)].filter(visible).map((node) => clean(node.innerText)).filter(Boolean);
     const shown = clean([...new Set(drawn)].join(", ")) || clean(el.value);
     const picked = clean(el.dataset.odrChosen);
-    return shown && picked.includes(shown) ? picked : shown;
+    return unlessPlaceholder(shown && picked.includes(shown) ? picked : shown);
   }
 
   const listOf = (el) => {
@@ -376,10 +443,16 @@
   // Dentro da lista que o próprio campo possui, o item pode ter qualquer um destes papéis (Vuetify usa "menuitem").
   const LIST_ITEMS = "[role='option'], [role='menuitem'], [role='menuitemcheckbox'], [role='menuitemradio'], [role='listitem']";
 
+  // react-select antigo (Pinpoint): as opções são <div class="react-select__option">, sem papel nenhum.
+  const itemsOf = (list) => {
+    const items = [...list.querySelectorAll(LIST_ITEMS)];
+    return items.length ? items : [...list.querySelectorAll("[class*='__option' i]")];
+  };
+
   function comboboxOptions(el) {
     const list = listOf(el);
     if (!list) return [];
-    return [...list.querySelectorAll(LIST_ITEMS)].filter(visible).map((option) => clean(option.innerText)).filter(Boolean).slice(0, MAX_OPTIONS);
+    return itemsOf(list).filter(visible).map((option) => clean(option.innerText)).filter(Boolean).slice(0, MAX_OPTIONS);
   }
 
   // O texto da seção de um anexo ("Resume/CV *", "Cover Letter") e o nome/id do campo: sozinhos, os dois botões "Attach"
@@ -415,6 +488,7 @@
     for (const el of all("input, textarea, select, [contenteditable='true'], [role='combobox'], [role='textbox'], .react-dropdown-select")) {
       const type = (el.getAttribute("type") || "").toLowerCase();
       if (el.matches("input") && ["hidden", "submit", "button", "image", "reset", "radio", "checkbox"].includes(type)) continue;
+      if (validationProxy(el)) continue; // não é um campo: só carrega a validação de um grupo de caixas
       if (type === "file") {
         const label = fileLabel(el);
         const mandatory = required(el, label) || /\*(\s|$)/.test(label);
@@ -458,7 +532,7 @@
       const checked = radios.find(isChecked);
       push(radios[0], {
         kind: "radio", type: "radio", label: question, required: radios.some((radio) => radio.required || radio.getAttribute("aria-required") === "true") || /\*\s*$/.test(question),
-        value: checked ? optionLabel(checked) : "", options: radios.map(optionLabel).filter(Boolean), error: errorOf(radios[0]),
+        value: checked ? optionLabel(checked) : "", options: radios.map(optionLabel).filter(Boolean), error: groupError(radios),
       });
       for (const radio of radios) { idFor(radio, frame); seen.add(radio); }
     }
@@ -594,14 +668,25 @@
   function openOptions(frame, id) {
     const field = id ? find(id) : null;
     const list = field ? listOf(field) : null;
-    const found = list ? [...list.querySelectorAll(LIST_ITEMS)] : all("[role='option'], [role='menuitem'], li[class*='option' i], div[class*='option' i]");
+    const found = list ? itemsOf(list) : all("[role='option'], [role='menuitem'], li[class*='option' i], div[class*='option' i]");
     // "No options" é um aviso, não uma opção (e a classe dele também contém "option").
     return found.filter((option) => visible(option) && !/no-?options|notice/i.test(option.getAttribute("class") || ""))
       .slice(0, MAX_OPTIONS).map((option) => ({ id: idFor(option, frame), label: clean(option.innerText) })).filter((option) => option.label);
   }
 
+  // Opções da lista que o campo declara como sua, mesmo fechada: o seletor do Indeed (aria-haspopup="dialog") já as traz no HTML e,
+  // quando o clique não o abre, não havia opção visível nenhuma para ler (vaga 2760, "Nível de experiência").
+  function ownedOptions(frame, id) {
+    const field = id ? find(id) : null;
+    const holder = field ? comboHost(field) || field : null;
+    const listId = holder?.getAttribute("aria-controls") || holder?.getAttribute("aria-owns");
+    const list = listId ? byDomId(field, listId) : null;
+    if (!list) return [];
+    return itemsOf(list).slice(0, MAX_OPTIONS).map((option) => ({ id: idFor(option, frame), label: clean(option.textContent) })).filter((option) => option.label);
+  }
+
   const chosen = (id) => { const el = find(id); return el ? comboValue(el) : ""; };
   const isOpen = (id) => find(id)?.getAttribute("aria-expanded") === "true";
 
-  window.__odr = { snapshot, find, radioFor, openOptions, chosen, isOpen, listSearch };
+  window.__odr = { snapshot, find, radioFor, openOptions, ownedOptions, chosen, isOpen, listSearch };
 })();

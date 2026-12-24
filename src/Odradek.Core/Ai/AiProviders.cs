@@ -79,8 +79,11 @@ public static partial class AiProviders
             Vision = false, JsonMode = ModeSchema, Limits = new(Rpm: 30, Rpd: 1000, Tpm: 8000, Tpd: 200_000, ContextTokens: 8000) },
         // Desligado por padrão: em 09/12/2026 o openrouter/free (que escolhe um modelo gratuito diferente a cada chamada) concordou com o Gemini em
         // 75% de 8 vagas respondidas (2 sem resposta útil), descartando 2 das 4 vagas que o Gemini aprovou, a ~90 s por vaga. O mínimo é 85%.
+        // Rpd 1000: o OpenRouter dá 50 chamadas por dia a contas sem crédito e 1000 às demais (o 429 de dia esgotado cita "Limit 1000"). Com 50 aqui o app pulava o modelo
+        // em 15/12/2026 com 167 chamadas já respondidas no dia, porque o contador de chamadas só guarda o que passou desde que o app abriu. Se a conta for a sem crédito,
+        // o próprio 429 de cota diária pausa o modelo até a virada do dia (AiClient.CooldownFor).
         new() { Id = "openrouter", Name = "OpenRouter (modelos :free)", BaseUrl = "https://openrouter.ai/api/v1", Models = ["openrouter/free"],
-            Enabled = false, UseForDecisions = false, Vision = false, JsonMode = ModePrompt, Limits = new(Rpm: 20, Rpd: 50, ContextTokens: 100_000, DailyShared: true) },
+            Enabled = false, UseForDecisions = false, Vision = false, JsonMode = ModePrompt, Limits = new(Rpm: 20, Rpd: 1000, ContextTokens: 100_000, DailyShared: true) },
         new() { Id = TokenHarbor, Name = "TokenHarbor", BaseUrl = "https://tokenharbor.ai/v1", Models = [], Vision = true, JsonMode = ModePrompt },
         // Desligado por padrão: usa o limite da conta do ChatGPT (gratuita ou não) e cada chamada abre o agente do Codex (alguns segundos e ~3,5 mil tokens de instruções).
         // Para a triagem só depois de um teste mostrar que concorda com o Gemini (ver LocalModelEvaluationTests).

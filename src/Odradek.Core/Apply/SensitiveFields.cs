@@ -105,10 +105,14 @@ public static partial class SensitiveFields
         _ => null,
     };
 
+    [GeneratedRegex(@"\r?\nVaga #\d+:.*$", RegexOptions.Singleline)]
+    private static partial Regex JobContext();
+
     /// <summary><c>sexual_orientation</c>, <c>sex</c>, <c>gender</c>, <c>race</c>, <c>religion</c>, <c>disability</c> ou <c>null</c>: a pergunta pessoal que o rótulo faz.</summary>
     public static string? PersonalCategory(string label)
     {
-        var head = Text.Take(label, 140);
+        // A pergunta de salário leva a vaga no texto ("Vaga #2503: ... COM DEFICIÊNCIA"): o título da vaga não é a pergunta (candidatura 160).
+        var head = Text.Take(JobContext().Replace(label, ""), 140);
         if (OrientationLabel().IsMatch(head)) return "sexual_orientation";
         if (SexLabel().IsMatch(head)) return "sex";
         if (GenderLabel().IsMatch(head) && !NotGenderLabel().IsMatch(head)) return "gender";
@@ -154,6 +158,23 @@ public static partial class SensitiveFields
         || element.OptionList.Count(o => WorkModelOption().IsMatch(o.Trim())) >= 2
         || element.Kind == "checkbox" && element.Label.Split('—').Last().Trim() is var option && WorkModelOption().IsMatch(option);
 
+    // "Você está trabalhando atualmente?": depende de quando se responde e o perfil envelhece (empresa atual esquecida, projeto "atual"):
+    // o Assistente respondia "Sim" por um projeto pessoal marcado como atual. Só o usuário responde, e a resposta não fica salva.
+    [GeneratedRegex(@"(est[áa]|esta)\s+(trabalhando|empregad[oa])|(trabalha|trabalhando|empregad[oa])\s+atualmente|atualmente\s+(trabalha|empregad[oa])|\b(are you|do you)\s+(currently |now )?(employed|work)|\bcurrently\s+(employed|working)|employment status|situa[çc][ãa]o (atual )?(de )?(emprego|trabalho)",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex EmploymentStatusLabel();
+
+    // "Onde/qual empresa você trabalha atualmente" pede o nome da empresa, que é um fato do perfil, não a situação.
+    [GeneratedRegex(@"\b(onde|qual|quais|where|which|what|empresa|company|employer|empregador|cargo|nome)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex NamesTheEmployer();
+
+    /// <summary>Pergunta se o candidato está empregado agora (sim/não): só o usuário responde.</summary>
+    public static bool IsEmploymentStatus(string label)
+    {
+        var head = Text.Take(label, 400);
+        return EmploymentStatusLabel().IsMatch(head) && !NamesTheEmployer().IsMatch(head);
+    }
+
     // Parentes na empresa e indicação por funcionário: fato da vida do candidato que nenhum contexto traz; o Assistente inventava "não tenho".
     [GeneratedRegex(@"\b(parentes?|familiares?|c[ôo]njuge|relatives?|family members?)\b|indicad[oa] por|foi indicad[oa]|referred by|referral from|conhece algu[ée]m (que trabalha|na empresa|aqui)|know (anyone|someone) (who works|at|here)",
         RegexOptions.IgnoreCase)]
@@ -186,13 +207,58 @@ public static partial class SensitiveFields
     public static bool IsOneOff(string label)
     {
         var head = Text.Take(label, 600);
-        return IdentityLabel().IsMatch(head) || CurrentPayLabel().IsMatch(head);
+        return IdentityLabel().IsMatch(head) || CurrentPayLabel().IsMatch(head) || IsEmploymentStatus(head);
     }
 
     private static bool Fillable(PageElement element) => element.Kind is "text" or "textarea" or "select" or "radio" or "combobox";
 
     public static bool IsSalaryQuestion(string label) => SalaryLabel().IsMatch(label) && !ContractQuestion().IsMatch(label);
     public static bool IsSalary(PageElement element) => Fillable(element) && IsSalaryQuestion(element.Label);
+    // Só o rótulo do próprio campo: "anos de experiência no cargo pretendido?" ou "por que o cargo pretendido?" são outras perguntas.
+    [GeneratedRegex(@"^\s*((qual|informe|what is|what's)\s+)?((é|e)\s+)?((o|a|seu|sua|your|the)\s+)*((cargo|fun[cç][aã]o|posi[cç][aã]o|t[ií]tulo|vaga) (pretendid[oa]|desejad[oa]|de interesse)|desired (position|role|title|job)( title)?|target (position|role|title|job)( title)?)\s*[*?:\s]*$", RegexOptions.IgnoreCase)]
+    private static partial Regex DesiredPositionLabel();
+
+    [GeneratedRegex(@"\b(resumo (das? )?(qualifica[cç][õo]es|profissional|do perfil)|perfil profissional|professional (summary|profile)|(summary|statement) of qualifications|sobre (voc[êe]|mim)|about (you|yourself)|apresente-se)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex SummaryLabel();
+
+    /// <summary>"Cargo pretendido": nenhum fato do candidato responde (a IA pôs a empresa atual, vaga 2897); quem responde conhece a vaga.</summary>
+    public static bool IsDesiredPosition(string label) => DesiredPositionLabel().IsMatch(Text.Take(label, 300));
+
+    /// <summary>Resumo das qualificações: é um texto a escrever, não um dado que pode faltar.</summary>
+    public static bool IsSummary(string label) => SummaryLabel().IsMatch(Text.Take(label, 300));
+
+    /// <summary>
+    /// Campo opcional e vazio que vale preencher: o cargo pretendido e o resumo das qualificações dão ao recrutador o que o currículo já diz.
+    /// Só texto, sem erro, e a pergunta não pode ser de salário ou de anos (essas têm regra própria).
+    /// </summary>
+    public static bool IsUsefulOptional(PageElement element) =>
+        element.Kind is "text" or "textarea" && !element.Required && !element.Disabled && element.Value.Length == 0 && element.Error.Length == 0
+        && !NeedsOwnAnswer(element) && (IsDesiredPosition(element.Label) || IsSummary(element.Label));
+
+    [GeneratedRegex(@"\b(?:experi[êe]ncia|experience)\b.*?\b(?:com|with|em|in|using|utilizando|usando)\s+(?<list>[^?*\n(]{2,120})", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex SkillsAfterExperience();
+
+    // "Há quantos anos você já usa C (linguagem de programação) no trabalho?" / "How many years have you used SQL at work?"
+    [GeneratedRegex(@"\b(?:usa|usou|utiliza|utilizou|trabalha com|trabalhou com|programa em|used?|works? with|worked with)\s+(?<list>[^?*\n(]{1,80}?)\s*(?:\(|no trabalho|na sua rotina|at work|professionally|profissionalmente|[?*]|$)", RegexOptions.IgnoreCase)]
+    private static partial Regex SkillsAfterUse();
+
+    [GeneratedRegex(@"\s*(?:,|;|/|\+|\be\b|\bou\b|\band\b|\bor\b)\s*", RegexOptions.IgnoreCase)]
+    private static partial Regex SkillSeparator();
+
+    /// <summary>
+    /// As tecnologias de uma pergunta de anos de experiência ("… você possui com Ionic e Cordova ou Capacitor?" → Ionic, Cordova, Capacitor);
+    /// vazio quando a pergunta não nomeia nenhuma.
+    /// </summary>
+    public static IReadOnlyList<string> SkillsAsked(string question)
+    {
+        var head = Text.Take(question, 400);
+        var match = SkillsAfterExperience().Match(head);
+        if (!match.Success) match = SkillsAfterUse().Match(head);
+        if (!match.Success) return [];
+        return SkillSeparator().Split(match.Groups["list"].Value.Trim().TrimEnd('.', ':'))
+            .Select(t => t.Trim()).Where(t => t.Length >= 1).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
     public static bool IsYears(PageElement element) => Fillable(element) && YearsLabel().IsMatch(element.Label) && !AgeLabel().IsMatch(element.Label);
     public static bool NeedsOwnAnswer(PageElement element) => IsSalary(element) || IsYears(element);
 

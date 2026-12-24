@@ -142,7 +142,7 @@ public class AiClientTests
         Assert.InRange(pauses[2].TotalSeconds, 11.25, 18.75);
         Assert.Equal(8, handler.Requests.Count); // 4 rodadas × (principal + 1 reserva)
         Assert.Equal(503, ex.HttpStatus);
-        Assert.StartsWith("IA indisponível: nenhum modelo respondeu (gemini-main: HTTP 503; gemini-backup: HTTP 503)", ex.Message);
+        Assert.StartsWith("IA indisponível: nenhum modelo respondeu (gemini-main: HTTP 503: busy; gemini-backup: HTTP 503: busy)", ex.Message);
     }
 
     [Fact]

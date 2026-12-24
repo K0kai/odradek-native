@@ -84,8 +84,11 @@ internal sealed class UpdateCoordinator
         _ => "Não foi possível preparar a atualização. Veja desktop.log na pasta de dados.",
     };
 
-    private bool IdleNow() =>
-        Updater.IsIdle(
+    private DateTime _lastWaitLog = DateTime.MinValue;
+
+    private bool IdleNow()
+    {
+        var waiting = Updater.WaitingFor(
             windowVisible: _windowVisible(),
             queueRunning: QueueRuntime.RunningIds(Program.Database).Count > 0 || Program.Engines.Apply.IsBusy,
             collectorRunning: Program.Engines.Collector.Snapshot().State is "running" or "stopping",
@@ -93,6 +96,13 @@ internal sealed class UpdateCoordinator
             lastApiRequestUtc: Program.Server.LastRequestUtc,
             nowUtc: DateTime.UtcNow,
             quiet: _quiet);
+        if (waiting.Length > 0 && DateTime.UtcNow - _lastWaitLog >= TimeSpan.FromMinutes(30))
+        {
+            _lastWaitLog = DateTime.UtcNow;
+            Program.Log($"Update: versão {Staged?.Version} pronta, esperando: {waiting}.");
+        }
+        return waiting.Length == 0;
+    }
 
     private async Task RunAsync()
     {

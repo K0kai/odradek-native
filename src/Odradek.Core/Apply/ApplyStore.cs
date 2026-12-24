@@ -317,7 +317,8 @@ public sealed class ApplyStore(Database db)
     /// <returns>true = a candidatura estava esperando com a página aberta e continua de onde parou; false = ela recomeça na fila.</returns>
     public bool Answer(long id, IReadOnlyDictionary<string, string> answersByQuestion, IReadOnlySet<string>? notSaved = null)
     {
-        bool Keep(string question) => notSaved is null ? SaveByDefault(question) : !notSaved.Contains(question);
+        bool Keep(string question) => !question.Contains(ApplyAnswers.UnseenQuestion, StringComparison.Ordinal)
+            && (notSaved is null ? SaveByDefault(question) : !notSaved.Contains(question));
         foreach (var (question, answer) in answersByQuestion)
             if (answer.Trim().Length > 0 && Keep(question)) SaveUserAnswer(question, answer.Trim());
         if (ApplyRuntime.DeliverAnswers(id, answersByQuestion)) return true;

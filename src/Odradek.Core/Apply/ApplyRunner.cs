@@ -303,8 +303,11 @@ public sealed class ApplyRunner : IDisposable
             var files = PrepareFiles(job, folder, cfg);
             var userAnswers = _store.UserAnswers();
             var facts = ApplyProfile.Facts(cfg, userAnswers, ApplyProfile.CoverLetter(_db, job.Id));
-            var answers = new ApplyAnswers((question, token) => AskAssistantAsync(question, cfg, call, token), userAnswers, settings.AllowConsent);
-            answers.AddUserAnswers(ApplyRuntime.TakeUnsaved(run.Id)); // as que você deu sem salvar (valem só para esta execução)
+            var answers = new ApplyAnswers((question, token) => AskAssistantAsync(question, cfg, call, token), userAnswers, settings.AllowConsent)
+            {
+                Mentions = (question, skills) => ApplyAnswers.MentionsAny(AssistantContext(question, cfg), skills),
+            };
+            answers.AddUserAnswers(ApplyRuntime.UnsavedFor(run.Id)); // as que você deu sem salvar (valem só para esta execução)
             var options = new ApplyAgentOptions
             {
                 ConfirmBeforeSubmit = settings.ConfirmSubmit, SubmitApproved = run.SubmitApproved, AllowConsent = settings.AllowConsent,
@@ -405,6 +408,7 @@ public sealed class ApplyRunner : IDisposable
             else
             {
                 _store.SetState(run.Id, ApplyStates.Failed, $"erro depois de {run.Attempts} tentativas: {Text.Take(ex.Message, 200)}");
+                ApplyRuntime.ForgetUnsaved(run.Id);
                 _store.MarkManual(job.Id, "a candidatura automática falhou");
             }
             _log.Add("warning", "auto-apply", $"Vaga #{job.Id}: candidatura automática falhou: {Text.Take(ex.Message, 300)}");
@@ -428,6 +432,7 @@ public sealed class ApplyRunner : IDisposable
         var questions = outcome.Questions.Count > 0 ? ApplyStore.QuestionsJson(outcome.Questions) : "";
         _store.SetState(run.Id, outcome.State, outcome.Detail, url: outcome.Url, domain: outcome.Domain, questionJson: questions, filledJson: filled, screenshot: screenshot, model: outcome.Model);
         var fresh = _store.Get(run.Id)!;
+        if (outcome.State is ApplyStates.Submitted or ApplyStates.Manual or ApplyStates.Cancelled or ApplyStates.Failed) ApplyRuntime.ForgetUnsaved(run.Id);
         switch (outcome.State)
         {
             case ApplyStates.Cancelled when outcome.Ineligible:
@@ -588,14 +593,19 @@ public sealed class ApplyRunner : IDisposable
     }
 
     /// <summary>Uma pergunta de formulário para o Assistente, com o mesmo contexto e as mesmas regras do painel.</summary>
-    private async Task<(string Text, string Model)> AskAssistantAsync(string question, IReadOnlyDictionary<string, string> cfg, AiCall call, CancellationToken ct)
+    private string AssistantContext(string question, IReadOnlyDictionary<string, string> cfg)
     {
         Dictionary<string, (string Summary, string AnalysisJson)> resumes;
         using (var connection = _db.Open())
             resumes = connection.Query<(string Language, string? Summary, string? Json)>("SELECT language, analysis_summary AS Summary, analysis_json AS Json FROM resumes")
                 .ToDictionary(r => r.Language, r => (r.Summary ?? "", r.Json ?? ""));
         var extra = SupportDocs.ContextBlock(_db, question, SupportDocs.AssistantBudget);
-        var context = Assistant.BuildContext(cfg, lang => resumes.TryGetValue(lang, out var row) ? row : null, extra);
+        return Assistant.BuildContext(cfg, lang => resumes.TryGetValue(lang, out var row) ? row : null, extra);
+    }
+
+    private async Task<(string Text, string Model)> AskAssistantAsync(string question, IReadOnlyDictionary<string, string> cfg, AiCall call, CancellationToken ct)
+    {
+        var context = AssistantContext(question, cfg);
         var prompt = Assistant.BuildPrompt(Text.Take(question, Assistant.MaxQuestionChars), context);
         var used = call.Model;
         var text = await _ai.TextAsync(prompt, call, maxOutputTokens: 900, temperature: 0.2, timeoutSeconds: 90, onModel: label => used = label, ct: ct);

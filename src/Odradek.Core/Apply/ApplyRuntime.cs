@@ -76,12 +76,20 @@ public static class ApplyRuntime
     /// <summary>Guarda na memória (nunca no banco) as respostas que o usuário não quis salvar, de uma execução que vai recomeçar.</summary>
     public static void HoldUnsaved(long runId, IReadOnlyDictionary<string, string> answers)
     {
-        if (answers.Count > 0) UnsavedAnswers[runId] = answers;
+        // Soma às que já estavam: a execução recomeça a cada pergunta nova, e uma resposta dada antes (vaga 2626, "esquema vacinal") não pode se perder.
+        if (answers.Count > 0) UnsavedAnswers.AddOrUpdate(runId, answers,
+            (_, held) => held.Concat(answers).GroupBy(a => a.Key).ToDictionary(g => g.Key, g => g.Last().Value));
     }
 
-    /// <summary>As respostas não salvas guardadas para a execução; são usadas uma vez e esquecidas.</summary>
-    public static IReadOnlyDictionary<string, string> TakeUnsaved(long runId) =>
-        UnsavedAnswers.TryRemove(runId, out var answers) ? answers : new Dictionary<string, string>();
+    /// <summary>
+    /// As respostas não salvas guardadas para a execução. Valem em todas as tentativas dela, até <see cref="ForgetUnsaved"/>:
+    /// a execução recomeça sempre que uma pergunta nova chega, e a página volta a pedir o que já foi respondido.
+    /// </summary>
+    public static IReadOnlyDictionary<string, string> UnsavedFor(long runId) =>
+        UnsavedAnswers.TryGetValue(runId, out var answers) ? answers : new Dictionary<string, string>();
+
+    /// <summary>A execução terminou (enviada, manual, cancelada ou falhou): as respostas não salvas dela somem da memória.</summary>
+    public static void ForgetUnsaved(long runId) => UnsavedAnswers.TryRemove(runId, out _);
 
     // ------------------------------------------------------------ cookies pela extensão
 

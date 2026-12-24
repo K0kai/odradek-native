@@ -606,6 +606,8 @@ public static partial class ResumeProfile
             Add("LANGUAGES: " + string.Join("; ", Arr(profile["languages"]).OfType<JsonObject>().Select(i => $"[{S(i["id"])}] {S(i["language"])} {S(i["level"])}".Trim())));
         if (Core.Text.Truthy(profile["location_notes"])) Add($"LOCATION: {S(profile["location_notes"])}");
         if (Core.Text.Truthy(profile["work_authorization_notes"])) Add($"WORK AUTHORIZATION: {S(profile["work_authorization_notes"])}");
+        // Fatos que o usuário declarou: curtos, no topo, longe do corte.
+        foreach (var fact in Arr(profile["declared_facts"]).OfType<JsonObject>()) Add($"[{S(fact["id"])}] {S(fact["text"])}");
         Add("ROLES");
         foreach (var role in Arr(profile["roles"]).OfType<JsonObject>())
         {
@@ -734,6 +736,8 @@ public static partial class ResumeProfile
                 index[S(item["id"])] = new Evidence(key, S(item["text"]), [S(item["quote"])], Origin(item));
         foreach (var item in Arr(profile["languages"]).OfType<JsonObject>())
             index[S(item["id"])] = new Evidence("language", $"{S(item["language"])} {S(item["level"])}", [S(item["quote"])], Origin(item));
+        foreach (var item in Arr(profile["declared_facts"]).OfType<JsonObject>())
+            index[S(item["id"])] = new Evidence(DeclaredFacts.Source, S(item["text"]), [S(item["quote"])], DeclaredFacts.Source);
         return index;
     }
 

@@ -37,6 +37,11 @@ public static class Schema
           language TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, body TEXT NOT NULL,
           created_at TEXT NOT NULL, updated_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS tailored_resumes (
+          id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL UNIQUE REFERENCES jobs(id) ON DELETE CASCADE,
+          language TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, body TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS resumes (
           id INTEGER PRIMARY KEY, language TEXT NOT NULL UNIQUE, original_filename TEXT NOT NULL DEFAULT '',
           stored_path TEXT NOT NULL, file_sha256 TEXT NOT NULL, extracted_text TEXT NOT NULL DEFAULT '',
@@ -152,6 +157,7 @@ public static class Schema
         ("jobs", "search_remote", "TEXT NOT NULL DEFAULT ''"),      // '1' = a vaga veio de uma busca com o filtro remoto (f_WT=2)
         ("jobs", "reviewed_at", "TEXT NOT NULL DEFAULT ''"),        // quando o usuário conferiu uma vaga descartada pela IA
         ("jobs", "same_key", "TEXT NOT NULL DEFAULT ''"),           // empresa|título normalizados: acha a mesma vaga repostada (JobStore.SameAs)
+        ("jobs", "ignored_at", "TEXT NOT NULL DEFAULT ''"),         // quando a vaga passou a ignorada (gatilho jobs_ignored_at): o resumo do dia conta por ela
         ("apply_runs", "priority", "INTEGER NOT NULL DEFAULT 0"),    // 1 = o usuário acabou de responder/aprovar/pedir: passa na frente
         ("apply_runs", "attempts_at_retry", "INTEGER NOT NULL DEFAULT 0"), // tentativas até a última que o usuário pediu: o limite conta a partir dela
     ];
@@ -165,6 +171,13 @@ public static class Schema
             var existing = db.Query<string>($"SELECT name FROM pragma_table_info('{table}')", transaction: tx).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (!existing.Contains(column)) db.Execute($"ALTER TABLE {table} ADD COLUMN {column} {definition}", transaction: tx);
         }
+
+        // Vários pontos gravam status='ignored' (triagem, filas, revisão, ações do usuário): o gatilho carimba a hora em todos.
+        db.Execute("""
+            CREATE TRIGGER IF NOT EXISTS jobs_ignored_at AFTER UPDATE OF status ON jobs
+            WHEN NEW.status = 'ignored' AND OLD.status IS NOT 'ignored'
+            BEGIN UPDATE jobs SET ignored_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') WHERE id = NEW.id; END
+            """, transaction: tx);
 
         // Currículos com resumo contam como análise concluída.
         db.Execute("""
@@ -183,7 +196,18 @@ public static class Schema
         MigrateDiscardExcludedRegionJobs(db, tx);
         MigrateIndeedActor(db, tx);
         MigrateBrazilJobsActor(db, tx);
+        MigrateAtsBoardsActors(db, tx);
         MigrateSameKey(db, tx);
+    }
+
+    /// <summary>Uma vez: a lista só de actors padrão (LinkedIn, Indeed, sites do Brasil) ganha Greenhouse, Lever e Ashby no fim; listas editadas ou com outros actors não são tocadas.</summary>
+    private static void MigrateAtsBoardsActors(SqliteConnection db, SqliteTransaction tx)
+    {
+        if (Marked(db, tx, "ats_boards_actors_v1_migrated")) return;
+        var value = db.ExecuteScalar<string?>("SELECT value FROM settings WHERE key='apify_actors_json'", transaction: tx);
+        if (Odradek.Core.Collector.ApifyActors.WithAtsBoards(value) is { } updated)
+            db.Execute("UPDATE settings SET value=@updated WHERE key='apify_actors_json'", new { updated }, tx);
+        Mark(db, tx, "ats_boards_actors_v1_migrated");
     }
 
     /// <summary>Uma vez: quem está com a lista padrão anterior (LinkedIn + Indeed) ganha o actor de vagas do Brasil; listas editadas não são tocadas.</summary>

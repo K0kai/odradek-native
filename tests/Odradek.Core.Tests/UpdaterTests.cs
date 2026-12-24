@@ -324,4 +324,16 @@ public sealed class UpdaterTests : IDisposable
         var now = new DateTime(2026, 11, 24, 12, 0, 0, DateTimeKind.Utc);
         Assert.True(Updater.IsIdle(false, false, false, false, DateTime.MinValue, now, TimeSpan.FromMinutes(5)));
     }
+
+    [Fact]
+    public void The_wait_names_every_reason_that_holds_the_swap()
+    {
+        var now = new DateTime(2026, 11, 24, 12, 0, 0, DateTimeKind.Utc);
+        var reason = Updater.WaitingFor(true, true, false, false, now.AddSeconds(-60), now, TimeSpan.FromMinutes(5));
+        Assert.Contains("janela aberta", reason);
+        Assert.Contains("fila ou candidatura", reason);
+        Assert.Contains("menos de 5 min", reason);
+        Assert.DoesNotContain("coleta", reason);
+        Assert.Equal("", Updater.WaitingFor(false, false, false, false, now.AddSeconds(-600), now, TimeSpan.FromMinutes(5)));
+    }
 }

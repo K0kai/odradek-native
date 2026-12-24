@@ -54,7 +54,9 @@ public sealed record CandidateFact(string Id, string Label, string Value);
 public sealed record BrowserCookie(string Name, string Value, string Domain, string Path, double? ExpirationDate, bool Secure, bool HttpOnly, string SameSite);
 
 /// <summary>Resultado da execução de uma ação na página.</summary>
-public sealed record ActionOutcome(bool Ok, string Detail = "");
+/// <param name="Offered">Escolha recusada: as opções que a lista mostrou, quando são a lista inteira (senão <c>null</c>).</param>
+/// <param name="Html">Escolha recusada: a página com a lista ainda aberta, para corrigir a leitura.</param>
+public sealed record ActionOutcome(bool Ok, string Detail = "", IReadOnlyList<string>? Offered = null, string Html = "");
 
 /// <summary>Opções de abertura do navegador da candidatura.</summary>
 /// <param name="Visible">Janela na tela (login feito pelo usuário no próprio navegador da automação); senão fica fora dela.</param>

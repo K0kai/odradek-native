@@ -212,7 +212,7 @@ public class PersonalQuestionsTests
     }
 
     [Fact]
-    public void An_answer_that_is_not_saved_lives_in_memory_only_until_the_restarted_run_uses_it()
+    public void An_answer_that_is_not_saved_lives_in_memory_only_and_serves_every_attempt_of_the_run_until_it_finishes()
     {
         using var t = new TempDb();
         var store = new ApplyStore(t.Db);
@@ -222,9 +222,17 @@ public class PersonalQuestionsTests
         Assert.Equal(ApplyStates.Pending, store.Get(id)!.State);
         Assert.DoesNotContain(store.SavedAnswers(), a => a.Question == "Nome do gato");
 
-        var held = ApplyRuntime.TakeUnsaved(id);
+        var held = ApplyRuntime.UnsavedFor(id);
         Assert.Equal("Mia", Assert.Single(held).Value); // só a que não foi salva
-        Assert.Empty(ApplyRuntime.TakeUnsaved(id)); // usada uma vez e esquecida
+        // A execução recomeça a cada pergunta nova: uma segunda tentativa ainda tem a resposta, e a próxima resposta soma à anterior.
+        Assert.Equal("Mia", Assert.Single(ApplyRuntime.UnsavedFor(id)).Value);
+        store.SetState(id, ApplyStates.Question, "1 pergunta");
+        store.Answer(id, new Dictionary<string, string> { ["Pretensão (vaga)"] = "3000" }, notSaved: new HashSet<string> { "Pretensão (vaga)" });
+        var both = ApplyRuntime.UnsavedFor(id);
+        Assert.Equal(2, both.Count);
+        Assert.Equal("Mia", both["Nome do gato"]);
+        ApplyRuntime.ForgetUnsaved(id);
+        Assert.Empty(ApplyRuntime.UnsavedFor(id)); // terminada, esquecida
     }
 
     [Fact]

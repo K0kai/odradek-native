@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Dapper;
 using Odradek.Core.Actions;
 using Odradek.Core.Ai;
@@ -177,11 +178,50 @@ public sealed class Assistant(Database db, AiClient ai, Func<string, string>? se
         return output;
     }
 
+    /// <summary>Com histórico, o modelo copiava o empregador, o exemplo e a frase de abertura da resposta anterior em toda resposta nova.</summary>
+    public const string NoRepeatRule = """
+Do not repeat yourself: the Assistant turns above are answers already given.
+- Do not reuse the employer, project, example or opening sentence of an earlier answer unless this question asks about it or nothing else in the context fits.
+- When several roles or projects in the context fit, use one that the earlier answers did not use.
+- If this question was already asked, give another version in different words instead of copying the earlier answer.
+""";
+
+    private static readonly HashSet<string> EnglishWords = new(StringComparer.Ordinal)
+    {
+        "the", "you", "your", "have", "has", "with", "what", "which", "how", "why", "are", "is", "of", "to", "and", "for", "this", "that", "years",
+        "experience", "please", "if", "so", "been", "would", "can", "will", "our", "we", "describe", "tell", "about", "any", "or", "from", "when", "where",
+    };
+
+    private static readonly HashSet<string> PortugueseWords = new(StringComparer.Ordinal)
+    {
+        "você", "voce", "seu", "sua", "seus", "suas", "que", "qual", "quais", "como", "por", "para", "com", "em", "tem", "tiver", "anos", "experiência", "experiencia",
+        "uma", "um", "sim", "não", "nao", "já", "mais", "ou", "quando", "onde", "descreva", "conte", "sobre", "nos", "nas", "dos", "das", "pelo", "pela",
+    };
+
+    /// <summary>"en" ou "pt" pelo texto da pergunta; vazio quando é curto demais ou não decide ("Cidade", "Nome"). Sem isto o modelo seguia o idioma do contexto do candidato (em português) e não o da pergunta.</summary>
+    public static string QuestionLanguage(string question)
+    {
+        var words = Regex.Matches(question.ToLowerInvariant(), @"\p{L}+").Select(m => m.Value).ToList();
+        var english = words.Count(EnglishWords.Contains);
+        var portuguese = words.Count(PortugueseWords.Contains) + (question.Any(c => "ãõçáéíóúâêô".Contains(char.ToLowerInvariant(c))) ? 2 : 0);
+        if (portuguese >= 2 && portuguese > english) return "pt";
+        if (english >= 2 && english > portuguese) return "en";
+        return "";
+    }
+
+    /// <summary>Instrução do idioma da resposta escrita em frases; vazia quando a pergunta não diz o idioma.</summary>
+    public static string LanguageRule(string question) => QuestionLanguage(question) switch
+    {
+        "en" => "The question is in English: write the whole answer in English, even though the candidate context is in Portuguese. Translate facts from the context instead of copying Portuguese sentences.",
+        "pt" => "A pergunta está em português: write the whole answer in Brazilian Portuguese, even if the job description or part of the context is in English.",
+        _ => "",
+    };
+
     public static string BuildPrompt(string question, string context, IReadOnlyList<Turn>? history = null)
     {
         var historyBlock = "";
         if (history is { Count: > 0 })
-            historyBlock = "Prior turns in this chat:\n" + string.Join("\n", history.Select(t => $"{(t.Role == "user" ? "User" : "Assistant")}: {t.Content}")) + "\n\n";
+            historyBlock = "Prior turns in this chat:\n" + string.Join("\n", history.Select(t => $"{(t.Role == "user" ? "User" : "Assistant")}: {t.Content}")) + "\n" + NoRepeatRule + "\n\n";
         return $"""
 You help a job applicant fill application form fields.
 Reply with ONLY the value they should paste into the form (or a short ready-to-paste answer).
@@ -192,6 +232,8 @@ First decide what kind of question this is:
 A) A question about the candidate (personal data, history, experience, availability, preferences). If the context is insufficient, reply with a single short sentence starting with "FALTA:" (or "MISSING:" if the question is in English) naming exactly what is missing — do not invent a guess.
 - A project, employer or skill appearing in the context does not imply any condition the question asks about: that it was built with AI or with a given tool, that the candidate led it, its scale, its results. Attach such a condition only when the context states it for that very item. Otherwise it is missing: a different project or employer that merely fits the question is not an answer.
 - Never fill a gap in the candidate's own experience with generic wording such as "in similar scenarios", "typically", "in projects like this" or "what usually breaks". Either the context says what happened, or reply FALTA/MISSING.
+- Being employed right now is answered only by a job in the context that is marked as current (is_current true, "present" or "atual" on an EMPLOYER) and not contradicted by another line. A "current company" line that conflicts with a job that already ended, a personal, open-source, portfolio or academic project marked "atual"/"present", or a study period is NOT employment. If it is not clear, reply FALTA/MISSING.
+- A language level is given exactly as the context writes it ("fluente", "avançado", "C2"). Never convert one scale into another and never name a CEFR level (A1 to C2) the context does not state: "fluente" or "fluent" is not C1. If the question asks for a level the context does not give, reply FALTA/MISSING.
 B) A hypothetical, technical, or case question that asks how the candidate WOULD solve, design, verify, debug, prioritize, or decide something, or what they know or think about a technical topic. It tests reasoning, so answer it:
 - Use sound general professional knowledge, in the first person ("Eu verificaria…" / "I would check…"). It does not need to be in the candidate context.
 - Not knowing the company's or product's internals is NEVER a reason to reply FALTA or MISSING. Do not claim to know them: state a brief assumption, or say what you would confirm first, and still give the approach.

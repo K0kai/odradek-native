@@ -14,7 +14,8 @@ public sealed record RescueStepAction(ApplyAction? Page = null, RescueAction? Di
 public sealed record RescueStep(string Status, string Notes, IReadOnlyList<RescueStepAction> Actions, string Rejected = "", OpenQuestion? Question = null);
 
 /// <summary>O que o resgate conseguiu: a página andou (<see cref="Progressed"/>) ou há perguntas para o usuário.</summary>
-public sealed record RescueResult(bool Progressed, string Summary, IReadOnlyList<OpenQuestion> Questions);
+/// <param name="Outage">A IA caiu antes de o resgate mudar a página: não é a página que está travada.</param>
+public sealed record RescueResult(bool Progressed, string Summary, IReadOnlyList<OpenQuestion> Questions, Odradek.Core.Ai.AiUnavailableException? Outage = null);
 
 /// <summary>
 /// Última tentativa antes de a candidatura travar: a IA enxerga a tela (captura da parte visível) e opera a página uma ação por vez,
@@ -39,6 +40,9 @@ public sealed partial class ApplyRescue(
 
     /// <summary>O texto parece o botão que envia a candidatura (o resgate nunca o aciona).</summary>
     public static bool LooksLikeSend(string label) => SendLabel().IsMatch(label ?? "");
+
+    /// <summary>"Importar novo arquivo" (Sólides): troca todos os dados já cadastrados pelos lidos do arquivo.</summary>
+    public static bool LooksLikeOverwrite(string label) => ActionValidator.Fold(label ?? "").Contains("importar novo arquivo", StringComparison.Ordinal);
 
     public static JsonObject Schema() => new()
     {
@@ -77,6 +81,7 @@ How to act:
 Candidate facts (id | label | value):
 
 """);
+        if (ApplyPrompt.SiteHint(page.Url) is { Length: > 0 } hint) builder.Append("\nAbout this site: ").Append(hint).Append('\n');
         foreach (var fact in facts.Where(f => f.Id != "cover_letter"))
             builder.Append($"{fact.Id} | {fact.Label} | {Text.Take(fact.Value.Replace('\n', ' '), 100)}\n");
         if (answered.Count > 0)
@@ -119,7 +124,7 @@ Candidate facts (id | label | value):
     public static List<string> Allowed(IReadOnlyList<CandidateFact> facts, IEnumerable<string> answered) =>
         facts.Where(f => f.Id != "cover_letter" && f.Value.Length is > 0 and <= 200).Select(f => f.Value).Concat(answered).Where(v => v.Length > 0).ToList();
 
-    private static double Coordinate(JsonNode? node) => node is JsonValue v && double.TryParse(v.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d)
+    private static double Coordinate(JsonNode? node) => node is JsonValue v && double.TryParse(v.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) && double.IsFinite(d)
         ? Math.Clamp(d, 0, 1000) : -1;
 
     /// <summary>Confere a resposta da IA contra a página e os valores permitidos. Tudo que foge das regras vira <see cref="RescueStep.Rejected"/>.</summary>
@@ -160,6 +165,7 @@ Candidate facts (id | label | value):
                 if (element.Kind is "radio" or "checkbox" or "select" or "option")
                     return Reject($"\"{Text.Take(element.Label, 40)}\" responde uma pergunta: use ask_user");
                 if (LooksLikeSend(element.Label)) return Reject($"\"{Text.Take(element.Label, 40)}\" envia a candidatura: o resgate não envia");
+                if (LooksLikeOverwrite(element.Label)) return Reject($"\"{Text.Take(element.Label, 40)}\" substitui os dados guardados no site");
                 return new RescueStep("act", notes, [new(new ApplyAction("click", element.Id, Reason: "rescue"))]);
 
             case "click_point":
@@ -245,7 +251,9 @@ Candidate facts (id | label | value):
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 log($"Resgate: a IA não conseguiu olhar a página ({Text.Take(ex.Message, 160)})");
-                return new RescueResult(false, "a IA não respondeu", []);
+                // O que as rodadas anteriores já destravaram vale: o laço normal continua dali (vaga 2764: janela fechada, 503 na rodada seguinte).
+                if (done.Count > 0 && page.Fingerprint() != start) return new RescueResult(true, Summary(), []);
+                return new RescueResult(false, "a IA não respondeu", [], ex as Odradek.Core.Ai.AiUnavailableException);
             }
 
             var step = Validate(reply, page, facts, allowed, questionText);
@@ -276,6 +284,10 @@ Candidate facts (id | label | value):
                     : await session.RescueActAsync(action.Direct!, ct);
                 var what = action.Page is { } p ? $"{p.Op} {p.Id}" : $"{action.Direct!.Op} {Text.Take(action.Direct.Text, 30)}".Trim();
                 if (!outcome.Ok) { log($"Resgate: falhou {what}: {outcome.Detail}"); local.Add($"rescue: {what} failed ({Text.Take(outcome.Detail, 100)})"); break; }
+                // O que foi clicado fica no log: sem isto não dá para saber se o clique acertou o botão.
+                var target = action.Page is { } clicked ? $"\"{Text.Take(page.Find(clicked.Id)?.Label ?? "", 40)}\""
+                    : action.Direct!.Op == "click_point" ? $"({action.Direct.X:0},{action.Direct.Y:0}) {outcome.Detail}" : "";
+                log($"Resgate: executou {what} {target}".TrimEnd());
                 local.Add($"rescue: {what}: {Text.Take(step.Notes, 100)}");
                 done.Add(Text.Take($"{what}", 60));
                 await Task.Delay(_pause(), ct);

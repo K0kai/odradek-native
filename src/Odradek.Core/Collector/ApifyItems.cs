@@ -60,9 +60,10 @@ public static partial class ApifyItems
         }
         var state = S(First(item, "jobState", "jobStatus", "listingStatus")).Trim().ToLowerInvariant();
         if (state is "closed" or "expired" or "inactive" or "filled" or "archived") return true;
-        // Prazo de candidatura (validThrough) já passado; um dia de folga para o fuso que o actor não informa.
-        if (item["validThrough"] is JsonValue deadline && deadline.TryGetValue<string>(out var until) && Clock.TryParse(until, out var limit) && limit < DateTime.UtcNow.AddDays(-1))
-            return true;
+        // Prazo de candidatura (validThrough; date_valid_through nos ATS da Fantastic.jobs) já passado; um dia de folga para o fuso que o actor não informa.
+        foreach (var key in new[] { "validThrough", "date_valid_through" })
+            if (item[key] is JsonValue deadline && deadline.TryGetValue<string>(out var until) && Clock.TryParse(until, out var limit) && limit < DateTime.UtcNow.AddDays(-1))
+                return true;
         return TextIndicatesClosed(string.Join(' ', ClosedBlobKeys.Select(key => Text.Truthy(item[key]) ? S(item[key]) : "")));
     }
 
@@ -130,8 +131,8 @@ public static partial class ApifyItems
             var url = ItemUrl(item);
             var title = S(First(item, "title", "position", "positionName", "jobTitle", "displayTitle")).Trim();
             if (url.Length == 0 || title.Length == 0) continue;
-            var description = S(First(item, "descriptionText", "descriptionHtml", "description", "jobDescription", "jobDescriptionHTML", "descriptionSnippet"));
-            var companyNode = First(item, "companyName", "company", "companyDetails", "jobSourceName");
+            var description = S(First(item, "descriptionText", "descriptionHtml", "description", "jobDescription", "jobDescriptionHTML", "descriptionSnippet", "description_text", "description_html"));
+            var companyNode = First(item, "companyName", "company", "companyDetails", "jobSourceName", "organization");
             var company = companyNode is JsonObject co ? S(First(co, "name", "display_name")) : S(companyNode);
             var locationNode = First(item, "formattedLocation", "location", "jobLocation");
             string location;
@@ -142,13 +143,14 @@ public static partial class ApifyItems
                     : S(First(lo, "fullAddress", "display_name", "name"));
             }
             else location = S(locationNode);
+            if (location.Length == 0) location = AtsLocation(item);
             if (location.Length == 0)
             {
                 var city = S(First(item, "jobLocationCity", "city")).Trim();
                 var state = S(First(item, "jobLocationState", "state")).Trim();
                 location = string.Join(", ", new[] { city, state }.Where(p => p.Length > 0));
             }
-            var postedNode = First(item, "postedAt", "publishedAt", "datePosted", "date", "pubDate");
+            var postedNode = First(item, "postedAt", "publishedAt", "datePosted", "date", "pubDate", "date_posted");
             string? postedText;
             var ageNode = postedNode;
             if (IsNumber(postedNode) && NumberOf(postedNode!) > 10_000_000_000)
@@ -177,6 +179,74 @@ public static partial class ApifyItems
                 .Select(r => r.Job).ToList();
         }
         return results.Select(r => r.Job).ToList();
+    }
+
+    private static string PlaceList(JsonNode? node)
+    {
+        var parts = node switch
+        {
+            JsonArray array => array.Select(S),
+            JsonValue => S(node).Split(','),
+            _ => [],
+        };
+        return string.Join(", ", parts.Select(part => part.Trim()).Where(part => part.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Local das vagas dos ATS da Fantastic.jobs (<c>locations_normalized</c>, lista "Cidade, Região, País"). Vaga remota sai como "Remote (restrição)":
+    /// a região a que o trabalho remoto se limita (<c>ai_remote_location_normalized</c>) ou, sem ela, onde a empresa lista a vaga, para a elegibilidade
+    /// geográfica barrar "só EUA". Remota sem lugar nenhum fica "Remote".
+    /// </summary>
+    internal static string AtsLocation(JsonObject item)
+    {
+        var places = PlaceList(item["locations_normalized"]);
+        if (places.Length == 0) places = S(item["locations_alt"]).Trim();
+        if (!Text.NormalizeText(S(item["ai_work_arrangement"])).StartsWith("remote", StringComparison.Ordinal)) return Text.Take(places, 200);
+        var restriction = PlaceList(item["ai_remote_location_normalized"]);
+        if (restriction.Length == 0) restriction = PlaceList(item["ai_remote_location"]);
+        if (restriction.Length == 0) restriction = places;
+        return restriction.Length == 0 ? "Remote" : Text.Take($"Remote ({restriction})", 200);
+    }
+
+    // Remoto dito no local, no título, nas etiquetas ou no campo de modelo ("100% Home Office", "Remoto", "% Remoto").
+    [GeneratedRegex(@"home ?office|\bremot[oa]s?\b|\bremote\b|teletrabalho|trabalho a distancia|\banywhere\b", RegexOptions.CultureInvariant)]
+    private static partial Regex RemoteWord();
+
+    // Na descrição só frases que afirmam o modelo: "remoto" solto ali pode ser "não é remoto" ou "híbrido, com dias remotos".
+    // O texto chega por NormalizeText (minúsculo, sem acento, pontuação vira espaço): "100% Home Office" é "100 home office".
+    [GeneratedRegex(@"\b100 (?:remot[oa]|home ?office|online)\b|\b(?:trabalho|vaga|atuacao|modelo|modalidade|regime|formato)(?: de trabalho)? (?:100 )?(?:remot[oa]|home ?office)\b|\bhome ?office integral\b|\bfully remote\b|\bremote first\b", RegexOptions.CultureInvariant)]
+    private static partial Regex RemoteStatement();
+
+    /// <summary>A vaga diz que é remota? O campo de modelo explícito ("onsite", "hybrid") decide; sem ele, vale o texto.</summary>
+    public static bool LooksRemote(JsonObject item)
+    {
+        var modality = Text.NormalizeText(S(item["workModality"] ?? item["workModel"] ?? item["jobType"]));
+        if (modality is "remote" or "remoto") return true;
+        if (modality is "onsite" or "hybrid" or "presencial" or "hibrido") return false;
+        var tags = item["tags"] is JsonArray list ? string.Join(' ', list.Select(S)) : "";
+        if (RemoteWord().IsMatch(Text.NormalizeText($"{modality} {S(item["location"])} {S(item["title"])} {tags}"))) return true;
+        return RemoteStatement().IsMatch(Text.NormalizeText(S(First(item, "description", "descriptionSnippet"))));
+    }
+
+    /// <summary>
+    /// Actors que ignoram o filtro de modelo/cidade (o brazil-jobs-scraper devolve presenciais de outros estados na busca "remote"): fica só o
+    /// que bate com a busca. Busca remota → só vagas que dizem ser remotas; busca na cidade → vagas da cidade ou remotas. Itens sem título
+    /// (o registro de diagnóstico) passam: a normalização já os ignora.
+    /// </summary>
+    public static (List<JsonNode?> Kept, int Dropped) KeepRequestedPlace(IReadOnlyList<JsonNode?> items, string modality, string city)
+    {
+        var wantedCity = Text.NormalizeText(city);
+        if (modality != "remote" && wantedCity.Length == 0) return (items.ToList(), 0);
+        bool Keep(JsonNode? node)
+        {
+            if (node is not JsonObject item || !Text.Truthy(First(item, "title", "position", "positionName", "jobTitle"))) return true;
+            if (LooksRemote(item)) return true;
+            if (modality == "remote") return false;
+            var place = Text.NormalizeText($"{S(item["location"])} {S(item["city"])}");
+            return $" {place} ".Contains($" {wantedCity} ", StringComparison.Ordinal);
+        }
+        var kept = items.Where(Keep).ToList();
+        return (kept, items.Count - kept.Count);
     }
 
     /// <summary>Vagas da Índia e de título na lista negra saem antes de entrar na coleta (mesmas regras da triagem).</summary>

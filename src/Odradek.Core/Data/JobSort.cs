@@ -65,6 +65,10 @@ public static class JobSort
     });
 
     /// <summary>Meia-noite de um dia de Brasília, em UTC (<c>datetime(y, m, d, tzinfo=BRASILIA)</c>); <c>null</c> se a data for inválida.</summary>
+    /// <summary>A data do calendário em Brasília para um instante UTC (o "hoje" do resumo diário).</summary>
+    public static DateOnly BrasiliaDate(DateTime utc) =>
+        DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc.ToUniversalTime(), DateTimeKind.Utc), Brasilia.Value));
+
     private static DateTime? DayStartUtc(string? raw)
     {
         var text = (raw ?? "").Trim();

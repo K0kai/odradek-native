@@ -182,6 +182,16 @@ public static class LinkedInSearch
         return blob.Contains("{{keyword", StringComparison.Ordinal) || blob.Contains("{{location", StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// O modelo do actor usa o local da busca? Sem isso (os ATS da Fantastic.jobs, só vagas remotas), repetir a busca por local seria pagar a mesma
+    /// consulta várias vezes: o planejador faz uma só por cargo.
+    /// </summary>
+    public static bool CustomActorUsesLocation(JsonObject actor)
+    {
+        var blob = actor["input_template"] is JsonObject or JsonArray ? actor["input_template"]!.ToJsonString() : "";
+        return new[] { "{{location", "{{city}}", "{{work_modality}}", "{{country_code}}", "{{locations}}" }.Any(placeholder => blob.Contains(placeholder, StringComparison.Ordinal));
+    }
+
     /// <summary>Locais das buscas custom: os do painel sem repetir sinônimos, sempre com "remote", o país e a cidade (no máximo 3).</summary>
     public static List<string> CustomSearchLocations(IReadOnlyDictionary<string, string> cfg)
     {
@@ -307,7 +317,8 @@ public static class LinkedInSearch
             if (S(actor["input_mode"]) != "linkedin_search")
             {
                 if (customLocations is { Count: > 0 } && CustomActorUsesSearchPlaceholders(actor))
-                    groups.Add(PlanCustomActorRuns(actor, active, fallbackKeywords ?? [], UsesCityAndModality(actor) ? CityAndModalityLocations(customLocations) : customLocations));
+                    groups.Add(PlanCustomActorRuns(actor, active, fallbackKeywords ?? [],
+                        UsesCityAndModality(actor) ? CityAndModalityLocations(customLocations) : CustomActorUsesLocation(actor) ? customLocations : ["remote"]));
                 else groups.Add([new PlannedRun(actor, null, null)]);
                 continue;
             }

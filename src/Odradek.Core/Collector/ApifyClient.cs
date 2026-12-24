@@ -125,7 +125,7 @@ public sealed class ApifyClient(HttpClient http)
         log("info", $"Iniciando actor {label} ({actorId}); quantidade solicitada: {(runInput["count"] is { } c ? Text.PyStrRaw(c) : "definida pelo template")}.");
         // O limite da busca vale de verdade: maxItems faz o actor (pago por resultado) parar de cobrar no teto e, no fim, o excedente é cortado aqui.
         var limit = RunLimit(actor);
-        var started = await FetchJsonAsync($"{ApifyActors.Api}/actors/{LinkedInSearch.QuotePlus(actorId)}/runs?maxItems={limit}", runInput.ToJsonString(), token, 45).ConfigureAwait(false);
+        var started = await FetchJsonAsync($"{ApifyActors.Api}/actors/{LinkedInSearch.QuotePlus(actorId)}/runs?maxItems={limit}{ChargeCap(actor, limit)}", runInput.ToJsonString(), token, 45).ConfigureAwait(false);
         var run = Data(started);
         var runId = Text.PyStr(run["id"]);
         var datasetId = Text.PyStr(run["defaultDatasetId"]);
@@ -145,7 +145,16 @@ public sealed class ApifyClient(HttpClient http)
         if (status != "SUCCEEDED") throw CollectorException.Runtime($"Apify ({label}) encerrada com status {status}.");
         if (datasetId.Length == 0) throw CollectorException.Runtime($"Apify ({label}) não produziu dataset.");
         var items = await FetchJsonAsync($"{ApifyActors.Api}/datasets/{LinkedInSearch.QuotePlus(datasetId)}/items?clean=1", bearer: token, timeoutSeconds: 45).ConfigureAwait(false);
-        var normalized = ApifyItems.Normalize((items as JsonArray)?.ToList() ?? [], label, LinkedInSearch.MaxAgeDays(cfg), LinkedInSearch.PreferredCountries(cfg), log);
+        var raw = (items as JsonArray)?.ToList() ?? [];
+        // Actor com cidade e modelo em campos próprios: ele nem sempre respeita o filtro (o brazil-jobs-scraper ignora "remote").
+        if (LinkedInSearch.UsesCityAndModality(actor) && actor["_ctx"] is JsonObject context)
+        {
+            var (modality, city) = ApifyActors.CityAndModality(Text.PyStr(context["location"]));
+            (raw, var dropped) = ApifyItems.KeepRequestedPlace(raw, modality, city);
+            if (dropped > 0)
+                log("info", $"Actor {label}: {dropped} vaga(s) descartada(s) por não serem {(modality == "remote" ? "remotas" : $"de {city} nem remotas")} (o actor não aplicou o filtro).");
+        }
+        var normalized = ApifyItems.Normalize(raw, label, LinkedInSearch.MaxAgeDays(cfg), LinkedInSearch.PreferredCountries(cfg), log);
         if (normalized.Count > limit)
         {
             log("info", $"Actor {label}: devolveu {normalized.Count} vaga(s); mantidas as {limit} primeiras (limite da busca).");
@@ -154,6 +163,16 @@ public sealed class ApifyClient(HttpClient http)
         log("success", $"Actor {label}: {normalized.Count} vaga(s) úteis.");
         return normalized;
     }
+
+    /// <summary>
+    /// Teto de cobrança da execução (<c>maxTotalChargeUsd</c>) para actors pagos por vaga cujo preço está no actor (<c>item_price_usd</c>, o máximo da tabela):
+    /// vaga a vaga mais a taxa de início. É a garantia de que um actor que ignore o <c>maxItems</c> (os ATS têm mínimo de 200 no próprio filtro) não cobra
+    /// mais que a quantidade do painel.
+    /// </summary>
+    internal static string ChargeCap(JsonObject actor, int limit) =>
+        ApifyActors.PositiveUsd(actor["item_price_usd"]) is { } price
+            ? "&maxTotalChargeUsd=" + FormatMoney(Math.Ceiling(Math.Round((limit * price + 0.01) * 1000, 6)) / 1000, 3)
+            : "";
 
     /// <summary>Quantidade pedida para a execução (<c>count</c> do actor, de 1 a 100; 25 se faltar).</summary>
     public static int RunLimit(JsonObject actor) =>

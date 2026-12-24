@@ -13,11 +13,14 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
 {
     public sealed record Answered(ApplyAction Action, string Question, string Answer, string Source);
 
-    [GeneratedRegex(@"^\s*(FALTA|MISSING)\s*:", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^\s*(FALTA|MISSING)\s*(:|[.!]|$)", RegexOptions.IgnoreCase)]
     private static partial Regex Missing();
 
     [GeneratedRegex(@"\*\s*(—|$)")]
     private static partial Regex RequiredGroup();
+
+    /// <summary>Marca da pergunta que a página não mostrou: a resposta a ela nunca fica salva (o campo pode ser outro na próxima).</summary>
+    public const string UnseenQuestion = "a página não mostrou a pergunta deste campo";
 
     private readonly Dictionary<string, string> _cache = userAnswers
         .GroupBy(a => ApplyStore.NormalizeQuestion(a.Question)).ToDictionary(g => g.Key, g => g.First().Answer, StringComparer.Ordinal);
@@ -41,6 +44,20 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
         element.Kind is "select" or "radio" or "combobox" && SensitiveFields.DeclaredOption(element.OptionList, declared) is { } option
             ? new ApplyAction("choose", element.Id, option, "answer", element.Label) : null;
 
+    /// <summary>Alguma destas tecnologias aparece nos dados do candidato (para a pergunta dada)? Sem isto a resposta de anos não é conferida.</summary>
+    public Func<string, IReadOnlyList<string>, bool>? Mentions { get; set; }
+
+    /// <summary>
+    /// As tecnologias aparecem no texto: cada termo vale se todas as suas palavras (3 letras ou mais) estão nele, como palavras inteiras.
+    /// "Ionic" só vale se "Ionic" está lá; "desenvolvimento backend" vale com as duas palavras em qualquer lugar.
+    /// </summary>
+    public static bool MentionsAny(string context, IReadOnlyList<string> skills) =>
+        skills.Any(skill =>
+        {
+            var words = Regex.Split(skill, @"\s+").Where(w => w.Length >= 3 || skill.Trim().Split(' ').Length == 1).ToList();
+            return words.Count > 0 && words.All(w => Regex.IsMatch(context, $@"(?<![\p{{L}}\p{{N}}]){Regex.Escape(w)}(?![\p{{L}}\p{{N}}#+])", RegexOptions.IgnoreCase));
+        });
+
     /// <summary>A vaga da candidatura em curso: acompanha a pergunta de salário.</summary>
     public ApplyJob? Job { get; set; }
 
@@ -58,15 +75,32 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
         var open = new List<OpenQuestion>();
         foreach (var element in elements)
         {
+            // Obrigatório para o site ou com o erro dele na tela: o campo que o site não marca ('* obrigatório' no fim do rótulo) e recusa continua segurando a página.
+            var needed = element.Required || element.Error.Length > 0;
             var question = QuestionText(element);
+            // Grupos de escolha diferentes com o mesmo rótulo: o rótulo é o título da seção ("3.Questions"), não a pergunta. Só você responde,
+            // olhando a janela; o campo e a vaga vão no texto para a resposta salva não valer para outro.
+            var sameLabel = element.Kind == "radio" && elements.Count(e => e.Kind == "radio" && e.Label == element.Label) > 1;
+            if (sameLabel) question = $"{question} ({UnseenQuestion}; confira na janela da candidatura: {Job?.JobId}/{element.Id})";
             if (question.Length == 0)
             {
-                if (element.Required) open.Add(new OpenQuestion(element.Id, "(campo obrigatório sem rótulo)", element.OptionList, true));
+                if (needed) open.Add(new OpenQuestion(element.Id, "(campo obrigatório sem rótulo)", element.OptionList, true));
                 continue;
             }
             if (_cache.TryGetValue(ApplyStore.NormalizeQuestion(question), out var saved) && ToAction(element, saved) is { } fromUser)
             {
                 answered.Add(new Answered(fromUser, question, saved, "user"));
+                continue;
+            }
+            if (sameLabel)
+            {
+                open.Add(new OpenQuestion(element.Id, question, element.OptionList, needed));
+                continue;
+            }
+            if (SensitiveFields.IsSalary(element) || SensitiveFields.IsOwnCompensation(question))
+            {
+                // Pretensão salarial, salário e benefícios atuais ou do último emprego: sempre você, vaga a vaga.
+                open.Add(new OpenQuestion(element.Id, question, element.OptionList, true));
                 continue;
             }
             if (SensitiveFields.PersonalCategory(question) is { } category)
@@ -85,17 +119,11 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                     open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, true));
                 continue;
             }
-            if (SensitiveFields.IsSalary(element) || SensitiveFields.IsOwnCompensation(question))
-            {
-                // Pretensão salarial, salário e benefícios atuais ou do último emprego: sempre você, vaga a vaga.
-                open.Add(new OpenQuestion(element.Id, question, element.OptionList, true));
-                continue;
-            }
             if (ActionValidator.UnreadableQuestion(element))
             {
                 // A página não deu a pergunta, só uma das opções ("Não", "Remota"): o Assistente responderia a outra coisa.
-                open.Add(new OpenQuestion(element.Id, $"{question} (a página não mostrou a pergunta deste campo; confira na janela da candidatura)",
-                    element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, element.Required));
+                open.Add(new OpenQuestion(element.Id, $"{question} ({UnseenQuestion}; confira na janela da candidatura)",
+                    element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
                 continue;
             }
             if (SensitiveFields.IsHeardFrom(question))
@@ -105,35 +133,41 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 if (source.Length > 0 && element.Kind is not "checkbox" && ToAction(element, source) is { } fromSource)
                     answered.Add(new Answered(fromSource, question, source, "job-source"));
                 else
-                    open.Add(new OpenQuestion(element.Id, question, element.OptionList, element.Required));
+                    open.Add(new OpenQuestion(element.Id, question, element.OptionList, needed));
                 continue;
             }
             // Um valor que o site trouxe e ninguém conferiu não pode seguir: sem resposta, a pergunta é sua mesmo em campo opcional.
-            var required = element.Required || SensitiveFields.IsYears(element) && element.Value.Length > 0;
+            var required = needed || SensitiveFields.IsYears(element) && element.Value.Length > 0;
             if (ActionValidator.IsWorkAuthorization(question))
             {
                 // Visto e autorização de trabalho: só a sua resposta (que fica salva); o Assistente não opina.
-                open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, element.Required));
+                open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
                 continue;
             }
             if (SensitiveFields.IsPersonalTies(question))
             {
                 // Parentes ou conhecidos na empresa, indicação: só a sua resposta, que fica salva.
-                open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, element.Required));
+                open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
+                continue;
+            }
+            if (SensitiveFields.IsEmploymentStatus(question))
+            {
+                // Empregado agora ou não: só a sua resposta, vaga a vaga (o perfil traz projetos "atuais" e uma empresa atual que pode estar velha).
+                open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
                 continue;
             }
             if (SensitiveFields.IsAvailability(element))
             {
                 // Disponibilidade e modelo de trabalho (remoto, presencial, híbrido, início, viagem): só a sua resposta, que fica salva.
                 // Caixa de uma pergunta de várias escolhas: a obrigatoriedade é da pergunta ("Disponibilidade * — Remota"), não da caixa.
-                var mandatory = element.Required || element.Error.Length > 0 || RequiredGroup().IsMatch(element.Label);
+                var mandatory = needed || element.Error.Length > 0 || RequiredGroup().IsMatch(element.Label);
                 open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, mandatory));
                 continue;
             }
             if (!allowConsent && ActionValidator.IsConsent(question) && element.Kind is "checkbox" or "radio" or "select" or "combobox")
             {
                 // Consentimento (política de privacidade, termos, LGPD) é decisão do usuário, em qualquer formato: a resposta dele fica salva.
-                open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, element.Required));
+                open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
                 continue;
             }
             var prompt = BuildQuestion(element, question, jobBlock);
@@ -145,6 +179,19 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 continue;
             }
             var text = (reply.Text ?? "").Trim().Trim('"');
+            // Anos de uma tecnologia que o perfil nem cita: o modelo pequeno inventava "2 anos" (Ionic, Cordova e Capacitor, vaga 2159).
+            // Número de anos só vale quando alguma das tecnologias da pergunta aparece nos dados do candidato; senão a pergunta é sua.
+            if (text.Length > 0 && !Missing().IsMatch(text) && SensitiveFields.IsYears(element) && Mentions is not null
+                && SensitiveFields.SkillsAsked(question) is { Count: > 0 } skills && !Mentions(question, skills))
+            {
+                open.Add(new OpenQuestion(element.Id, question, element.OptionList, required));
+                continue;
+            }
+            // Cargo pretendido sem resposta: o da própria vaga, em vez de perguntar.
+            if ((text.Length == 0 || Missing().IsMatch(text)) && element.Kind is "text" && SensitiveFields.IsDesiredPosition(question) && Job is { Title.Length: > 0 } target)
+                text = target.Title;
+            // A IA nem sempre obedece ao limite pedido: o que passou dele é cortado na última frase inteira.
+            if (ActionValidator.LengthLimit(element.Error) is { } cap) text = ActionValidator.FitLength(text, cap);
             if (text.Length == 0 || Missing().IsMatch(text) || ToAction(element, text) is not { } action)
             {
                 if (required || element.Kind is "textarea" || element.OptionList.Count > 0) open.Add(new OpenQuestion(element.Id, question, element.OptionList, required));
@@ -173,13 +220,23 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
             : element.Kind == "textarea"
                 ? "\n\nThis is a free-text answer field of a job application (motivation, how they work, a case, experience): write the answer the question asks for, in the candidate's voice, using the candidate context. Answer it — only reply FALTA/MISSING if it really asks for data, a document or a past event that the context does not have."
                 : "\n\nThis is a short single-line field: reply with the value only.";
+        // Resposta em frases (sem opção a copiar): no idioma da pergunta, não no do contexto (BEON: pergunta em inglês respondida em português). Só o rótulo decide, não a vaga.
+        if (choices.Count == 0 && element.Kind != "checkbox" && !AsksNumber(element) && Odradek.Core.Engines.Assistant.LanguageRule(element.Label.Length > 0 ? element.Label : question) is { Length: > 0 } language)
+            options += $"\n\n{language}";
         if (choices.Count == 0 && AsksNumber(element))
             options += " It takes a number only: reply with digits, with no words or units.";
         if (SensitiveFields.IsYears(element))
             options += "\n\nUse the dated experience with that specific skill in the context, and always round UP to the next whole year: any months of use count as at least 1, and 1 year 8 months is 2. If the context does not date that skill, reply MISSING.";
+        if (element.Kind == "text" && SensitiveFields.IsDesiredPosition(element.Label))
+            options += "\n\nThis asks which position the candidate is applying for: reply with the title of the job above, without location, company or codes. Never reply with an employer name.";
+        if (element.Kind == "textarea" && SensitiveFields.IsSummary(element.Label))
+            options += "\n\nThis asks for a written summary of qualifications (category C, not a specific fact): write 3 to 5 sentences in the candidate's voice, only with experience, skills and education stated in the context, most relevant to this job first. Do not reply FALTA/MISSING.";
         // Sem isto a mesma resposta recusada volta igual.
         if (element.Error.Length > 0 && element.Value.Length > 0)
             options += $"\n\nThe form rejected the value \"{Text.Take(element.Value, 200)}\" with the message \"{element.Error}\". Reply with the same information in the format the field accepts (often digits only).";
+        // Limite de tamanho recusado: a mesma resposta, mais curta, com folga sob o limite.
+        if (ActionValidator.LengthLimit(element.Error) is { } limit)
+            options += $"\n\nThe answer was too long: the field accepts at most {limit} characters. Write a shorter answer of at most {limit * 9 / 10} characters, keeping the most relevant points, and end it on a complete sentence.";
         return $"{jobBlock}\n\n{question}{options}";
     }
 

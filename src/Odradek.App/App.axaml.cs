@@ -70,7 +70,8 @@ public partial class App : Application
         if (Program.AutoUpdater is not { } updater) return;
         Program.Log($"Atualização automática ligada (versão {updater.Current}, feed {updater.Feed}).");
         _updates = new UpdateCoordinator(updater,
-            () => Dispatcher.UIThread.Invoke(() => _window?.IsVisible == true),
+            // Janela minimizada continua "visível" para o Avalonia e segurava a atualização para sempre: só conta a que o usuário está vendo.
+            () => Dispatcher.UIThread.Invoke(() => _window?.IsVisible == true && _window.WindowState != WindowState.Minimized),
             async () => { await Dispatcher.UIThread.InvokeAsync(() => QuitAsync(restartForUpdate: true)); return Quitting; });
         _updates.Start();
         _window?.AttachUpdates(_updates);

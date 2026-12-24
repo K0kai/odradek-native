@@ -75,6 +75,13 @@ function byId(id) {
   return null;
 }
 
+// A button inside the legend ("Apply with LinkedIn" next to "Personal Details") says nothing about the fields below it.
+function legendText(legend) {
+  let text = legend?.innerText || "";
+  for (const control of legend?.querySelectorAll("button, a, [role='button']") || []) text = text.replace(control.innerText, " ");
+  return text;
+}
+
 // Collect every text hint we can find about a field, including common component wrappers.
 function hints(el) {
   const parts = [el.name, el.id, el.placeholder, el.getAttribute("aria-label"),
@@ -86,7 +93,7 @@ function hints(el) {
     if (ids) parts.push(...ids.split(/\s+/).map((id) => byId(id)?.innerText));
   }
   const fieldset = el.closest("fieldset");
-  if (fieldset) parts.push(fieldset.querySelector("legend")?.innerText);
+  if (fieldset) parts.push(legendText(fieldset.querySelector("legend")));
   const group = el.closest("[role='group'], [role='radiogroup']");
   if (group) {
     parts.push(group.getAttribute("aria-label"));
@@ -178,8 +185,17 @@ function inEducationContext(el) {
 const NAME_KEYS = new Set(["firstName", "lastName", "fullName"]);
 const PRONUNCIATION_RE = /pronunc|phonetic|fonetic/;
 
+// "How did you hear about us? ... office location" mentions LinkedIn and a location, but asks for neither.
+const HEARD_FROM_RE = /\b(how did you (hear|find)|where did you (hear|find)|como (voce )?(soube|conheceu|ficou sabendo|encontrou)|onde (voce )?(viu|encontrou))\b/;
+// "Address line 2" is the complement: repeating the street there is wrong.
+const SECOND_LINE_RE = /\b(address (line )?2|line 2|endereco 2|complemento)\b/;
+// "Qual o nome da empresa do Grupo Telefonica na qual voce trabalha?" and "Em caso afirmativo, informe o nome da empresa" ask about
+// another company (or follow a yes/no answer): the user's own employer is not the answer, and writing it there is a false statement.
+const OTHER_COMPANY_RE = /\b(em caso (de resposta )?afirmativ|caso (tenha )?respond|se (sim|afirmativo)|if (yes|so)|if you answered|empresa (parceira|prestadora|fornecedora)|(do )?grupo [a-z]+|partner company|vendor|supplier)/;
+
 // A key that is not allowed is passed over, and matching goes on with the next alias or rule.
 function allowsKey(key, el) {
+  if (key === "currentCompany" && OTHER_COMPANY_RE.test(foldText(hints(el).join(" ")))) return false;
   // "Name pronunciation" asks how to say the name, not for the name.
   if (NAME_KEYS.has(key) && PRONUNCIATION_RE.test(foldText(hints(el).join(" ")))) return false;
   const education = Object.hasOwn(EDUCATION_PROPERTIES, key);
@@ -198,6 +214,7 @@ function allowsKey(key, el) {
 const WORK_AUTHORIZATION_RE = /\b(sponsorship|visas?|immigration|work (authori[sz]ation|permit)|authori[sz]ed|right to work|autorizacao (de|para) trabalh|autorizad[oa] a trabalhar|visto de trabalho)\b/;
 
 function matchKey(el, fields = []) {
+  if (HEARD_FROM_RE.test(foldText(hints(el).join(" ")))) return null;
   const parts = hints(el).map(normalizeHint).filter(Boolean);
   const aliases = fields.flatMap((field) => [
     { key: field.key, alias: field.label },
@@ -211,6 +228,7 @@ function matchKey(el, fields = []) {
   for (const item of aliases) {
     if (parts.includes(item.normalized)) return item.key;
   }
+  if (SECOND_LINE_RE.test(foldText(hints(el).join(" ")))) return null; // only an exact field of the user's fills it
   if (WORK_AUTHORIZATION_RE.test(foldText(hints(el).join(" ")))) return null;
   for (const item of aliases) {
     if (parts.some((part) => fitsKey(item.key, part) && ` ${part} `.includes(` ${item.normalized} `))) return item.key;

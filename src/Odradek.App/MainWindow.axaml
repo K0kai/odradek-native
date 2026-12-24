@@ -601,6 +601,8 @@
                         <Button x:Name="CopyJobButton" Content="Copiar vaga" Classes="icon menu" Tag="&#xE8C8;"/>
                         <Button x:Name="LetterGenerateButton" Content="Gerar carta" Classes="icon menu" Tag="&#xE70F;" IsVisible="False"
                                 ToolTip.Tip="Gera a carta de apresentação com a IA para esta vaga (vagas que a triagem não aprovou não têm carta)." />
+                        <Button x:Name="TailoredResumeButton" Content="Currículo para a vaga" Classes="icon menu" Tag="&#xE8A5;"
+                                ToolTip.Tip="Monta com a IA um currículo em PDF voltado a esta vaga, com prévia para revisar. Não muda o currículo das candidaturas automáticas." />
                         <Button x:Name="LetterTxtButton" Content="Carta em TXT" Classes="icon menu" Tag="&#xE8A5;"/>
                         <Button x:Name="LetterPdfButton" Content="Carta em PDF" Classes="icon menu" Tag="&#xEA90;"/>
                       </StackPanel>

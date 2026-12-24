@@ -14,13 +14,89 @@ public static class ApifyActors
 
     public static List<JsonObject> Defaults() =>
     [
-        new JsonObject
-        {
-            ["id"] = "curious_coder~linkedin-jobs-scraper", ["label"] = "LinkedIn Jobs", ["enabled"] = true, ["input_mode"] = "linkedin_search",
-        },
+        LinkedInActor(),
         IndeedActor(), // sem "count": a quantidade acompanha "Vagas por busca" do painel (apify_job_count)
         .. BrazilBoards.Select(board => BrazilJobsActor(board.Source, board.Label)),
+        .. AtsBoards.Select(board => AtsJobsActor(board.Id, board.Label)),
     ];
+
+    public static JsonObject LinkedInActor() => new()
+    {
+        ["id"] = "curious_coder~linkedin-jobs-scraper", ["label"] = "LinkedIn Jobs", ["enabled"] = true, ["input_mode"] = "linkedin_search",
+    };
+
+    /// <summary>Um actor em branco para o modelo próprio: o usuário troca o id e os nomes dos campos pelos do actor que escolheu na Apify Store.</summary>
+    public static JsonObject BlankActor() => new()
+    {
+        ["id"] = "", ["label"] = "Novo actor", ["enabled"] = true, ["input_mode"] = "custom",
+        ["input_template"] = new JsonObject { ["position"] = "{{keyword}}", ["location"] = "{{location}}", ["maxItems"] = "{{count_number}}" },
+    };
+
+    /// <summary>Os actors que a tela oferece em "Adicionar actor": cada um nasce já com o modelo certo e pode ser ajustado depois.</summary>
+    public static (string Label, Func<JsonObject> Create)[] Presets() =>
+    [
+        ("LinkedIn Jobs", LinkedInActor), ("Indeed", IndeedActor),
+        .. BrazilBoards.Select(board => (board.Label + " (Brasil)", (Func<JsonObject>)(() => BrazilJobsActor(board.Source, board.Label)))),
+        .. AtsBoards.Select(board => (board.Label + " (ATS)", (Func<JsonObject>)(() => AtsJobsActor(board.Id, board.Label)))),
+        ("Personalizado (em branco)", BlankActor),
+    ];
+
+    /// <summary>
+    /// Greenhouse, Lever e Ashby só têm API pública por empresa (<c>boards-api.greenhouse.io/v1/boards/{empresa}/jobs</c>, <c>api.lever.co/v0/postings/{empresa}</c>,
+    /// <c>api.ashbyhq.com/posting-api/job-board/{empresa}</c>): nenhuma busca entre empresas, e a lista de empresas não existe. Os actors da Fantastic.jobs
+    /// leem o índice deles (milhares de empresas por ATS) e filtram por cargo, então servem de busca.
+    /// </summary>
+    public static readonly (string Id, string Label)[] AtsBoards =
+    [
+        ("fantastic-jobs~greenhouse-jobs-api", "Greenhouse"), ("fantastic-jobs~lever-co-jobs-api", "Lever"), ("fantastic-jobs~ashby-jobs-api", "Ashby"),
+    ];
+
+    /// <summary>
+    /// Preço máximo por vaga (USD) da tabela dos actors (0,0008 a 0,0025), base do teto de cobrança da execução. Testado ao vivo: o actor ignora o
+    /// <c>maxItems</c> (devolveu 35 vagas pedindo 3) e só o <c>maxTotalChargeUsd</c> limita o que se paga.
+    /// </summary>
+    public const double AtsItemPriceCeilingUsd = 0.0025;
+
+    /// <summary>
+    /// Um ATS pelo actor da Fantastic.jobs (pago por vaga). <c>limit</c> tem mínimo 200 no schema do actor, então fica fixo: quem limita o
+    /// que se paga é o <c>maxItems</c> da execução (a quantidade do painel) e o teto <c>maxTotalChargeUsd</c> (<c>item_price_usd</c>). A busca vai por
+    /// cargo e só traz vaga remota (<c>search_remote</c>): o local solto do quadro não vale como presencial. Sem placeholder de local, o planejador
+    /// faz uma execução por cargo em vez de repetir a mesma busca por local.
+    /// </summary>
+    public static JsonObject AtsJobsActor(string id, string label) => new()
+    {
+        ["id"] = id, ["label"] = label, ["enabled"] = true, ["input_mode"] = "custom", ["search_remote"] = true, ["item_price_usd"] = AtsItemPriceCeilingUsd,
+        ["input_template"] = new JsonObject
+        {
+            ["limit"] = 200, ["titleSearch"] = new JsonArray("{{keyword}}"), ["aiWorkArrangementFilter"] = new JsonArray("Remote OK", "Remote Solely"),
+            ["descriptionType"] = "text", ["includeCompanyDetails"] = false,
+        },
+    };
+
+    /// <summary>Os ids da lista padrão anterior (LinkedIn, Indeed e os sites do Brasil): só uma lista feita deles ganha os ATS na migração.</summary>
+    private static readonly HashSet<string> BeforeAtsIds = ["curious_coder~linkedin-jobs-scraper", "misceres~indeed-scraper", "viralanalyzer~brazil-jobs-scraper"];
+
+    /// <summary>
+    /// A lista gravada com os três ATS no fim, ou <c>null</c> quando não cabe mexer: já tem algum, não é uma lista só de actors padrão ou não é JSON.
+    /// Acrescenta sem reescrever o que já está (quantidades e actors desligados à mão ficam como estão).
+    /// </summary>
+    public static string? WithAtsBoards(string? raw)
+    {
+        try
+        {
+            if (JsonNode.Parse(raw ?? "") is not JsonArray list || list.Count == 0) return null;
+            var ids = new List<string>();
+            foreach (var item in list)
+            {
+                if (item is not JsonObject actor) return null;
+                ids.Add(NormalizeId(S(actor["id"])));
+            }
+            if (ids.Any(id => !BeforeAtsIds.Contains(id)) || ids.Any(id => AtsBoards.Any(board => board.Id == id))) return null;
+            foreach (var board in AtsBoards) list.Add(AtsJobsActor(board.Id, board.Label));
+            return list.ToJsonString(new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        }
+        catch (JsonException) { return null; }
+    }
 
     /// <summary>Os sites do <c>viralanalyzer/brazil-jobs-scraper</c> que nenhum outro actor cobre (o LinkedIn fica com o actor próprio).</summary>
     public static readonly (string Source, string Label)[] BrazilBoards = [("infojobs", "InfoJobs"), ("vagascom", "Vagas.com"), ("gupy", "Gupy"), ("apinfo", "APInfo")];
@@ -90,6 +166,50 @@ public static class ApifyActors
         catch (JsonException) { return false; }
     }
 
+    private static readonly JsonSerializerOptions Compact = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>
+    /// Os actors da lista gravada como estão (sem normalizar), para a tela editar cada um separado e não perder campos que ela não mostra.
+    /// Vazio dá a lista padrão; texto que não é uma lista de objetos dá <c>null</c>.
+    /// </summary>
+    public static List<JsonObject>? ParseStored(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return Defaults();
+        try
+        {
+            if (JsonNode.Parse(raw) is not JsonArray list || list.Any(item => item is not JsonObject)) return null;
+            return list.Select(item => (JsonObject)item!.DeepClone()).ToList();
+        }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>Junta os actors de cada cartão da tela em uma única lista JSON: é esse texto que a coleta lê (<c>apify_actors_json</c>).</summary>
+    public static string Merge(IEnumerable<JsonObject> actors) => new JsonArray(actors.Select(actor => (JsonNode?)actor.DeepClone()).ToArray()).ToJsonString(Compact);
+
+    /// <summary>
+    /// O actor com o que a tela edita por cima do original (os outros campos, como <c>search_remote</c> e <c>item_price_usd</c>, ficam). Quantidade vazia
+    /// tira o <c>count</c> (vale "Vagas por busca"); no modo custom o modelo é o JSON digitado e, se não for JSON, vai como texto para a validação recusar ao salvar.
+    /// </summary>
+    public static JsonObject WithEdits(JsonObject original, bool enabled, string label, string id, string count, bool custom, string template)
+    {
+        var actor = (JsonObject)original.DeepClone();
+        actor["enabled"] = enabled;
+        actor["label"] = label.Trim();
+        actor["id"] = id.Trim();
+        if (count.Trim().Length == 0) actor.Remove("count");
+        else actor["count"] = int.TryParse(count.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var number) ? number : count.Trim();
+        actor["input_mode"] = custom ? "custom" : "linkedin_search";
+        actor.Remove("input"); // o nome antigo do modelo: o da tela é o único
+        if (!custom) actor.Remove("input_template");
+        else
+        {
+            JsonNode? parsed = null;
+            try { parsed = JsonNode.Parse(template); } catch (JsonException) { /* fica o texto */ }
+            actor["input_template"] = parsed is JsonObject or JsonArray ? parsed : JsonValue.Create(template);
+        }
+        return actor;
+    }
+
     /// <summary><c>owner/name</c> vira <c>owner~name</c>, o formato da API.</summary>
     public static string NormalizeId(string? actorId)
     {
@@ -113,6 +233,13 @@ public static class ApifyActors
         }
         return null;
     }
+
+    /// <summary>Número JSON maior que zero, ou <c>null</c> (preço por vaga que o usuário não definiu ou escreveu errado).</summary>
+    private static JsonNode? PositiveNumber(JsonNode? node) => PositiveUsd(node) is { } number ? JsonValue.Create(number) : null;
+
+    internal static double? PositiveUsd(JsonNode? node) =>
+        node is JsonValue && double.TryParse(Text.PyStrRaw(node).Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
+            && !double.IsNaN(number) && !double.IsInfinity(number) && number > 0 ? number : null;
 
     public static List<JsonObject> Load(IReadOnlyDictionary<string, string> cfg)
     {
@@ -142,6 +269,7 @@ public static class ApifyActors
             {
                 ["id"] = actorId, ["label"] = label, ["enabled"] = enabled, ["input_mode"] = mode, ["count"] = count,
                 ["input_template"] = template is JsonObject or JsonArray ? template.DeepClone() : null,
+                ["search_remote"] = Text.Truthy(item["search_remote"]), ["item_price_usd"] = PositiveNumber(item["item_price_usd"]),
             });
         }
         return actors;
@@ -164,6 +292,14 @@ public static class ApifyActors
                 return copy;
             default: return value?.DeepClone();
         }
+    }
+
+    /// <summary>Para actors com cidade e modelo de trabalho em campos separados: remote → modelo remoto; país → sem cidade; o resto é a cidade.</summary>
+    public static (string Modality, string City) CityAndModality(string? location)
+    {
+        var place = (location ?? "").Trim();
+        if (LinkedInSearch.IsRemoteLocation(place)) return ("remote", "");
+        return ("all", Geo.CountryCode(place).Length > 0 ? "" : place);
     }
 
     /// <summary>Entrada da execução do actor: URLs do LinkedIn (modo <c>linkedin_search</c>) ou o modelo do actor com os placeholders preenchidos.</summary>
@@ -196,10 +332,7 @@ public static class ApifyActors
         // Código ISO do país da busca: o do local ("Brazil"), senão o do país do candidato, senão EUA (padrão dos actors de emprego).
         context["country_code"] = Geo.CountryCode(context["location"]) is { Length: > 0 } byLocation ? byLocation
             : Geo.CountryCode(Candidate.JobAssessment.InferCandidateCountry(cfg)) is { Length: > 0 } byProfile ? byProfile : "US";
-        // Para actors com cidade e modelo de trabalho em campos separados: remote → modelo remoto; país → sem cidade; o resto é a cidade.
-        var remote = LinkedInSearch.IsRemoteLocation(context["location"]);
-        context["work_modality"] = remote ? "remote" : "all";
-        context["city"] = remote || Geo.CountryCode(context["location"]).Length > 0 ? "" : context["location"].Trim();
+        (context["work_modality"], context["city"]) = CityAndModality(context["location"]);
         var built = Substitute(template, context);
         if (built is JsonArray array) return new JsonObject { ["items"] = array };
         if (built is JsonObject obj) return obj;

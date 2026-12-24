@@ -50,7 +50,7 @@ public static class Defaults
         ("smtp_host", ""), ("smtp_port", "587"), ("smtp_user", ""), ("smtp_from", ""), ("smtp_use_tls", "1"),
         ("queue_max_workers", "3"), ("queue_max_attempts", "40"), ("queue_ttl_hours", "24"),
         // Quais provedores entram em cada finalidade (os de reserva têm o próprio par de caixas em ai_providers_json); descarte de reserva abaixo desta nota é definitivo (0 desliga)
-        ("ai_primary_decisions", "1"), ("ai_primary_general", "1"), ("triage_reserve_final_below", "40"), ("ai_shadow_providers", ""), ("ai_shadow_daily_limit", "20"),
+        ("ai_primary_decisions", "1"), ("ai_primary_general", "1"), ("triage_reserve_final_below", "40"), ("triage_final_providers", ""), ("ai_shadow_providers", ""), ("ai_shadow_daily_limit", "20"),
         ("worth_reverify_last_daily", ""), ("standby_sync_last_daily", ""), ("standby_last_sync_json", ""),
         // Perfil de diversidade (identidade NUNCA vem de IA; 'not_informed' = não informar)
         ("candidate_gender", "not_informed"), ("candidate_race", "not_informed"),

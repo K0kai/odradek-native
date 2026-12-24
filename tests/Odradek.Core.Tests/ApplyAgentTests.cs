@@ -272,6 +272,19 @@ public class PageDetectorsTests
     }
 
     [Fact]
+    public void An_open_invisible_hcaptcha_challenge_counts_but_its_silent_widget_does_not()
+    {
+        // Caso real (iCIMS/Danone, vaga 2239): o hCaptcha invisível marca size=invisible também no quadro do quebra-cabeça.
+        const string Hcaptcha = "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html";
+        var challenge = new[] { Hcaptcha + "#frame=challenge&id=1&sitekey=k&size=invisible&theme=light" };
+        var consent = new PageElement("f0e1", "select", "Consentimento", Required: true, Covered: true);
+
+        Assert.NotEmpty(PageDetectors.Captcha(Page(frames: challenge)));
+        Assert.True(PageDetectors.CaptchaBlocksPage(Page(frames: challenge, elements: [consent])));
+        Assert.Empty(PageDetectors.Captcha(Page(frames: [Hcaptcha + "#frame=checkbox-invisible&id=1&sitekey=k&size=invisible"])));
+    }
+
+    [Fact]
     public void A_solved_captcha_no_longer_counts_even_with_the_widget_on_the_page()
     {
         var frames = new[] { "https://www.google.com/recaptcha/api2/anchor?ar=1&k=x&size=normal" };
@@ -422,11 +435,16 @@ internal sealed class FakeSession : IApplySession
 
     /// <summary>Campos em que a escrita "dá certo" mas nada fica na página (o site recusou em silêncio).</summary>
     public HashSet<string> Ignores = [];
+    public string Html = "";
+    public Task<string> PageHtmlAsync(CancellationToken ct) => Task.FromResult(Html);
+    /// <summary>Ação que o teste faz a página recusar.</summary>
+    public Func<ApplyAction, ActionOutcome?>? Refuse;
 
     public Task<ActionOutcome> ExecuteAsync(ApplyAction action, ApplyFiles files, CancellationToken ct)
     {
         Log.Add($"{action.Op} {action.Id} {action.Value}");
         if (Ignores.Contains(action.Id)) return Task.FromResult(new ActionOutcome(true));
+        if (Refuse?.Invoke(action) is { } refused) return Task.FromResult(refused);
         switch (action.Op)
         {
             case "click" when action.Id == "f0e1" && Page == "posting": Page = "form"; break;
@@ -654,6 +672,59 @@ public class ApplyAgentTests
         ["page_kind"] = "form", ["notes"] = "next",
         ["actions"] = new JsonArray(new JsonObject { ["op"] = "click", ["id"] = "f0e7", ["fact"] = "", ["option"] = "", ["value"] = "" }),
     }, "gemini/test"));
+
+    // Vaga 2760 (Indeed): a lista não foi lida na abertura, "Júnior" não existia nela e a pergunta voltava sem opções.
+    [Fact]
+    public async Task A_refused_list_choice_puts_the_options_on_the_question_and_saves_the_page()
+    {
+        var session = new FakeSession
+        {
+            Custom = _ => new PageSnapshot("https://jobs.acme.test/1/apply", "Apply", "", [
+                new("f0e2", "combobox", "Nível de experiência * obrigatório", Required: true),
+                new("f0e7", "button", "Avaliar"),
+            ], []),
+            Refuse = action => action.Op == "choose" ? new ActionOutcome(false, "opção não está na lista", ["Estágio", "Pleno"], "<html></html>") : null,
+        };
+        var saved = new List<string>();
+        var outcome = await new ApplyAgent(session, OnlyNext, new ApplyAnswers((_, _) => Task.FromResult(("Júnior", "gemini/test")), []), Facts, Prefill,
+            new ApplyFiles(null, null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }, saveDiagnostic: (name, _) => saved.Add(name))
+            .ForRun(1).RunAsync(Job, default);
+
+        Assert.Equal(ApplyStates.Question, outcome.State);
+        Assert.Equal(["Estágio", "Pleno"], Assert.Single(outcome.Questions).Options);
+        Assert.StartsWith("pagina-lista-sem-opcao-", Assert.Single(saved));
+    }
+
+    [Fact]
+    public async Task A_user_answer_outside_the_list_read_later_is_asked_again_with_the_options()
+    {
+        var answers = new ApplyAnswers((_, _) => Task.FromResult(("MISSING: nivel", "gemini/test")), []);
+        answers.AddUserAnswers(new Dictionary<string, string> { ["Nível de experiência * obrigatório"] = "Júnior" });
+        var (answered, open) = await answers.ResolveAsync(
+            [new PageElement("f0e2", "combobox", "Nível de experiência * obrigatório", Required: true, Options: ["Estágio", "Pleno"])], "Vaga", default);
+
+        Assert.Empty(answered);
+        Assert.Equal(["Estágio", "Pleno"], Assert.Single(open).Options);
+    }
+
+    // Vaga 2188 (Indeed): "Qual o último segmento trabalhado?" ficou em "Selecione uma opção" e a IA só repetia um campo já preenchido,
+    // até a candidatura travar. Obrigatório e vazio, o campo vai para a resposta mesmo que a IA não o cite.
+    [Fact]
+    public async Task A_required_select_the_ai_never_touches_still_gets_answered_or_asked()
+    {
+        var session = new FakeSession
+        {
+            Custom = _ => new PageSnapshot("https://jobs.acme.test/1/apply", "Apply", "", [
+                new("f0e2", "select", "Qual o último segmento trabalhado? *", Required: true, Options: ["Financeiro", "Saúde"]),
+                new("f0e7", "button", "Continuar"),
+            ], []),
+        };
+        var agent = new ApplyAgent(session, OnlyNext, new ApplyAnswers((_, _) => Task.FromResult(("MISSING: segmento", "gemini/test")), []), Facts, Prefill,
+            new ApplyFiles(null, null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).ForRun(1);
+        var outcome = await agent.RunAsync(Job, default);
+        Assert.Equal(ApplyStates.Question, outcome.State);
+        Assert.Equal("Qual o último segmento trabalhado? *", Assert.Single(outcome.Questions).Question);
+    }
 
     private static readonly ApplyJob PhpJob = new(1255, 1, "Desenvolvedor PHP Pleno", "Vortigo", "https://jobs.acme.test/1", "Contratação CLT, salário em R$.");
 
@@ -1735,4 +1806,3 @@ public class CaptchaHandoffTests
         Assert.Empty(session.Windows);
     }
 }
-

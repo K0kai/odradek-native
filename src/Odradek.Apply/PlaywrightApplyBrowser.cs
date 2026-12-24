@@ -280,7 +280,7 @@ internal sealed class PlaywrightApplySession : IApplySession
             {
                 if (node is not JsonObject e) continue;
                 elements.Add(new PageElement(
-                    Str(e["id"]), Str(e["kind"]), Str(e["label"]), Str(e["type"]), Bool(e["required"]), Str(e["value"]),
+                    Str(e["id"]), Str(e["kind"]), Str(e["label"]), Str(e["type"]), Bool(e["required"]), ActionValidator.WithoutPlaceholder(Str(e["kind"]), Str(e["value"])),
                     (e["options"] as JsonArray)?.Select(o => Str(o)).Where(o => o.Length > 0).ToList(), ActionValidator.RealError(Str(e["error"]), Str(e["value"])), Bool(e["checked"]), Bool(e["disabled"]),
                     Bool(e["covered"]), Str(e["placeholder"]), Str(e["prefix"])));
             }
@@ -331,7 +331,9 @@ internal sealed class PlaywrightApplySession : IApplySession
                 case "fill":
                     await locator.ScrollIntoViewIfNeededAsync(new LocatorScrollIntoViewIfNeededOptions { Timeout = 5000 });
                     await locator.FillAsync(action.Value, new LocatorFillOptions { Timeout = 10_000 });
-                    await locator.DispatchEventAsync("blur");
+                    // Desfocar de verdade: só assim o navegador dispara "change". Com um "blur" sintético o site não revalida e o erro
+                    // de campo obrigatório continua na tela com o campo já preenchido (Contact Form 7).
+                    await locator.BlurAsync(new LocatorBlurOptions { Timeout = 5000 });
                     break;
                 case "choose":
                     await ChooseAsync(frame, locator, action, ct);
@@ -364,10 +366,27 @@ internal sealed class PlaywrightApplySession : IApplySession
             }
             return new ActionOutcome(true);
         }
+        catch (ListChoiceException ex)
+        {
+            return new ActionOutcome(false, ex.Message, ex.Offered, ex.Html);
+        }
         catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
         {
             return new ActionOutcome(false, Odradek.Core.Text.Take(ex.Message.Split('\n')[0], 200));
         }
+    }
+
+    /// <summary>A lista não tem a opção pedida: leva o que ela mostrou e a página com ela aberta.</summary>
+    private sealed class ListChoiceException(string message, IReadOnlyList<string>? offered, string html) : Exception(message)
+    {
+        public IReadOnlyList<string>? Offered { get; } = offered;
+        public string Html { get; } = html;
+    }
+
+    private static ListChoiceException NotListed(string value, IReadOnlyList<string> shown, bool complete, string html)
+    {
+        var list = shown.Count == 0 ? "nenhuma opção lida" : "opções lidas: " + Odradek.Core.Text.Take(string.Join(" | ", shown), 300);
+        return new ListChoiceException($"opção \"{value}\" não está na lista ({list})", complete && shown.Count > 0 ? shown : null, html);
     }
 
     private async Task ChooseAsync(IFrame frame, ILocator locator, ApplyAction action, CancellationToken ct)
@@ -376,7 +395,7 @@ internal sealed class PlaywrightApplySession : IApplySession
         if (tag.StartsWith("select|", StringComparison.Ordinal))
         {
             var labels = await locator.EvaluateAsync<string[]>("(el) => [...el.options].map((o) => o.text.replace(/\\s+/g, ' ').trim())");
-            var label = ActionValidator.PickOption(labels, action.Value) ?? throw new PlaywrightException($"opção \"{action.Value}\" não está na lista");
+            var label = ActionValidator.PickOption(labels, action.Value) ?? throw NotListed(action.Value, labels, true, "");
             await locator.SelectOptionAsync(new SelectOptionValue { Label = label }, new LocatorSelectOptionOptions { Timeout = 8000 });
             return;
         }
@@ -404,7 +423,7 @@ internal sealed class PlaywrightApplySession : IApplySession
     /// </summary>
     private async Task ChooseFromListAsync(IFrame frame, ILocator locator, ApplyAction action, bool typeable, CancellationToken ct)
     {
-        await locator.ClickAsync(new LocatorClickOptions { Timeout = 6000 });
+        await OpenListAsync(locator);
         var offered = false;
         // Campo que não aceita texto, mas cuja lista abre com uma busca própria: digita nela.
         var search = typeable ? locator : await ListSearchAsync(frame, action.Id, ct);
@@ -423,6 +442,14 @@ internal sealed class PlaywrightApplySession : IApplySession
         var all = await OpenOptionsAsync(frame, action.Id);
         offered |= all.Count > 0;
         if (await ClickOptionAsync(frame, locator, all, action.Value)) return;
+        // A lista não abriu para o clique, mas o campo declara qual é a sua e as opções estão lá.
+        var owned = all.Count == 0 ? await OwnedOptionsAsync(frame, action.Id) : [];
+        if (owned.Count > 0)
+        {
+            if (await ChooseOwnedAsync(frame, locator, action, owned, ct)) return;
+            all = owned;
+        }
+        var html = await PageHtmlAsync(ct); // antes de fechar: é a lista aberta que mostra por que a opção não foi achada
         // Campo de busca que não mostra lista nenhuma (valor livre): vale só se o site guardar o texto depois do Enter e de sair do campo.
         if (typeable && !offered)
         {
@@ -433,7 +460,23 @@ internal sealed class PlaywrightApplySession : IApplySession
         }
         if (typeable) await locator.FillAsync("", new LocatorFillOptions { Timeout = 6000 });
         await CloseListAsync(frame, locator, action.Id);
-        throw new PlaywrightException($"opção \"{action.Value}\" não está na lista");
+        // Lista com busca desenha só o começo (10 cidades de 5 570): a partir desse tamanho o que se leu não é a lista inteira.
+        throw NotListed(action.Value, all.Select(o => o.Label).Distinct().ToList(), search is null || all.Count < 10, html);
+    }
+
+    /// <summary>
+    /// Abre a lista. No react-select o <input> fica debaixo do texto "Select..." (ou encolhido a um ponto, fora da tela) e não recebe o
+    /// clique: aí o clique vai na caixa visível em volta dele.
+    /// </summary>
+    private static async Task OpenListAsync(ILocator locator)
+    {
+        try { await locator.ClickAsync(new LocatorClickOptions { Timeout = 3000 }); }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+            var box = locator.Locator("xpath=ancestor::*[contains(@class,'select__control') or contains(@class,'-control')][1]");
+            if (await box.CountAsync() == 0) throw;
+            await box.ClickAsync(new LocatorClickOptions { Timeout = 6000 });
+        }
     }
 
     /// <summary>A caixa de busca que a lista aberta trouxe (com o foco), ou <c>null</c>.</summary>
@@ -449,6 +492,31 @@ internal sealed class PlaywrightApplySession : IApplySession
         var frameIndex = _frames.First(kv => kv.Value == frame).Key;
         var json = await frame.EvaluateAsync<string>("([f, id]) => JSON.stringify(window.__odr.openOptions(f, id))", new object[] { frameIndex, id });
         return (JsonNode.Parse(json) as JsonArray ?? []).OfType<JsonObject>().Select(o => (Str(o["id"]), Str(o["label"]))).ToList();
+    }
+
+    private async Task<List<(string Id, string Label)>> OwnedOptionsAsync(IFrame frame, string id)
+    {
+        var frameIndex = _frames.First(kv => kv.Value == frame).Key;
+        var json = await frame.EvaluateAsync<string>("([f, id]) => JSON.stringify(window.__odr.ownedOptions(f, id))", new object[] { frameIndex, id });
+        return (JsonNode.Parse(json) as JsonArray ?? []).OfType<JsonObject>().Select(o => (Str(o["id"]), Str(o["label"]))).ToList();
+    }
+
+    /// <summary>Abre pelo teclado; se ainda não abrir, clica a opção por script. Só vale se o campo passar a mostrar a escolha.</summary>
+    private async Task<bool> ChooseOwnedAsync(IFrame frame, ILocator locator, ApplyAction action, List<(string Id, string Label)> owned, CancellationToken ct)
+    {
+        if (ActionValidator.PickOption(owned.Select(o => o.Label).ToList(), action.Value) is not { } label) return false;
+        try
+        {
+            await locator.PressAsync("Enter", new LocatorPressOptions { Timeout = 4000 });
+            await Task.Delay(500, ct);
+            var opened = await OpenOptionsAsync(frame, action.Id);
+            if (!await ClickOptionAsync(frame, locator, opened, label))
+                await frame.Locator($"[data-odr-id=\"{owned.First(o => o.Label == label).Id}\"]").First.EvaluateAsync("(el) => el.click()", null, new LocatorEvaluateOptions { Timeout = 4000 });
+            await Task.Delay(500, ct);
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException) { return false; }
+        var shown = await frame.EvaluateAsync<string>("(id) => window.__odr.chosen(id)", action.Id);
+        return ActionValidator.Fold(shown).Contains(ActionValidator.Fold(label), StringComparison.Ordinal);
     }
 
     private static async Task<bool> ClickOptionAsync(IFrame frame, ILocator locator, List<(string Id, string Label)> options, string wanted)
@@ -475,12 +543,13 @@ internal sealed class PlaywrightApplySession : IApplySession
         var (frame, locator) = target;
         try
         {
-            await locator.ClickAsync(new LocatorClickOptions { Timeout = 6000 });
+            await OpenListAsync(locator);
             await Task.Delay(700, ct);
             // Lista com busca própria só desenha o começo (as 10 primeiras de 5 570 cidades): esse pedaço não é a lista. Sem opções, quem
             // responde escreve o valor e a escolha digita na busca.
             var searchable = await ListSearchAsync(frame, id, ct) is not null;
             var options = searchable ? [] : await OpenOptionsAsync(frame, id);
+            if (!searchable && options.Count == 0) options = await OwnedOptionsAsync(frame, id);
             await CloseListAsync(frame, locator, id);
             return options.Select(o => o.Label).Distinct().ToList();
         }
@@ -577,10 +646,12 @@ internal sealed class PlaywrightApplySession : IApplySession
             {
                 case "click_point":
                 {
+                    if (!double.IsFinite(action.X) || !double.IsFinite(action.Y)) return new ActionOutcome(false, "coordenadas inválidas");
                     var size = await _page.EvaluateAsync<double[]>("() => [window.innerWidth, window.innerHeight]");
                     var x = (float)(Math.Clamp(action.X, 0, 1000) / 1000 * size[0]);
                     var y = (float)(Math.Clamp(action.Y, 0, 1000) / 1000 * size[1]);
-                    var hit = await _page.EvaluateAsync<JsonElement?>(HitScript, new[] { x, y });
+                    // double: um float[] chega à página sem números ("non-finite") e todo clique por ponto do resgate falhava.
+                    var hit = await _page.EvaluateAsync<JsonElement?>(HitScript, new double[] { x, y });
                     if (hit is not { ValueKind: JsonValueKind.Object } found) return new ActionOutcome(false, "não há nada nesse ponto");
                     string Field(string name) => found.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
                     var (tag, type, role, text) = (Field("tag"), Field("type"), Field("role"), Field("text"));
@@ -589,8 +660,10 @@ internal sealed class PlaywrightApplySession : IApplySession
                         return new ActionOutcome(false, $"\"{Odradek.Core.Text.Take(text, 40)}\" responde uma pergunta: pergunte ao usuário");
                     if (ApplyRescue.LooksLikeSend(text))
                         return new ActionOutcome(false, $"\"{Odradek.Core.Text.Take(text, 40)}\" envia a candidatura: o resgate não envia");
+                    if (ApplyRescue.LooksLikeOverwrite(text))
+                        return new ActionOutcome(false, $"\"{Odradek.Core.Text.Take(text, 40)}\" substitui os dados guardados no site: não é clicado");
                     await HumanClickAsync(x, y, ct);
-                    return new ActionOutcome(true);
+                    return new ActionOutcome(true, $"{tag} \"{Odradek.Core.Text.Take(text, 40)}\"");
                 }
                 case "type":
                 {

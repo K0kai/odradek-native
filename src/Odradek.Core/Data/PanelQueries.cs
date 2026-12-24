@@ -63,6 +63,32 @@ public sealed partial class PanelQueries(Database db)
         return new DashboardData(counts, jobs, runs);
     }
 
+    /// <summary>
+    /// Resumo do dia em Brasília: encontradas pela primeira vez, candidatadas (ainda com status de candidatura: desfazer tira do total)
+    /// e ignoradas (carimbo do gatilho <c>jobs_ignored_at</c>; vagas ignoradas antes dele existir não têm data e não entram).
+    /// </summary>
+    public DailySummary Daily(DateTime? nowUtc = null)
+    {
+        var today = JobSort.BrasiliaDate(nowUtc ?? DateTime.UtcNow);
+        var yesterday = today.AddDays(-1);
+        using var connection = db.Open();
+        return new DailySummary(today.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), Day(connection, today), Day(connection, yesterday));
+    }
+
+    private static DayCounts Day(System.Data.IDbConnection connection, DateOnly day)
+    {
+        var text = day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        var (lo, hi) = JobSort.DateBoundsUtc(text, text);
+        return connection.QuerySingle<DayCounts>("""
+            SELECT
+              (SELECT COUNT(*) FROM jobs WHERE first_seen_at >= @lo AND first_seen_at < @hi) AS Found,
+              (SELECT COUNT(*) FROM jobs WHERE status = 'applied' AND applied_at >= @lo AND applied_at < @hi) AS Applied,
+              (SELECT COUNT(*) FROM jobs WHERE status = 'ignored' AND ignored_at >= @lo AND ignored_at < @hi) AS Ignored,
+              (SELECT COUNT(*) FROM jobs WHERE status = 'ignored' AND ignored_at >= @lo AND ignored_at < @hi
+                 AND (SELECT should_apply FROM ai_decisions WHERE ai_decisions.job_id = jobs.id ORDER BY id DESC LIMIT 1) = 0) AS IgnoredByAi
+            """, new { lo, hi });
+    }
+
     /// <summary>Valor de <c>status</c> que lista as vagas de todos os status (a tela de vagas; nenhuma rota da API o usa).</summary>
     public const string AllStatuses = "all";
 

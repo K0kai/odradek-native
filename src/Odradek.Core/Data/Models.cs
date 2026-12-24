@@ -33,6 +33,12 @@ public sealed record RunRecord(long Id, string StartedAt, string? FinishedAt, st
 
 public sealed record DashboardData(IReadOnlyDictionary<string, long> Counts, IReadOnlyList<JobRecord> Jobs, IReadOnlyList<RunRecord> Runs);
 
+/// <summary>Movimento de um dia (horário de Brasília): vagas encontradas, candidaturas enviadas e vagas ignoradas (das quais <c>IgnoredByAi</c> pela triagem).</summary>
+public sealed record DayCounts(long Found, long Applied, long Ignored, long IgnoredByAi);
+
+/// <summary>Resumo da Visão geral: o dia de hoje e o de ontem, para comparar. <c>Day</c> é a data de hoje (aaaa-mm-dd) em Brasília.</summary>
+public sealed record DailySummary(string Day, DayCounts Today, DayCounts Yesterday);
+
 public sealed record JobFilters(string Status, int MinMatch, string Sort, string DateFrom, string DateTo, string Query = "");
 
 public sealed record JobPage(IReadOnlyList<JobRecord> Items, long Total, int Page, int Pages, int PageSize, JobFilters Filters);

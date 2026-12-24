@@ -210,11 +210,37 @@ public class ProviderChainTests
         await client.JsonAsync("p", Schema, Call, onModel: m => used = m);
         Assert.StartsWith("groq/", used);
         await client.JsonAsync("p", Schema, Call, onModel: m => used = m);
-        Assert.True(handler.Requests.Count(r => r.Host == "api.mistral.ai") == 1, string.Join(",", handler.Requests.Select(r => r.Host))); // segunda rodada nem chama o Mistral: pausa de horas
+        Assert.True(handler.Requests.Count(r => r.Host == "api.mistral.ai") == 1, string.Join(",", handler.Requests.Select(r => r.Host.Contains("groq") ? "G" : "g"))); // segunda rodada nem chama o Mistral: pausa de horas
         var failing = new FakeAiHandler().Reply(503, "{}").Reply(402, """{"message":"You need a subscription to access this API."}""");
         var (other, _, _, _) = Build(failing, null, Runtime("mistral"));
         var error = await Assert.ThrowsAsync<AiUnavailableException>(() => other.JsonAsync("p", Schema, Call));
         Assert.Contains("You need a subscription", error.Message);
+    }
+
+    [Fact]
+    public async Task A_5xx_failure_keeps_the_reason_the_provider_gave()
+    {
+        var handler = new FakeAiHandler().Reply(503, """{"error":{"code":503,"message":"The model is overloaded. Please try again later.","status":"UNAVAILABLE"}}""");
+        var options = new AiClientOptions { FallbackModels = [], RetryDelays = [], Pause = (_, _) => Task.CompletedTask };
+        var client = new AiClient(new HttpClient(handler), null, null, options, () => []);
+        var error = await Assert.ThrowsAsync<AiUnavailableException>(() => client.JsonAsync("p", Schema, Call));
+        Assert.Contains("HTTP 503: UNAVAILABLE | 503 | The model is overloaded", error.Message);
+    }
+
+    [Fact]
+    public async Task A_reserve_provider_that_times_out_is_not_called_again_in_the_retry_rounds_of_the_same_call()
+    {
+        // Gemini 503 na rodada 1 e o Mistral estoura o prazo; as rodadas 2 e 3 só chamam o Gemini (antes o Mistral esperava mais 90 s em cada uma).
+        var handler = new FakeAiHandler().Reply(503, "{}").Throw(new TaskCanceledException("The operation was canceled.")).Reply(503, "{}").Gemini("""{"ok": true}""");
+        var now = new DateTime(2026, 12, 21, 10, 0, 0, DateTimeKind.Utc);
+        var options = new AiClientOptions
+        {
+            FallbackModels = [], RetryDelays = [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(6)], UtcNow = () => now,
+            Pause = (_, _) => Task.CompletedTask,
+        };
+        var client = new AiClient(new HttpClient(handler), null, null, options, () => [Runtime("mistral")]);
+        await client.JsonAsync("p", Schema, Call);
+        Assert.Equal("G,M,G,G", string.Join(",", handler.Requests.Select(r => r.Host.Contains("mistral", StringComparison.Ordinal) ? "M" : "G")));
     }
 
     [Fact]

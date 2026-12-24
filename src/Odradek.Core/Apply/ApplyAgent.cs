@@ -85,6 +85,107 @@ public sealed class ApplyAgent(
         catch (Exception ex) when (ex is not OperationCanceledException) { }
     }
 
+    private readonly HashSet<string> _dumpedChoices = new(StringComparer.Ordinal);
+
+    /// <summary>Uma vez por campo: guarda a página com a lista aberta em que a opção pedida não foi achada.</summary>
+    private void DumpRefusedChoice(string field, string html)
+    {
+        if (saveDiagnostic is null || !_dumpedChoices.Add(field)) return;
+        var name = $"pagina-lista-sem-opcao-{DateTime.Now:yyyyMMdd-HHmmss}-{_dumpedChoices.Count}.html";
+        try
+        {
+            saveDiagnostic(name, html);
+            log($"Página com a lista guardada em {name} para diagnóstico");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    private bool _dumpedCovered;
+
+    /// <summary>Uma vez por execução: clique recusado por cobertura sem janela reconhecida guarda a página, para corrigir a leitura (vaga 2764).</summary>
+    private async Task DumpCoveredAsync(PageSnapshot page, IReadOnlyList<string> rejected, CancellationToken ct)
+    {
+        if (saveDiagnostic is null || _dumpedCovered || page.Overlay.Length > 0 || !rejected.Any(r => r.Contains(ActionValidator.CoveredReason, StringComparison.Ordinal))) return;
+        _dumpedCovered = true;
+        try
+        {
+            var html = await session.PageHtmlAsync(ct);
+            if (html.Length == 0) return;
+            var name = $"pagina-coberta-{DateTime.Now:yyyyMMdd-HHmmss}.html";
+            saveDiagnostic(name, html);
+            log($"Página com o controle coberto guardada em {name} para diagnóstico");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { }
+    }
+
+    private readonly Dictionary<string, string> _buttonLabels = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _advanced = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// A IA às vezes repete o id do botão da etapa anterior, tirado do histórico (vaga 2766: "Avançar" mudou de id e nunca foi clicado):
+    /// um clique num id que sumiu vai para o único botão com o mesmo rótulo.
+    /// </summary>
+    private AgentStep RemapStaleClicks(AgentStep step, PageSnapshot page)
+    {
+        var actions = step.Actions.Select(action =>
+        {
+            if (action.Op is not ("click" or "submit") || page.Find(action.Id) is not null || !_buttonLabels.TryGetValue(action.Id, out var label)) return action;
+            var same = page.Elements.Where(e => e.Kind is "button" or "link" && !e.Disabled && !e.Covered && e.Label == label).ToList();
+            return same.Count == 1 ? action with { Id = same[0].Id } : action;
+        }).ToList();
+        foreach (var button in page.Elements.Where(e => e.Kind is "button" or "link")) _buttonLabels[button.Id] = button.Label;
+        return step with { Actions = actions };
+    }
+
+    /// <summary>
+    /// Nada falta na etapa e a candidatura parou: o app clica no único "Avançar"/"Continuar" antes de chamar o resgate. Uma vez por estado da
+    /// página, nunca com janela aberta e nunca num botão de envio.
+    /// </summary>
+    private async Task<bool> TryAdvanceAsync(PageSnapshot page, string print, ApplyFiles attachments, CancellationToken ct)
+    {
+        if (page.Overlay.Length > 0 || !_formPages.Contains(Path(page.Url)) || ActionValidator.Blockers(page).Count > 0) return false;
+        var buttons = page.Elements.Where(e => e.Kind == "button" && !e.Disabled && !e.Covered
+            && ActionValidator.Fold(e.Label) is "avancar" or "continuar" or "proximo" or "next" or "continue" && !ActionValidator.LooksLikeSubmit(e.Label)).ToList();
+        if (buttons.Count != 1 || !_advanced.Add(print)) return false;
+        log($"Nada falta nesta etapa: clicando em \"{buttons[0].Label}\"");
+        await ActAsync(new ApplyAction("click", buttons[0].Id), page, attachments, ct);
+        return true;
+    }
+
+    /// <summary>
+    /// Na Sólides o formulário é o currículo salvo do candidato: a carta não vai para o resumo, e um campo já preenchido (sem erro, e não
+    /// por esta execução) não é reescrito.
+    /// </summary>
+    private string? ProtectedProfileWrite(ApplyAction action, PageSnapshot page)
+    {
+        if (action.Op is not ("fill" or "choose") || PageDetectors.RegistrableDomain(page.Url) != "solides.com.br" || page.Find(action.Id) is not { } element) return null;
+        var letter = facts.FirstOrDefault(f => f.Id == "cover_letter")?.Value;
+        if (ActionValidator.Fold(element.Label).Contains("resumo", StringComparison.Ordinal)
+            && (action.Source.Contains("cover_letter", StringComparison.Ordinal) || letter is { Length: > 0 } && action.Value.Trim() == letter.Trim()))
+            return "a carta de apresentação não vai para o resumo do currículo";
+        return element.Value.Trim().Length > 0 && element.Error.Length == 0 && !_own.Contains(FieldKey(page, action.Id))
+            ? "já está preenchido no seu currículo do site" : null;
+    }
+
+    private bool _dumpedStall;
+
+    /// <summary>Todo travamento guarda a página e a lista de controles lidos: sem isso, cada falha nova exige outro build só para vê-la.</summary>
+    private async Task DumpStalledAsync(CancellationToken ct)
+    {
+        if (saveDiagnostic is null || _dumpedStall) return;
+        _dumpedStall = true;
+        try
+        {
+            var html = await session.PageHtmlAsync(ct);
+            var page = await session.SnapshotAsync(ct);
+            var controls = string.Join("\n", page.Elements.Select(e => $"{e.Id} | {e.Kind} | {Text.Take(e.Label.Replace('\n', ' '), 100)} | {Text.Take(e.Value.Replace('\n', ' '), 60)}{(e.Disabled ? " | disabled" : "")}{(e.Covered ? " | covered" : "")}"));
+            var name = $"pagina-travada-{DateTime.Now:yyyyMMdd-HHmmss}.html";
+            saveDiagnostic(name, $"<!-- janela: {page.Overlay}\n{controls.Replace("--", "- -")}\n-->\n{html}");
+            log($"Página travada guardada em {name} para diagnóstico");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { }
+    }
+
     // ---- receitas: o que funcionou é anotado e comparado com a IA (sombra); só o clique de navegação numa página de vaga é executado ----
     private readonly List<RecipeObservation> _observed = [];
     private readonly Dictionary<string, IReadOnlyList<Recipe>> _trusted = new(StringComparer.Ordinal);
@@ -188,7 +289,9 @@ public sealed class ApplyAgent(
         log($"Resgate com a IA ({_rescues}/{ApplyRescue.MaxRescuesPerRun}): {Text.Take(reason, 160)}");
         setTransientState(ApplyStates.Running, "resgate com a IA: tentando destravar a página");
         // No site que guarda os currículos o resgate não envia arquivo: a escolha do cartão (ou o envio único) é do laço principal.
-        var rescueFiles = StoredResumes.Applies(session.CurrentUrl) ? files with { ResumePath = null } : files;
+        // Na Sólides também não: importar o arquivo substitui o que já está cadastrado.
+        var rescueFiles = StoredResumes.Applies(session.CurrentUrl) || PageDetectors.RegistrableDomain(session.CurrentUrl) == "solides.com.br"
+            ? files with { ResumePath = null } : files;
         var result = await rescue.TryAsync(session, reason, facts, () => _filled.Select(f => f.Answer).Where(a => a.Length > 0).ToList(),
             element => answers.QuestionText(element), _history, rescueFiles, options.Settle, ct);
         if (result.Questions.Count > 0)
@@ -203,6 +306,8 @@ public sealed class ApplyAgent(
             return (true, null, "");
         }
         log($"Resgate não resolveu: {result.Summary}");
+        // IA fora do ar sem nada destravado: a fila tenta de novo mais tarde. Depois do envio não: recomeçar podia enviar duas vezes.
+        if (result.Outage is { } outage && !_submitClicked) throw outage;
         return (false, null, $"; resgate com a IA: {result.Summary}");
     }
 
@@ -299,6 +404,9 @@ public sealed class ApplyAgent(
             await session.SettleAsync(options.Settle, ct);
             var page = await session.SnapshotAsync(ct);
 
+            if (PageDetectors.AffirmativeDeclaration(page))
+                return await Outcome(ApplyStates.Manual, "vaga afirmativa: continuar é declarar que você atende ao requisito; decida e conclua no seu navegador", ct);
+
             // 1. Desafios: nunca resolvidos pelo agente. A candidatura passa para você, no seu navegador (com a extensão e os seus logins).
             // Só o desafio que toma a página; a caixinha embutida num formulário é tratada na hora de enviar esse formulário.
             if (PageDetectors.CaptchaBlocksPage(page))
@@ -356,6 +464,7 @@ public sealed class ApplyAgent(
                     if (await TryCaptchaAsync(stallCaptcha, ct)) { lastPrints.Clear(); idleSteps = 0; continue; }
                     return await Outcome(ApplyStates.Manual, $"captcha ({stallCaptcha}): continue no seu navegador", ct);
                 }
+                if (await TryAdvanceAsync(page, print, files, ct)) { lastPrints.Clear(); idleSteps = 0; continue; }
                 var (resumed, asked, note) = await RescueAsync(stalled, ct);
                 if (asked is not null) return asked;
                 if (resumed) { lastPrints.Clear(); idleSteps = 0; continue; }
@@ -374,6 +483,7 @@ public sealed class ApplyAgent(
                     if (await TryCaptchaAsync(idleCaptcha, ct)) { lastPrints.Clear(); idleSteps = 0; continue; }
                     return await Outcome(ApplyStates.Manual, $"captcha ({idleCaptcha}): continue no seu navegador", ct);
                 }
+                if (await TryAdvanceAsync(page, print, files, ct)) { lastPrints.Clear(); idleSteps = 0; continue; }
                 var (resumed, asked, note) = await RescueAsync(idle, ct);
                 if (asked is not null) return asked;
                 if (resumed) { lastPrints.Clear(); idleSteps = 0; continue; }
@@ -387,7 +497,7 @@ public sealed class ApplyAgent(
             var prompt = ApplyPrompt.Build(job.Title, job.Company, job.Url, page, facts, _history, options.AllowConsent, ApplyPrompt.SiteHint(page.Url));
             var (reply, model) = await decide(prompt, ApplyPrompt.Schema(), ct);
             _model = model;
-            var agentStep = ApplyPrompt.Parse(reply);
+            var agentStep = RemapStaleClicks(ApplyPrompt.Parse(reply), page);
             _pageKind = agentStep.PageKind;
             log($"Passo {step} ({agentStep.PageKind}): {agentStep.Notes}");
 
@@ -457,8 +567,20 @@ public sealed class ApplyAgent(
                 foreach (var element in page.Elements.Where(e => SensitiveFields.NeedsOwnAnswer(e) && !e.Disabled && !(e.Covered && page.Overlay.Length > 0)
                     && (e.Required || e.Value.Length > 0 || targeted.Contains(e.Id)) && !(e.Error.Length == 0 && _own.Contains(FieldKey(page, e.Id)))))
                     if (!checkedStep.ToAnswer.Contains(element)) checkedStep.ToAnswer.Add(element);
+                // Campo obrigatório ainda vazio que a IA não tocou (vaga 2188, Indeed: "Qual o último segmento trabalhado?" e "Como você chegou até a
+                // vaga?" ficaram em "Selecione uma opção" enquanto a IA repetia o campo já preenchido): vai para a resposta (perfil, Assistente ou você),
+                // senão o passo se repete até travar. Só o que a página marca como obrigatório e deixou vazio.
+                foreach (var element in page.Elements.Where(e => (e.Required || e.Error.Length > 0) && e.Value.Length == 0 && !e.Checked && !e.Disabled && e.Kind is "text" or "textarea" or "select" or "combobox" or "radio"
+                    && !(e.Covered && page.Overlay.Length > 0) && !(e.Error.Length == 0 && _own.Contains(FieldKey(page, e.Id)))))
+                    if (!checkedStep.ToAnswer.Contains(element) && !checkedStep.Ready.Any(a => a.Id == element.Id)) checkedStep.ToAnswer.Add(element);
+                // Cargo pretendido e resumo das qualificações, opcionais: a IA só os preenchia se por acaso os escolhesse. Uma tentativa por campo;
+                // sem resposta do perfil ele fica em branco, sem perguntar (só o obrigatório segura a candidatura).
+                foreach (var element in page.Elements.Where(e => SensitiveFields.IsUsefulOptional(e) && !(e.Covered && page.Overlay.Length > 0)
+                    && !_own.Contains(FieldKey(page, e.Id)) && _optionalTried.Add(FieldKey(page, e.Id))))
+                    if (!checkedStep.ToAnswer.Contains(element)) checkedStep.ToAnswer.Add(element);
             }
             foreach (var rejected in checkedStep.Rejected) log($"Ignorado: {rejected}");
+            await DumpCoveredAsync(page, checkedStep.Rejected, ct);
             ShadowRecipes(page, checkedStep, failed);
 
             // 7. Perguntas: cache do usuário, depois o Assistente. O que sobrar sem resposta para a execução e vai para o usuário.
@@ -492,7 +614,9 @@ public sealed class ApplyAgent(
                 var rescuedField = false;
                 foreach (var element in checkedStep.ToAnswer)
                 {
-                    var listed = element.Kind == "combobox" && element.OptionList.Count == 0 && await session.OptionsAsync(element.Id, ct) is { Count: > 0 } found
+                    // Lista que a abertura não leu, mas a tentativa de escolha leu: a pergunta sai com essas opções (vaga 2760).
+                    var listed = element.Kind == "combobox" && element.OptionList.Count == 0
+                        && (_offered.GetValueOrDefault(FieldKey(page, element.Id)) ?? await session.OptionsAsync(element.Id, ct)) is { Count: > 0 } found
                         ? element with { Options = found } : element;
                     var failures = _failures.GetValueOrDefault(FieldKey(page, element.Id));
                     if (failures >= MaxFieldFailures && element.Required)
@@ -543,6 +667,7 @@ public sealed class ApplyAgent(
                     ready.Insert(ready.FindIndex(a => a.Op is "click" or "submit") is var at && at >= 0 ? at : ready.Count, answer);
                 }
                 // Só o obrigatório para a candidatura; campo opcional sem resposta fica em branco.
+                foreach (var blank in open.Where(q => !q.Required)) log($"Opcional em branco (sem resposta): {Text.Take(blank.Question, 80)}");
                 var blocking = open.Where(q => q.Required).ToList();
                 if (blocking.Count > 0)
                 {
@@ -609,6 +734,8 @@ public sealed class ApplyAgent(
                         break;
                     }
                     _postponed = "";
+                    if (PageDetectors.TalentPool(current, job.Title))
+                        return await Outcome(ApplyStates.Manual, "esta página é o banco de talentos da empresa, não a candidatura da vaga: abra a vaga e candidate-se por ela", ct);
                     if (PageDetectors.Captcha(current) is { Length: > 0 } formCaptcha)
                     {
                         if (!await TryCaptchaAsync(formCaptcha, ct)) return await Outcome(ApplyStates.Manual, $"captcha ({formCaptcha}): continue no seu navegador", ct);
@@ -712,6 +839,12 @@ public sealed class ApplyAgent(
     /// <summary>Executa uma ação na página e a registra (histórico para a IA, log e o que foi preenchido).</summary>
     private async Task ActAsync(ApplyAction action, PageSnapshot page, ApplyFiles attachments, CancellationToken ct)
     {
+        if (ProtectedProfileWrite(action, page) is { } why)
+        {
+            log($"Ignorado: {action.Op} \"{Text.Take(page.Find(action.Id)!.Label, 60)}\": {why}");
+            _history.Add($"{action.Op} [{action.Id}] refused: it belongs to the saved profile of the candidate; leave it as it is and move on");
+            return; // sem marcar como nosso: a próxima tentativa continua recusada
+        }
         var result = await session.ExecuteAsync(action, attachments, ct);
         if (result.Ok && action.Op == "upload" && action.Value == "resume") _resumeUploaded = true;
         var element = page.Find(action.Id);
@@ -725,6 +858,8 @@ public sealed class ApplyAgent(
         if (!result.Ok && action.Op is "fill" or "choose") _failures[FieldKey(page, action.Id)] = _failures.GetValueOrDefault(FieldKey(page, action.Id)) + 1;
         if (result.Ok && action.Op == "fill") _written[FieldKey(page, action.Id)] = action.Value;
         if (result.Ok && action.Op is "fill" or "choose") _own.Add(FieldKey(page, action.Id));
+        if (result.Offered is { Count: > 0 } offered) _offered[FieldKey(page, action.Id)] = offered;
+        if (!result.Ok && result.Html.Length > 0) DumpRefusedChoice(FieldKey(page, action.Id), result.Html);
         if (!result.Ok) log($"Falhou: {action.Op} \"{label}\": {result.Detail}");
         else if (action.Op is "fill" or "choose" or "check" or "uncheck" or "upload") _filled.Add((element?.Label ?? action.Id, action.Op == "upload" ? action.Value : action.Op is "check" or "uncheck" ? action.Op : action.Value, action.Source));
         if (result.Ok && action.Op == "fill" && element is not null && ActionValidator.MayBeMasked(element, action.Value)) await FixCentsMaskAsync(page, action, label, attachments, ct);
@@ -773,8 +908,10 @@ public sealed class ApplyAgent(
     // Os ids recomeçam a cada documento: o campo é o mesmo só na mesma página e com o mesmo rótulo.
     private static string FieldKey(PageSnapshot page, string id) => $"{Path(page.Url)}|{id}|{page.Find(id)?.Label}";
     private readonly Dictionary<string, int> _failures = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IReadOnlyList<string>> _offered = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _written = new(StringComparer.Ordinal);
     private readonly HashSet<string> _own = new(StringComparer.Ordinal); // campos cujo valor foi escrito (ou conferido) por nós
+    private readonly HashSet<string> _optionalTried = new(StringComparer.Ordinal); // campos opcionais úteis já oferecidos ao Assistente
 
     /// <summary>
     /// A escrita deu certo, mas o site recusou o valor (o erro está no campo com ele ainda lá): conta como falha, uma vez por
@@ -950,6 +1087,7 @@ public sealed class ApplyAgent(
         byte[]? shot = null;
         try { shot = await session.ScreenshotAsync(ct); } catch (Exception ex) when (ex is not OperationCanceledException) { }
         log($"{ApplyStates.Label(state)}: {detail}");
+        if (state == ApplyStates.Stalled) await DumpStalledAsync(ct);
         if (state == ApplyStates.Submitted) ConfirmRecipes();
         if (_shadowSteps > 0) log($"Receitas (sombra): as receitas cobririam {_shadowCovered} de {_shadowSteps} passo(s) com ações; {_shadowDiverged} com diferença em relação à IA");
         return new AgentOutcome(state, detail, url ?? session.CurrentUrl, domain.Length > 0 ? domain : PageDetectors.RegistrableDomain(url ?? session.CurrentUrl), _model,

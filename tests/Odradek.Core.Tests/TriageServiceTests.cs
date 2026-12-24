@@ -253,6 +253,24 @@ public class TriageServiceTests : IDisposable
         Assert.Equal("mistral", Scalar("SELECT provider FROM ai_decisions WHERE job_id=@id", new { id }));
     }
 
+    // triage_final_providers: o descarte de um reserva liberado vale em qualquer nota, mesmo com o limite geral em 0 (todos esperando).
+    [Fact]
+    public async Task A_discard_by_a_provider_listed_as_final_is_final_at_any_score()
+    {
+        SeedResumes();
+        var id = AddJob();
+        new SettingsStore(_temp.Db).SetMany(new Dictionary<string, string> { ["triage_reserve_final_below"] = "0", ["triage_final_providers"] = "mistral" });
+        var blocker = Case("main_blocker");
+        var handler = new FakeAiHandler().Reply(503, "{}").Reply(200, AsChat(blocker["raw_assess"]!.ToJsonString())).Reply(503, "{}").Reply(200, AsChat(blocker["raw_skeptic"]!.ToJsonString()));
+        var options = new AiClientOptions { FallbackModels = [], RetryDelays = [], Pause = (_, _) => Task.CompletedTask };
+        var mistral = new AiProviderRuntime(AiProviders.Preset("mistral")! with { Enabled = true, UseForDecisions = true }, "M");
+        var client = new AiClient(new HttpClient(handler), null, null, options, () => [mistral]);
+        var result = await new TriageService(_temp.Db, client, _ => "k").ProcessAutoJobAsync(id);
+        Assert.Equal($"IA descartou vaga {id} (85/100)", result);
+        Assert.Equal("ignored", Scalar("SELECT status FROM jobs WHERE id=@id", new { id }));
+        Assert.Equal("mistral", Scalar("SELECT provider FROM ai_decisions WHERE job_id=@id", new { id }));
+    }
+
     [Fact]
     public async Task A_provisional_reserve_discard_and_its_confirmation_wait_without_pausing_the_whole_queue()
     {
@@ -470,6 +488,21 @@ public class TriageServiceTests : IDisposable
             c.Execute("INSERT INTO queue_jobs(kind, payload, status, next_run_at, expires_at, created_at, updated_at) VALUES('job_apply','{}','running','x','x','x','x')");
         Assert.False(await off.StepAsync(default));
         Assert.Empty(handlerOff.Requests);
+    }
+
+    [Fact]
+    public async Task Shadow_measurement_also_waits_for_queued_and_retrying_items_but_not_for_held_ones()
+    {
+        var id = AddJob();
+        AddPrimaryDecision(id, approved: true, score: 91);
+        var (shadow, handler) = ShadowSetup("mistral", Case("main_approved_no_objection")["raw_assess"]!.ToJsonString(), "{\"objections\":[]}");
+        using (var c = _temp.Db.Open())
+            c.Execute("INSERT INTO queue_jobs(kind, payload, status, next_run_at, expires_at, created_at, updated_at) VALUES('job_apply','{}','pending','2026-12-21T16:30:00+00:00','x','x','x')");
+        Assert.False(await shadow.StepAsync(default)); // na fila ou esperando a repetição
+        Assert.Empty(handler.Requests);
+        using (var c = _temp.Db.Open())
+            c.Execute("UPDATE queue_jobs SET next_run_at=@held", new { held = QueuePause.HeldAt });
+        Assert.True(await shadow.StepAsync(default)); // parado por você: não segura a medição
     }
 
     [Fact]

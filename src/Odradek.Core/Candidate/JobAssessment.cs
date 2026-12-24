@@ -144,13 +144,17 @@ public static partial class JobAssessment
     /// <summary>Anotação nos requisitos cuja única evidência está fora do currículo.</summary>
     public const string DocOnlyNote = "evidência só nos documentos de apoio, não aparece no currículo: vale citar na carta ou incluir no currículo";
 
+    public const string DeclaredFactNote = "declarado por você em Configurações › Perfil, não aparece no currículo";
+
     private static string ExtraNote(string profileText) => profileText.Contains(ResumeProfile.ExtraTag, StringComparison.Ordinal)
         ? $"\nItems tagged {ResumeProfile.ExtraTag} come from the candidate's supporting documents, not from the resume they submit. They are real, verified experience and count like any other evidence; the tag is not part of their text, so never copy it into a quote."
         : "";
 
     public static string BuildAssessPrompt(AssessJob job, string jobText, JsonObject profile, IReadOnlyDictionary<string, string> cfg, string language, string preferences)
     {
-        var facts = Cfg(cfg, language == "pt" ? "candidate_facts_pt" : "candidate_facts_en").Trim();
+        var declared = DeclaredFacts.Lines(cfg);
+        var facts = declared.Count == 0 ? "" : string.Join("; ", declared)
+            + "\nThese are declared by the candidate and are true. The [F*] items in the profile are valid evidence, like any other: quote them verbatim. A fact saying the candidate does NOT have something makes that requirement unmet.";
         var where = string.Join(", ", new[] { Cfg(cfg, "candidate_city"), Cfg(cfg, "candidate_state"), Cfg(cfg, "candidate_country") }.Where(p => p.Length > 0));
         var profileText = ResumeProfile.CompactProfileText(profile, ProfileBudget, projectLinks: true);
         return $"""
@@ -187,7 +191,7 @@ JOB
 Title: {job.Title}
 Company: {job.Company}
 Location: {job.Location}
-JOB TEXT:
+{Ai.AiCalibration.JobTextLabel}
 {Core.Text.Take(jobText, 14000)}
 
 """;
@@ -480,8 +484,8 @@ JOB TEXT
                 bridge = ""; // ponte de um item rebaixado contradiria a marca exibida
                 Bump("matches_downgraded");
             }
-            else if (status is "met" or "transferable" && evidence.All(e => index[e].Source == "doc"))
-                note = DocOnlyNote; // não é rebaixamento: status e ponte ficam como estão
+            else if (status is "met" or "transferable" && evidence.All(e => index[e].Source is "doc" or DeclaredFacts.Source))
+                note = evidence.Any(e => index[e].Source == DeclaredFacts.Source) ? DeclaredFactNote : DocOnlyNote; // não é rebaixamento: status e ponte ficam como estão
             matches[rid] = new JsonObject
             {
                 ["status"] = status, ["evidence_ids"] = Strings(evidence.Take(6)), ["resume_quote"] = Core.Text.Take(quote, 300), ["bridge"] = bridge, ["note"] = note,
@@ -855,7 +859,7 @@ JOB TEXT
                 else
                 {
                     if (severity == "blocker" && !EliminatoryCategories.Contains(category)) severity = "major";
-                    if (S(target["status"]) is "met" or "transferable" or "partial" && S(target["note"]) is "" or DocOnlyNote && EvidenceCovers(target, index)) severity = "minor";
+                    if (S(target["status"]) is "met" or "transferable" or "partial" && S(target["note"]) is "" or DocOnlyNote or DeclaredFactNote && EvidenceCovers(target, index)) severity = "minor";
                 }
             }
             result.Add(new JsonObject
@@ -983,6 +987,7 @@ JOB TEXT
         var say = progress ?? (_ => { });
         var jobText = Core.Text.CleanJobHtml(job.Description);
         var jobNorm = NormalizedText.Of($"{job.Title}\n{job.Company}\n{job.Location}\n{jobText}");
+        profile = DeclaredFacts.AddTo(profile, cfg);
         var raw = await callJson(BuildAssessPrompt(job, jobText, profile, cfg, language, preferences), AssessSchema(AcceptsVisaSponsorship(cfg)), 8192, 1024, ct,
             reply => AuditProblem(reply, resumeNorm));
         var verified = Verify(raw, jobNorm, resumeNorm, profile);

@@ -331,5 +331,17 @@ public sealed class Updater
     /// extensão/Qpid nos últimos <paramref name="quiet"/>.
     /// </summary>
     public static bool IsIdle(bool windowVisible, bool queueRunning, bool collectorRunning, bool backupRunning, DateTime lastApiRequestUtc, DateTime nowUtc, TimeSpan quiet) =>
-        !windowVisible && !queueRunning && !collectorRunning && !backupRunning && nowUtc - lastApiRequestUtc >= quiet;
+        WaitingFor(windowVisible, queueRunning, collectorRunning, backupRunning, lastApiRequestUtc, nowUtc, quiet).Length == 0;
+
+    /// <summary>O que ainda segura a troca (vazio = ocioso); vai para o log para que "nunca atualiza" tenha um motivo à vista.</summary>
+    public static string WaitingFor(bool windowVisible, bool queueRunning, bool collectorRunning, bool backupRunning, DateTime lastApiRequestUtc, DateTime nowUtc, TimeSpan quiet)
+    {
+        var reasons = new List<string>();
+        if (windowVisible) reasons.Add("janela aberta (minimize ou feche para a bandeja)");
+        if (queueRunning) reasons.Add("fila ou candidatura em andamento");
+        if (collectorRunning) reasons.Add("coleta em andamento");
+        if (backupRunning) reasons.Add("backup em andamento");
+        if (nowUtc - lastApiRequestUtc < quiet) reasons.Add($"extensão ou Qpid usaram o app há menos de {quiet.TotalMinutes:0} min");
+        return string.Join("; ", reasons);
+    }
 }

@@ -18,7 +18,7 @@ public sealed record TriageDecision(JobAssessment.Outcome Outcome, string Provid
 /// Triagem automática de uma vaga (<c>process_auto_job</c>, <c>ai_assess_job</c>, <c>create_cover_letter</c> em <c>app.py</c>):
 /// avalia, grava a decisão, gera a carta e move a vaga. A IA nunca envia e-mail sozinha.
 /// </summary>
-public sealed class TriageService(Database db, AiClient ai, Func<string, string>? secret = null)
+public sealed partial class TriageService(Database db, AiClient ai, Func<string, string>? secret = null)
 {
     public const string DefaultJobSelectionPrompt = """
 You are a fair, practical job-fit evaluator. Decide whether this candidate has a credible, evidence-backed path to succeed in THIS role, as a recruiter who wants good hires would: neither generous nor harsh.
@@ -72,6 +72,13 @@ Experience coverage (CRITICAL — follow every time):
     }
 
     private const string JobColumns = "id, title, company, location, source, url, description, language, search_filter_id, search_remote, status";
+
+    public const string FinalProvidersKey = "triage_final_providers";
+
+    /// <summary>Provedores de reserva cujo descarte vale sem esperar o principal (ids em <c>triage_final_providers</c>, separados por vírgula). Vazio: só abaixo de <c>triage_reserve_final_below</c>.</summary>
+    public static HashSet<string> FinalProviders(IReadOnlyDictionary<string, string> cfg) =>
+        (cfg.GetValueOrDefault(FinalProvidersKey) ?? "").Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(p => p.ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
 
     private static AssessJob ToAssess(JobRow j) => new(j.Title ?? "", j.Company ?? "", j.Location ?? "", j.Description ?? "", j.Language ?? "", j.SearchRemote ?? "");
 
@@ -148,7 +155,7 @@ Experience coverage (CRITICAL — follow every time):
     {
         provider = provider.ToLowerInvariant().Trim();
         var languageName = language == "pt" ? "Portuguese" : "English";
-        var facts = (cfg.GetValueOrDefault(language == "pt" ? "candidate_facts_pt" : "candidate_facts_en") ?? "").Trim();
+        var facts = string.Join("\n", DeclaredFacts.Lines(cfg).Where(line => !DeclaredFacts.Denies(line))); // o que você não tem não vai para a carta
         var name = (cfg.GetValueOrDefault("candidate_name") ?? "").Trim();
         var bridgeBlock = "";
         if (bridges is { Count: > 0 })
@@ -304,10 +311,13 @@ Job description:
         // Um descarte feito por modelo de reserva é provisório: a vaga volta aqui só com o provedor principal, que confirma ou desfaz.
         var primaryProvider = ProviderAndModel(cfg).Provider;
         bool confirming;
+        var finalProviders = FinalProviders(cfg);
         using (var connection = db.Open())
-            confirming = connection.ExecuteScalar<long>(
-                @"SELECT COUNT(*) FROM ai_decisions WHERE job_id=@jobId AND should_apply=0 AND provider<>@primaryProvider
-                  AND id=(SELECT MAX(id) FROM ai_decisions WHERE job_id=@jobId)", new { jobId, primaryProvider }) > 0;
+        {
+            var last = connection.QueryFirstOrDefault<(string Provider, long Apply)?>("SELECT provider, should_apply FROM ai_decisions WHERE job_id=@jobId ORDER BY id DESC LIMIT 1", new { jobId });
+            // O descarte de um provedor liberado em triage_final_providers já é definitivo: não espera o principal.
+            confirming = last is { Apply: 0 } l && !string.Equals(l.Provider, primaryProvider, StringComparison.Ordinal) && !finalProviders.Contains(l.Provider);
+        }
         if (confirming) say($"Descarte anterior feito por modelo de reserva: só o {primaryProvider} decide agora");
         var primaryModel = ProviderAndModel(cfg).Model;
         if (confirming && ai.PrimaryWait(primaryProvider, primaryModel) is { } parked)
@@ -373,7 +383,7 @@ Job description:
             }
             // Nota muito baixa não precisa de segunda opinião: o Gemini aprova a partir de 60 (e quase nunca abaixo de 70), então confirmar um 12 ou um 0 só gasta cota.
             var finalBelow = int.TryParse(cfg.GetValueOrDefault("triage_reserve_final_below"), out var floor) ? floor : 40;
-            if (!string.Equals(decision.Provider, primaryProvider, StringComparison.OrdinalIgnoreCase) && outcome.MatchScore >= finalBelow)
+            if (!string.Equals(decision.Provider, primaryProvider, StringComparison.OrdinalIgnoreCase) && !finalProviders.Contains(decision.Provider.ToLowerInvariant()) && outcome.MatchScore >= finalBelow)
             {
                 // Modelo de reserva não descarta sozinho: ele pode errar (ver "A auditoria que um modelo pequeno não fez"). A vaga espera em análise
                 // e a fila repete só com o provedor principal. A decisão fica gravada para consulta.

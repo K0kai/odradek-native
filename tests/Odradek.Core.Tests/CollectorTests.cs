@@ -484,8 +484,9 @@ public class JobSourcesTests
     public void The_default_actors_are_linkedin_then_indeed_and_only_the_old_default_list_gets_upgraded()
     {
         var ids = ApifyActors.Load(new Dictionary<string, string>()).Select(a => a["id"]!.GetValue<string>()).ToList();
-        Assert.Equal(["curious_coder~linkedin-jobs-scraper", "misceres~indeed-scraper", .. Enumerable.Repeat("viralanalyzer~brazil-jobs-scraper", 4)], ids);
-        var boards = ApifyActors.Defaults().Skip(2).Select(a => a["input_template"]!["sources"]!.GetValue<string>()).ToList();
+        Assert.Equal(["curious_coder~linkedin-jobs-scraper", "misceres~indeed-scraper", .. Enumerable.Repeat("viralanalyzer~brazil-jobs-scraper", 4),
+            "fantastic-jobs~greenhouse-jobs-api", "fantastic-jobs~lever-co-jobs-api", "fantastic-jobs~ashby-jobs-api"], ids);
+        var boards = ApifyActors.Defaults().Skip(2).Take(4).Select(a => a["input_template"]!["sources"]!.GetValue<string>()).ToList();
         Assert.Equal(["infojobs", "vagascom", "gupy", "apinfo"], boards); // nunca "all" nem "linkedin": o LinkedIn é do actor próprio
         Assert.True(ApifyActors.IsLegacyDefault("""[{"id": "curious_coder~linkedin-jobs-scraper", "label": "LinkedIn Jobs", "enabled": true, "input_mode": "linkedin_search", "count": 25}]"""));
         Assert.True(ApifyActors.IsLegacyDefault("""[{"id":"curious_coder~linkedin-jobs-scraper","label":"LinkedIn Jobs","enabled":true,"input_mode":"linkedin_search","count":25},{"id":"misceres~indeed-scraper","label":"Indeed","enabled":true,"input_mode":"custom","count":25,"input_template":{"position":"{{keyword}}"}}]"""));
@@ -550,7 +551,7 @@ public class JobSourcesTests
             .On("POST", "actors/viralanalyzer~brazil-jobs-scraper/runs", """{"data":{"id":"run1","status":"READY","defaultDatasetId":"ds1"}}""")
             .On("GET", "actor-runs/run1", """{"data":{"status":"SUCCEEDED","defaultDatasetId":"ds1"}}""")
             .On("GET", "datasets/ds1/items?clean=1", "[]"),
-            new() { ["apify_actors_json"] = new JsonArray(ApifyActors.Defaults().Skip(2).Select(a => (JsonNode?)a).ToArray()).ToJsonString(), ["apify_job_count"] = "20",
+            new() { ["apify_actors_json"] = new JsonArray(ApifyActors.Defaults().Skip(2).Take(4).Select(a => (JsonNode?)a).ToArray()).ToJsonString(), ["apify_job_count"] = "20",
                     ["linkedin_main_share"] = "70", ["linkedin_main_filter_json"] = MainFilter("Backend Developer"), ["linkedin_secondary_filter_json"] = Secondary(),
                     ["locations"] = "remote, brazil", ["candidate_country"] = "Brasil", ["candidate_city"] = "Belo Horizonte" });
         using var _ = t;
@@ -572,7 +573,7 @@ public class JobSourcesTests
     public async Task Brazil_jobs_maps_remote_and_city_to_its_own_fields_and_normalizes_its_items()
     {
         var items = """
-            [{"id":"infojobs-11359558","title":"Desenvolvedor Backend","company":"Acme","location":"Belo Horizonte - MG","city":"Belo Horizonte","state":"MG","description":null,"descriptionSnippet":"APIs em .NET","datePosted":"2026/12/09 03:00:00","validThrough":"2027/03/09 03:00:00","source":"InfoJobs","url":"https://www.infojobs.com.br/vaga-de-desenvolvedor__11359558.aspx"},
+            [{"id":"infojobs-11359558","title":"Desenvolvedor Backend","company":"Acme","location":"Belo Horizonte - MG","workModality":"remote","city":"Belo Horizonte","state":"MG","description":null,"descriptionSnippet":"APIs em .NET","datePosted":"2026/12/09 03:00:00","validThrough":"2027/03/09 03:00:00","source":"InfoJobs","url":"https://www.infojobs.com.br/vaga-de-desenvolvedor__11359558.aspx"},
              {"id":"gupy-1","title":"Dev Java","company":"Z","location":null,"city":"Recife","state":"PE","description":"Java","datePosted":"2026/09/01 03:00:00","validThrough":"2026/10/01 03:00:00","source":"Gupy","url":"https://z.gupy.io/jobs/1"},
              {"message":"Nenhuma vaga encontrada para os filtros informados"}]
             """;
@@ -593,6 +594,36 @@ public class JobSourcesTests
         var job = Assert.Single(jobs.DistinctBy(j => j.Url)); // a do Gupy já passou do prazo; o item de aviso não é vaga
         Assert.Equal(("Desenvolvedor Backend", "Acme", "Belo Horizonte - MG", "APIs em .NET", "2026-12-09T03:00:00+00:00"), (job.Title, job.Company, job.Location, job.Description, job.PostedAt));
         Assert.StartsWith("Apify:InfoJobs", job.Source);
+    }
+
+    [Fact]
+    public void Brazil_jobs_items_that_ignore_the_remote_or_city_filter_are_dropped()
+    {
+        JsonNode? Item(string title, string? location, string? modality = null, string description = "", params string[] tags) => new JsonObject
+        {
+            ["title"] = title, ["location"] = location, ["workModality"] = modality, ["description"] = description,
+            ["tags"] = new JsonArray(tags.Select(t => (JsonNode?)t).ToArray()), ["url"] = $"https://x.test/{title.GetHashCode()}",
+        };
+        var items = new List<JsonNode?>
+        {
+            Item("Programador", "Rio de Janeiro - RJ", "onsite"),                       // presencial explícito
+            Item("Desenvolvedor De Software GEO", "Curitiba - PR", "hybrid"),           // híbrido em outro estado
+            Item("Analista De Compras PL", "Jundiaí - SP"),                             // sem modelo, nada de remoto
+            Item("Analista de Processos", "Magé / RJ", null, "Atuação presencial; não é remoto."),
+            Item("Desenvolvedor Full Stack", "100% Home Office"),                       // Vagas.com põe o modelo no local
+            Item("Especialista Em SEO | % Remoto", "São Paulo - SP", "remote"),
+            Item("Dev Node", "São Paulo - SP", null, "Modelo de trabalho: 100% remoto."),
+            Item("Analista de Qualidade", "Belo Horizonte / MG"),
+            new JsonObject { ["message"] = "[DIAGNÓSTICO] Nenhuma vaga de emprego foi encontrada" },
+        };
+        var (remote, droppedRemote) = ApifyItems.KeepRequestedPlace(items, "remote", "");
+        Assert.Equal(5, droppedRemote);
+        Assert.Equal(["Desenvolvedor Full Stack", "Especialista Em SEO | % Remoto", "Dev Node"],
+            remote.OfType<JsonObject>().Where(i => i["title"] is not null).Select(i => i["title"]!.GetValue<string>()).ToList());
+        var (city, droppedCity) = ApifyItems.KeepRequestedPlace(items, "all", "Belo Horizonte");
+        Assert.Equal(4, droppedCity); // fica a de BH e as remotas
+        Assert.Contains(city.OfType<JsonObject>(), i => i["title"]?.GetValue<string>() == "Analista de Qualidade");
+        Assert.Equal(items.Count, ApifyItems.KeepRequestedPlace(items, "all", "").Kept.Count); // busca no país inteiro: nada a filtrar
     }
 
     [Fact]

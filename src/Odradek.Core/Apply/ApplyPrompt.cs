@@ -122,7 +122,9 @@ Candidate facts (id | label | value):
         if (host.EndsWith("gupy.io", StringComparison.Ordinal))
             return "Gupy asks to log in with an account before applying: report page_kind login when the login screen appears.";
         if (host.EndsWith("solides.com.br", StringComparison.Ordinal))
-            return "The Sólides résumé has four steps: Sobre você, Suas experiências, Suas habilidades, Outras informações. The 'Campos obrigatórios faltando' box lists fields of ALL steps; the address (CEP, Estado, Cidade, Bairro, Rua) is on the last one and is not on the page before it. Fill and fix the current step, then click Avançar.";
+            return "The Sólides résumé has four steps: Sobre você, Suas experiências, Suas habilidades, Outras informações. The 'Campos obrigatórios faltando' box lists fields of ALL steps; the address (CEP, Estado, Cidade, Bairro, Rua) is on the last one and is not on the page before it. Fill and fix the current step, then click Avançar. 'Importe o seu currículo' is optional: never upload there (it replaces the data already saved); if the window 'Deseja importar um novo arquivo?' is open, click Cancelar.";
+        if (host.EndsWith("smartrecruiters.com", StringComparison.Ordinal))
+            return "SmartRecruiters reads the uploaded resume and opens draft Experience and Education cards in edit mode (buttons Guardar / Cancelar, required Cargo or Instituição empty). Those sections are optional: for a draft card whose required fields no candidate fact answers (a job title for a personal project, for example), click its Cancelar to discard it instead of trying to fill it. Keep a card only when its required fields can be filled from the facts. The button that moves on is Seguinte; the last one sends the application.";
         if (host.Contains("greenhouse.io", StringComparison.Ordinal) || host.Contains("lever.co", StringComparison.Ordinal) || host.Contains("ashbyhq.com", StringComparison.Ordinal))
             return "Single-page form; the submit button is at the bottom.";
         return "";

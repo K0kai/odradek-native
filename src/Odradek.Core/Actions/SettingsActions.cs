@@ -23,7 +23,7 @@ public sealed partial class SettingsActions(Database db)
             "salary_expectation_usd", "salary_currency_preference", "salary_pj_multiplier", "candidate_contract_type", "candidate_gender",
             "candidate_race", "candidate_lgbtq", "candidate_pcd", "candidate_diversity_note", "portfolio_profile_url"],
         ["ai"] = ["ai_provider", "ai_model", "tokenharbor_fallback_models", "ai_providers_json", "ai_primary_decisions", "ai_primary_general", "candidate_facts_pt", "candidate_facts_en", "job_selection_optimism", "job_selection_prompt"],
-        ["automation"] = ["auto_apply", "auto_cover_letter", "minimum_match_score", "queue_max_workers", "queue_max_attempts", "queue_ttl_hours", "transferable_minimum_score", "triage_reserve_final_below", "ai_shadow_providers", "ai_shadow_daily_limit"],
+        ["automation"] = ["auto_apply", "auto_cover_letter", "minimum_match_score", "queue_max_workers", "queue_max_attempts", "queue_ttl_hours", "transferable_minimum_score", "triage_reserve_final_below", "triage_final_providers", "ai_shadow_providers", "ai_shadow_daily_limit"],
         ["smtp"] = ["smtp_host", "smtp_port", "smtp_user", "smtp_from", "smtp_use_tls"],
         // Candidatura automática pelo navegador (Configurações › Triagem).
         ["apply"] = ["auto_apply_browser", "apply_confirm_submit", "apply_browser_headless", "apply_accept_consent", "apply_captcha_ai", "apply_rescue_ai", "apply_recipes",
@@ -104,6 +104,12 @@ public sealed partial class SettingsActions(Database db)
                 var ids = shadow.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(p => p.ToLowerInvariant()).Distinct().ToList();
                 if (ids.Any(id => !System.Text.RegularExpressions.Regex.IsMatch(id, "^[a-z0-9_-]{1,40}$"))) throw new ActionException("Provedores da medição em sombra: use os ids dos provedores de reserva, separados por vírgula (por exemplo codex, openrouter).");
                 form["ai_shadow_providers"] = string.Join(",", ids);
+            }
+            if (form.TryGetValue("triage_final_providers", out var finals))
+            {
+                var ids = finals.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(p => p.ToLowerInvariant()).Distinct().ToList();
+                if (ids.Any(id => !System.Text.RegularExpressions.Regex.IsMatch(id, "^[a-z0-9_-]{1,40}$"))) throw new ActionException("Provedores com descarte definitivo: use os ids dos provedores de reserva, separados por vírgula (por exemplo tokenharbor).");
+                form["triage_final_providers"] = string.Join(",", ids);
             }
             foreach (var key in new[] { "auto_apply", "auto_cover_letter" })
                 if (form.ContainsKey(key)) form[key] = form[key] == "1" ? "1" : "0";
@@ -210,6 +216,8 @@ public sealed partial class SettingsActions(Database db)
             if (form.TryGetValue(LinkedInFilters.KeyFor(slot), out var filterJson)) form[LinkedInFilters.KeyFor(slot)] = LinkedInFilters.ValidateForm(filterJson, slot);
     }
 
+    private static bool HasTemplate(JsonElement actor, string key) => actor.TryGetProperty(key, out var value) && value.ValueKind is JsonValueKind.Object or JsonValueKind.Array;
+
     /// <summary>Lista JSON de actors com pelo menos um item, cada um um objeto com id (<c>load_apify_actors</c>).</summary>
     private static void ValidateActors(string raw, string? _)
     {
@@ -228,6 +236,13 @@ public sealed partial class SettingsActions(Database db)
                 if (item.ValueKind != JsonValueKind.Object) throw new ActionException($"Actor Apify #{index} deve ser um objeto JSON.");
                 var id = item.TryGetProperty("id", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString()!.Trim() : "";
                 if (id.Length == 0) throw new ActionException($"Actor Apify #{index} sem id.");
+                var name = item.TryGetProperty("label", out var l) && l.ValueKind == JsonValueKind.String && l.GetString()!.Trim().Length > 0 ? l.GetString()!.Trim() : id;
+                if (item.TryGetProperty("count", out var count) && count.ValueKind != JsonValueKind.Null && !(count.ValueKind == JsonValueKind.String && count.GetString()!.Trim().Length == 0)
+                    && !Validate.InRange(count.ValueKind == JsonValueKind.String ? count.GetString()! : count.GetRawText(), 1, 100))
+                    throw new ActionException($"Actor Apify #{index} ({name}): a quantidade deve ser um número inteiro de 1 a 100.");
+                var mode = item.TryGetProperty("input_mode", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString()!.Trim().ToLowerInvariant() : "";
+                if (mode == "custom" && !(HasTemplate(item, "input_template") || HasTemplate(item, "input")))
+                    throw new ActionException($"Actor Apify #{index} ({name}): o modelo da entrada deve ser um JSON válido (objeto ou lista).");
             }
         }
     }

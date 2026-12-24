@@ -69,7 +69,10 @@ public sealed class ShadowService(Database db, AiClient ai, TriageService triage
     private bool QueueBusy()
     {
         using var connection = db.Open();
-        return connection.ExecuteScalar<long>("SELECT COUNT(*) FROM queue_jobs WHERE status='running'") > 0;
+        // Também o que espera a vez ou a repetição (um item em retry fica "pending"): entre uma tentativa e outra a fila não está ociosa, e a medição
+        // gastava a cota das reservas (codex, tokenharbor, openrouter) justo quando a triagem precisava delas. Item parado por você não conta.
+        return connection.ExecuteScalar<long>("SELECT COUNT(*) FROM queue_jobs WHERE status='running' OR (status='pending' AND next_run_at < @held)",
+            new { held = QueuePause.HeldAt }) > 0;
     }
 
     private long CountToday(string provider)

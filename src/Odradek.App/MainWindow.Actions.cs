@@ -295,6 +295,7 @@ public partial class MainWindow
         LetterGenerateButton.Click += async (_, _) => await GenerateLetterAsync();
         LetterTxtButton.Click += async (_, _) => await SaveLetterAsync("txt");
         LetterPdfButton.Click += async (_, _) => await SaveLetterAsync("pdf");
+        TailoredResumeButton.Click += (_, _) => { if (_detailJob is { } job) new TailoredResumeWindow(job.Id, job.Title, Notify).Show(this); };
 
         // e-mail de candidatura: dois cliques (enviar → confirmar)
         EmailSendButton.Click += async (_, _) =>

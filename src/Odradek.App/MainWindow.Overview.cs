@@ -8,15 +8,15 @@ using Odradek.Core.Data;
 
 namespace Odradek.App;
 
-/// <summary>"Visão geral": contagem por status (cada bloco abre a lista), últimas coletas e vagas recentes.</summary>
+/// <summary>"Visão geral": resumo do dia, contagem por status (cada bloco abre a lista), últimas coletas e vagas recentes.</summary>
 public partial class MainWindow
 {
     private async Task LoadOverviewAsync()
     {
         try
         {
-            var (data, setup) = await Task.Run(() => (new PanelQueries(_database).Dashboard(), ReadSetup()));
-            Dispatcher.UIThread.Post(() => { if (_page == Page.Overview) RenderOverview(data, setup); });
+            var (data, daily, setup) = await Task.Run(() => { var queries = new PanelQueries(_database); return (queries.Dashboard(), queries.Daily(), ReadSetup()); });
+            Dispatcher.UIThread.Post(() => { if (_page == Page.Overview) RenderOverview(data, daily, setup); });
         }
         catch (Exception ex) { Program.Log("Visão geral: " + ex.Message); }
     }
@@ -88,7 +88,7 @@ public partial class MainWindow
         return card;
     }
 
-    private void RenderOverview(DashboardData data, SetupState setup)
+    private void RenderOverview(DashboardData data, DailySummary daily, SetupState setup)
     {
         OverviewHost.Children.Clear();
 
@@ -102,6 +102,15 @@ public partial class MainWindow
             steps.Children.Add(SetupStep(3, setup.Collected, "Faça a primeira coleta", "Confira o filtro em Busca e clique em “Iniciar coleta”, na lateral.", "Abrir Busca", () => OpenSettingsTab(null, 0)));
             OverviewHost.Children.Add(steps);
         }
+
+        // O dia em números: os três blocos aparecem mesmo zerados (zero candidaturas hoje também é informação).
+        OverviewHost.Children.Add(Heading("Hoje"));
+        var day = new WrapPanel();
+        var ignoredHint = daily.Today.IgnoredByAi > 0 ? $"{daily.Today.IgnoredByAi} descartada(s) pela IA" : null;
+        day.Children.Add(DayTile(daily.Today.Found, daily.Yesterday.Found, "Encontradas", "Vagas novas coletadas hoje, de todas as fontes", null, () => SelectStatus(PanelQueries.AllStatuses)));
+        day.Children.Add(DayTile(daily.Today.Applied, daily.Yesterday.Applied, "Candidaturas", "Candidaturas enviadas hoje (automáticas ou marcadas por você)", null, () => SelectStatus("applied")));
+        day.Children.Add(DayTile(daily.Today.Ignored, daily.Yesterday.Ignored, "Ignoradas", "Vagas que passaram a ignoradas hoje: descarte da IA, filtros de região e título, vagas encerradas ou decisão sua", ignoredHint, () => SelectStatus("ignored")));
+        OverviewHost.Children.Add(day);
 
         // O que espera por uma decisão: só aparece o que tem alguma coisa. Sem pendência, uma frase diz isso.
         OverviewHost.Children.Add(Heading("Precisa de você"));
@@ -175,6 +184,20 @@ public partial class MainWindow
         }
         if (data.Jobs.Count == 0) recent.Children.Add(new TextBlock { Text = "Nenhuma vaga coletada ainda.", Classes = { "muted" } });
         OverviewHost.Children.Add(Ui.Card(recent));
+    }
+
+    /// <summary>Um bloco do resumo do dia: o número de hoje, o rótulo, um detalhe opcional e a comparação com ontem. Clicar abre a lista.</summary>
+    private static Border DayTile(long today, long yesterday, string label, string tip, string? detail, Action open)
+    {
+        var body = new StackPanel { Spacing = 2, Children = { new TextBlock { Text = today.ToString(), FontSize = 22, FontWeight = FontWeight.SemiBold }, new TextBlock { Text = label, Classes = { "muted" } } } };
+        if (detail is not null) body.Children.Add(new TextBlock { Text = detail, FontSize = 11, Classes = { "muted" } });
+        body.Children.Add(new TextBlock { Text = $"ontem: {yesterday}", FontSize = 11, Classes = { "muted" }, Opacity = 0.75 });
+        var tile = Ui.Card(body);
+        tile.MinWidth = 170; tile.Margin = new Thickness(0, 0, 10, 10); tile.Padding = new Thickness(14, 10);
+        tile.Cursor = new Cursor(StandardCursorType.Hand);
+        ToolTip.SetTip(tile, tip);
+        tile.PointerReleased += (_, e) => { if (e.InitialPressMouseButton == MouseButton.Left) open(); };
+        return tile;
     }
 
     private static TextBlock Cell(int column, string text)

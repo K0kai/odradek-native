@@ -61,14 +61,14 @@ public static partial class ActionValidator
             // Uma janela/sobreposição está por cima: o clique morre nela e o passo se repete até a candidatura travar.
             if (element.Covered && action.Op is "click" or "submit" or "check" or "uncheck" or "choose")
             {
-                rejected.Add($"{action.Op} {action.Id}: \"{Text.Take(element.Label, 40)}\" está coberto por outra coisa na página");
+                rejected.Add($"{action.Op} {action.Id}: \"{Text.Take(element.Label, 40)}\" {CoveredReason}");
                 continue;
             }
             if (action.Op is not ("click" or "submit") && !touched.Add(element.Id)) continue; // um campo, uma ação
             // Autorização de trabalho só com resposta do usuário; salário e anos de experiência nunca saem de um fato; e um campo onde
             // o fato já não entrou não é tentado igual de novo.
             if (action.Op is "fill" or "choose" or "check" or "uncheck" or "answer" && element.Kind is not ("button" or "link" or "file")
-                && (IsWorkAuthorization(element.Label) || SensitiveFields.NeedsOwnAnswer(element) || failed?.Contains(element.Id) == true
+                && (IsWorkAuthorization(element.Label) || SensitiveFields.NeedsOwnAnswer(element) || SensitiveFields.IsDesiredPosition(element.Label) || failed?.Contains(element.Id) == true
                     // Gênero, raça, deficiência...: o valor do perfil ("male") não é opção de site nenhum; quem traduz é ApplyAnswers.
                     || SensitiveFields.PersonalCategory(element.Label) is not null))
             {
@@ -87,6 +87,9 @@ public static partial class ActionValidator
                 case "click" or "submit" when element.Kind is "button" or "link" && page.Overlay.Length == 0 && Fold(element.Label) is "yes" or "no" or "sim" or "nao":
                     // Um "No" solto responde uma pergunta que ninguém conferiu qual é: não é clicado.
                     rejected.Add($"{action.Op} {action.Id}: \"{element.Label}\" responde uma pergunta que a leitura da página não identificou");
+                    break;
+                case "click" or "submit" when ApplyRescue.LooksLikeOverwrite(element.Label):
+                    rejected.Add($"{action.Op} {action.Id}: \"{Text.Take(element.Label, 40)}\" substitui os dados guardados no site: use Cancelar");
                     break;
                 case "click" when element.Kind is "button" or "link":
                     if (LooksLikeSubmit(element.Label)) submit ??= action with { Op = "submit" };
@@ -112,6 +115,16 @@ public static partial class ActionValidator
                     ready.Add(action with { Value = written, Source = $"fact:{fact.Id}", Reason = element.Label });
                     break;
 
+                // Campo de busca com lista (cargo, instituição): a IA manda "fill", mas o valor só vale quando a sugestão é escolhida na lista.
+                // Sem fato citado é pergunta; com fato, escolhe digitando e clicando na sugestão.
+                case "fill" when element.Kind == "combobox":
+                    if (!byId.TryGetValue(action.Source, out var comboFact)) { if (!Answered(element)) toAnswer.Add(element); else rejected.Add($"fill {action.Id}: \"{Text.Take(element.Label, 40)}\" já está preenchido"); break; }
+                    var comboValue = MatchOption(element, action.Value) ?? MatchOption(element, comboFact.Value) ?? (element.OptionList.Count == 0 ? comboFact.Value : null);
+                    if (comboValue is null) { toAnswer.Add(element); break; }
+                    if (AlreadyChosen(element, comboValue)) { rejected.Add($"fill {action.Id}: \"{Text.Take(comboValue, 40)}\" já está escolhido"); break; }
+                    ready.Add(new ApplyAction("choose", element.Id, comboValue, $"fact:{comboFact.Id}", element.Label));
+                    break;
+
                 case "choose" when ChoiceKinds.Contains(element.Kind):
                     if (!byId.TryGetValue(action.Source, out var chosenFact)) { if (!Answered(element)) toAnswer.Add(element); break; }
                     var option = MatchOption(element, action.Value) ?? MatchOption(element, chosenFact.Value);
@@ -133,6 +146,10 @@ public static partial class ActionValidator
                     // Já respondido; fica no log, senão a IA "corrigindo" um campo que a leitura julga certo trava sem explicação.
                     if (Answered(element)) { rejected.Add($"answer {action.Id}: \"{Text.Take(element.Label, 40)}\" já está preenchido"); break; }
                     toAnswer.Add(element);
+                    break;
+
+                case "upload" when element.Kind == "file" && PageDetectors.OptionalImport(page.Url, element.Label):
+                    rejected.Add($"upload {action.Id}: a importação de currículo é opcional e substituiria os dados guardados no site");
                     break;
 
                 case "upload" when element.Kind == "file":
@@ -196,6 +213,8 @@ public static partial class ActionValidator
         var folded = Fold(value);
         return [value, .. Geo.CountryNames(value).Where(name => Fold(name) != folded)];
     }
+
+    public const string CoveredReason = "está coberto por outra coisa na página";
 
     /// <summary>
     /// A opção que corresponde ao texto, ou <c>null</c>: igual; o país com o código de discagem ("Brazil +55"); a única que contém
@@ -363,6 +382,35 @@ public static partial class ActionValidator
     [GeneratedRegex(@"^\s*(?:(?:m[áa]x(?:imo)?|max(?:imum)?|at most|no m[áa]ximo|limite(?: de)?)\.?:?\s*(?<n>\d[\d.]*)\s*(?:caracteres|characters|chars?)|(?<used>\d+)\s*/\s*(?<n>\d[\d.]*)(?:\s*(?:caracteres|characters|chars?))?)\s*\.?\s*$",
         RegexOptions.IgnoreCase)]
     private static partial Regex LengthHint();
+
+    [GeneratedRegex(@"(?:maior|mais|exced\w*|m[áa]x\w*|at most|no more than|less than|more than|exceed\w*|over)\D{0,30}(?<n>\d[\d.]*)\s*(?:caracteres|characters|chars?)", RegexOptions.IgnoreCase)]
+    private static partial Regex LimitInError();
+
+    [GeneratedRegex(@"^[\s\-–—]*(selecione|selecionar|escolha|escolher|select|choose|pick)\b[^.]{0,40}$", RegexOptions.IgnoreCase)]
+    private static partial Regex PlaceholderText();
+
+    /// <summary>"Selecione uma opção" numa lista (select ou caixa personalizada) é o texto de exemplo: o valor dela é vazio.</summary>
+    public static string WithoutPlaceholder(string kind, string value) => kind is "select" or "combobox" && PlaceholderText().IsMatch(value) ? "" : value;
+
+    /// <summary>O tamanho máximo que o erro da página diz ("Não deve ser maior que 1000 caracteres" → 1000); <c>null</c> se ele não fala de tamanho.</summary>
+    public static int? LengthLimit(string error)
+    {
+        var match = LimitInError().Match(error);
+        return match.Success && int.TryParse(match.Groups["n"].Value.Replace(".", ""), NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n > 0 ? n : null;
+    }
+
+    /// <summary>
+    /// A resposta cortada para caber no limite, no fim da última frase inteira (ou da última palavra, se não houver frase); igual se já cabe.
+    /// </summary>
+    public static string FitLength(string text, int limit)
+    {
+        if (text.Length <= limit) return text;
+        var cut = text[..limit];
+        var sentence = cut.LastIndexOfAny(['.', '!', '?']);
+        if (sentence >= limit / 2) return cut[..(sentence + 1)].TrimEnd();
+        var space = cut.LastIndexOf(' ');
+        return (space > 0 ? cut[..space] : cut).TrimEnd(',', ';', ':', ' ');
+    }
 
     /// <summary>
     /// O erro lido da página, sem o aviso de tamanho máximo quando o valor cabe nele: "Máx. 1000 caracteres" sob um campo com "2500"

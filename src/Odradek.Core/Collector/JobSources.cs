@@ -203,8 +203,14 @@ public sealed partial class JobSources(Database db, ApifyClient client, Func<str
                     int dropped;
                     (batch, dropped) = ApifyItems.DropExcludedRegion(batch, cfg.GetValueOrDefault(TitleFilter.SettingKey));
                     if (dropped > 0) Log("info", $"{runLabel}: {dropped} vaga(s) da Índia ou de título bloqueado descartada(s) antes de entrar na coleta.");
-                    var remoteSearch = Text.Truthy(runActor["_search_remote"]) ? "1" : "";
+                    var remoteSearch = Text.Truthy(runActor["_search_remote"]) || Text.Truthy(runActor["search_remote"]) ? "1" : "";
                     batch = batch.Select(job => job with { FilterId = Text.PyStrRaw(linkedinFilter["id"]), SearchRemote = remoteSearch }).ToList();
+                }
+                else if (Text.Truthy(runActor["search_remote"])) // actor que só busca vaga remota (os ATS): sem filtro ativo também vale
+                {
+                    (batch, var dropped) = ApifyItems.DropExcludedRegion(batch, cfg.GetValueOrDefault(TitleFilter.SettingKey));
+                    if (dropped > 0) Log("info", $"{runLabel}: {dropped} vaga(s) da Índia ou de título bloqueado descartada(s) antes de entrar na coleta.");
+                    batch = batch.Select(job => job with { SearchRemote = "1" }).ToList();
                 }
                 results.AddRange(batch);
                 spent[actorId] = spent.GetValueOrDefault(actorId) + batch.Count;

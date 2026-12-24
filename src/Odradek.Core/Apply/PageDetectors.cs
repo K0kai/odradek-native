@@ -9,6 +9,7 @@ namespace Odradek.Core.Apply;
 public static partial class PageDetectors
 {
     // Quadros de desafio visíveis. O selo do reCAPTCHA invisível (size=invisible) aparece em muitos formulários e não pede nada.
+    // O hCaptcha invisível põe size=invisible também no quadro do desafio (frame=challenge): esse conta, e só chega aqui quando está na tela.
     private static readonly string[] CaptchaFrames =
     [
         "google.com/recaptcha/api2/anchor", "google.com/recaptcha/api2/bframe", "google.com/recaptcha/enterprise/anchor",
@@ -44,20 +45,15 @@ public static partial class PageDetectors
     public static bool IsChallengeFrame(string url)
     {
         var lower = url.ToLowerInvariant();
-        return !lower.Contains("size=invisible", StringComparison.Ordinal) && CaptchaFrames.Any(lower.Contains);
+        var silent = lower.Contains("size=invisible", StringComparison.Ordinal) && !lower.Contains("frame=challenge", StringComparison.Ordinal);
+        return !silent && CaptchaFrames.Any(lower.Contains);
     }
 
     /// <summary>Há um desafio visível (captcha, Cloudflare, checkpoint do LinkedIn)? Devolve o motivo, ou vazio.</summary>
     public static string Captcha(PageSnapshot page)
     {
         if (page.ChallengeSolved) return ""; // resolvido: o widget fica na página, mas o site já tem o token
-        foreach (var frame in page.FrameUrls)
-        {
-            var url = frame.ToLowerInvariant();
-            if (url.Contains("size=invisible", StringComparison.Ordinal)) continue;
-            var hit = CaptchaFrames.FirstOrDefault(url.Contains);
-            if (hit is not null) return $"desafio de verificação ({HostOf(frame)})";
-        }
+        if (page.FrameUrls.FirstOrDefault(IsChallengeFrame) is { } challenge) return $"desafio de verificação ({HostOf(challenge)})";
         if (page.Url.Contains("/checkpoint/", StringComparison.OrdinalIgnoreCase)) return "verificação de segurança do LinkedIn";
         if (CaptchaTitle().IsMatch(page.Title.Trim())) return $"verificação do site ({page.Title.Trim()})";
         if (CaptchaText().IsMatch(Text.Take(page.Text, 4000))) return "a página pede para confirmar que você é humano";
@@ -89,6 +85,30 @@ public static partial class PageDetectors
 
     /// <summary>Página de lista de vagas/carreiras: muitos sites mandam para ela depois de receber a candidatura, sem mensagem.</summary>
     public static bool JobListing(PageSnapshot page) => ListingUrl().IsMatch(page.Url) || ListingText().IsMatch(Text.Take(page.Text, 3000)) || ListingText().IsMatch(page.Title);
+
+    [GeneratedRegex(@"banco de talentos|talent (pool|network|community)|join (our|the) talent|cadastre-se (no|em) (nosso|o) banco", RegexOptions.IgnoreCase)]
+    private static partial Regex TalentPoolText();
+
+    /// <summary>Janela "Vaga afirmativa" (Sólides): continuar é declarar que se atende ao requisito. Só o usuário declara.</summary>
+    public static bool AffirmativeDeclaration(PageSnapshot page) => ActionValidator.Fold(page.Overlay).Contains("vaga afirmativa", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Importação de currículo opcional na Sólides: o arquivo enviado substitui experiências e formações já cadastradas (vaga 2764:
+    /// as formações ficaram sem o ano e a página abriu "Deseja importar um novo arquivo?"). Não se envia.
+    /// </summary>
+    public static bool OptionalImport(string url, string label) => RegistrableDomain(url) == "solides.com.br"
+        && ActionValidator.Fold(label) is var text && text.Contains("importe", StringComparison.Ordinal) && text.Contains("opcional", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Cadastro geral da empresa ("Cadastre-se no nosso banco de talentos"), não a candidatura da vaga: o formulário não cita a vaga
+    /// (candidatura 160, PROAUTO: o link "Enviar currículo" do menu levou a ele e a execução ficou pronta para enviar).
+    /// </summary>
+    public static bool TalentPool(PageSnapshot page, string jobTitle)
+    {
+        if (!TalentPoolText().IsMatch(page.Title) && !TalentPoolText().IsMatch(Text.Take(page.Text, 1500))) return false;
+        var key = Text.NormalizeText(jobTitle);
+        return key.Length < 8 || !Text.NormalizeText(page.Title + " " + Text.Take(page.Text, 3000)).Contains(key[..Math.Min(key.Length, 30)], StringComparison.Ordinal);
+    }
 
     [GeneratedRegex(@"sem (cadastro|login|conta|se cadastrar)|como convidado|guest|without (an )?(account|login|signing in)|continu(e|ar) sem|(enviar|anexar|carregar|subir|usar) (o |seu |meu )?(pr[óo]prio )?curr[íi]culo|upload (your |a )?(own )?(resume|cv)|use (my|your) (own )?(resume|cv)|apply with (your )?(resume|cv)|candidatura r[áa]pida|candidatar-se sem", RegexOptions.IgnoreCase)]
     private static partial Regex GuestLabel();

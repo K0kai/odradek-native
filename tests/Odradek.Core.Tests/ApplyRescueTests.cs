@@ -256,6 +256,163 @@ public class ApplyRescueTests
         Assert.Contains(log, l => l.StartsWith("Resgate não resolveu"));
     }
 
+    // Vaga 2764 (Sólides): o resgate fechou a janela e o 503 na rodada seguinte jogava o avanço fora.
+    [Fact]
+    public async Task An_outage_after_the_rescue_changed_the_page_keeps_the_run_going()
+    {
+        var session = new FakeSession();
+        var log = new List<string>();
+        var calls = 0;
+        var rescue = new ApplyRescue((_, _, _, _) => calls++ == 0 ? Task.FromResult((Reply("act", "click", "f0e1"), "m"))
+            : throw new Odradek.Core.Ai.AiUnavailableException("503"), log.Add, maxActions: 6, pause: () => TimeSpan.Zero);
+        await Assert.ThrowsAsync<Odradek.Core.Ai.AiUnavailableException>(() => Agent(session, rescue, log).RunAsync(Job, default));
+
+        // O primeiro resgate contou como avanço; o segundo, sem nada destravado, devolve a queda à fila.
+        Assert.Contains(log, l => l.StartsWith("Resgate funcionou"));
+    }
+
+    [Fact]
+    public async Task An_outage_before_any_progress_goes_back_to_the_queue()
+    {
+        var log = new List<string>();
+        var rescue = new ApplyRescue((_, _, _, _) => throw new Odradek.Core.Ai.AiUnavailableException("503"), log.Add, maxActions: 6, pause: () => TimeSpan.Zero);
+        await Assert.ThrowsAsync<Odradek.Core.Ai.AiUnavailableException>(() => Agent(new FakeSession(), rescue, log).RunAsync(Job, default));
+        Assert.DoesNotContain(log, l => l.StartsWith("Resgate funcionou"));
+    }
+
+    [Fact]
+    public async Task A_covered_click_with_no_known_window_saves_the_page_once()
+    {
+        var session = new FakeSession
+        {
+            Custom = _ => new PageSnapshot("https://jobs.acme.test/1/apply", "Apply", "", [new("f0e7", "button", "Avançar", Covered: true)], []),
+            Html = "<html></html>",
+        };
+        var saved = new List<string>();
+        var agent = new ApplyAgent(session, (_, _, _) => Task.FromResult((new JsonObject
+        {
+            ["page_kind"] = "form", ["notes"] = "",
+            ["actions"] = new JsonArray(new JsonObject { ["op"] = "click", ["id"] = "f0e7", ["fact"] = "", ["option"] = "", ["value"] = "" }),
+        }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [], Prefill, new ApplyFiles(null, null),
+            new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }, saveDiagnostic: (name, _) => saved.Add(name)).ForRun(1);
+
+        await agent.RunAsync(Job, default);
+
+        Assert.Single(saved, name => name.StartsWith("pagina-coberta-", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_outage_after_submitting_never_requeues_the_run()
+    {
+        var session = new FakeSession
+        {
+            Custom = _ => new PageSnapshot("https://jobs.acme.test/1/apply", "Apply", "", [new("f0e7", "button", "Submit application")], []),
+        };
+        var rescue = new ApplyRescue((_, _, _, _) => throw new Odradek.Core.Ai.AiUnavailableException("503"), _ => { }, maxActions: 6, pause: () => TimeSpan.Zero);
+        var agent = new ApplyAgent(session, (_, _, _) => Task.FromResult((new JsonObject
+        {
+            ["page_kind"] = "form", ["notes"] = "",
+            ["actions"] = new JsonArray(new JsonObject { ["op"] = "submit", ["id"] = "f0e7", ["fact"] = "", ["option"] = "", ["value"] = "" }),
+        }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [], Prefill, new ApplyFiles(null, null),
+            new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }, rescue: rescue).ForRun(1);
+
+        var outcome = await agent.RunAsync(Job, default); // sem exceção: a fila não recomeça
+
+        Assert.Contains(session.Log, l => l.StartsWith("submit", StringComparison.Ordinal));
+        Assert.NotEqual(ApplyStates.Pending, outcome.State);
+        Assert.Contains("resgate com a IA: a IA não respondeu", outcome.Detail); // o resgate rodou e caiu
+    }
+
+    private static ApplyAgent Agent(FakeSession session, ApplyRescue rescue, List<string> log) =>
+        new ApplyAgent(session, Idle, new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [new("cfg:city", "Cidade", "Manaus")], Prefill,
+            new ApplyFiles(null, null), new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { }, rescue: rescue).ForRun(1);
+
+    // Vaga 2764 (Sólides): o app enviou o currículo na importação opcional e o arquivo substituiria as formações cadastradas.
+    [Fact]
+    public void Solides_optional_import_and_the_replace_button_are_refused()
+    {
+        var page = new PageSnapshot("https://perfil.vagas.solides.com.br/curriculo", "Currículo", "",
+            [new("f0e1", "file", "Importe o seu currículo Opcional"), new("f0e2", "button", "Importar novo arquivo"), new("f0e3", "button", "Cancelar")], []);
+        var checkedStep = ActionValidator.Validate(new AgentStep("form", [new("upload", "f0e1", "resume", ""), new("click", "f0e2", "", ""), new("click", "f0e3", "", "")], ""), page, [], false);
+
+        Assert.Equal("f0e3", Assert.Single(checkedStep.Ready).Id);
+        Assert.Equal(2, checkedStep.Rejected.Count);
+        Assert.NotEqual("", Check(Reply("act", "click", "f0e2"), page).Rejected);
+    }
+
+    [Fact]
+    public async Task The_affirmative_vacancy_window_is_left_to_the_user()
+    {
+        var session = new FakeSession
+        {
+            Custom = _ => new PageSnapshot("https://perfil.vagas.solides.com.br/curriculo", "Currículo", "", [new("f0e7", "button", "Continuar")], [], Overlay: "Vaga afirmativa"),
+        };
+        var (agent, _) = Build(session, null);
+
+        var outcome = await agent.RunAsync(Job, default);
+
+        Assert.Equal(ApplyStates.Manual, outcome.State);
+        Assert.DoesNotContain(session.Log, l => l.StartsWith("click", StringComparison.Ordinal));
+    }
+
+    // Vaga 2766 (Sólides): "Avançar" mudou de id na segunda etapa e a IA só reescrevia o resumo.
+    [Theory]
+    [InlineData("click")]
+    [InlineData("fill")]
+    public async Task A_step_with_nothing_missing_still_advances(string stale)
+    {
+        var step = 1;
+        var session = new FakeSession();
+        session.Custom = s =>
+        {
+            if (s.Log.Any(l => l.StartsWith("click a1", StringComparison.Ordinal))) step = Math.Max(step, 2);
+            if (s.Log.Any(l => l.StartsWith("click b1", StringComparison.Ordinal))) step = 3;
+            return step switch
+            {
+                1 => new PageSnapshot("https://jobs.acme.test/1/apply", "Etapa 1", "", [new("a1", "button", "Avançar")], []),
+                2 => new PageSnapshot("https://jobs.acme.test/1/apply", "Etapa 2", "", [new("f1", "textarea", "Resumo", Value: "pronto"), new("b1", "button", "Avançar")], []),
+                _ => new PageSnapshot("https://jobs.acme.test/thanks", "Fim", "", [], []),
+            };
+        };
+        var log = new List<string>();
+        var agent = new ApplyAgent(session, (_, _, _) => Task.FromResult((new JsonObject
+        {
+            ["page_kind"] = "form", ["notes"] = "",
+            ["actions"] = new JsonArray(new JsonObject { ["op"] = step == 1 ? "click" : stale, ["id"] = step == 1 || stale == "click" ? "a1" : "f1", ["fact"] = "", ["option"] = "", ["value"] = "" }),
+        }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [], Prefill, new ApplyFiles(null, null),
+            new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { }).ForRun(1);
+
+        await agent.RunAsync(Job, default);
+
+        Assert.Contains(session.Log, l => l.StartsWith("click b1", StringComparison.Ordinal));
+        Assert.DoesNotContain(session.Log, l => l.StartsWith("submit", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Solides_saved_profile_is_not_overwritten()
+    {
+        var session = new FakeSession
+        {
+            Custom = _ => new PageSnapshot("https://perfil.vagas.solides.com.br/curriculo", "Currículo", "", [
+                new("f1", "textarea", "Resumo profissional", Value: ""), new("f2", "text", "Cargo", Value: "Analista")], []),
+        };
+        var log = new List<string>();
+        var agent = new ApplyAgent(session, (_, _, _) => Task.FromResult((new JsonObject
+        {
+            ["page_kind"] = "form", ["notes"] = "",
+            ["actions"] = new JsonArray(
+                new JsonObject { ["op"] = "fill", ["id"] = "f1", ["fact"] = "cover_letter", ["option"] = "", ["value"] = "" },
+                new JsonObject { ["op"] = "fill", ["id"] = "f2", ["fact"] = "cfg:role", ["option"] = "", ["value"] = "" }),
+        }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []),
+            [new("cover_letter", "Carta", "Prezados, segue minha carta."), new("cfg:role", "Cargo", "Desenvolvedor")], Prefill, new ApplyFiles(null, null),
+            new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { }).ForRun(1);
+
+        await agent.RunAsync(Job, default);
+
+        Assert.True(!session.Log.Any(l => l.StartsWith("fill", StringComparison.Ordinal)), string.Join(" / ", session.Log) + " ## " + string.Join(" / ", log));
+        Assert.Contains(log, l => l.Contains("carta de apresentação"));
+    }
+
     [Fact]
     public async Task A_question_seen_by_the_rescue_goes_to_the_user()
     {

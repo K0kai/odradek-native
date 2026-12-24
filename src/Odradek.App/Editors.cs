@@ -4,6 +4,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input.Platform;
 using Avalonia.Layout;
 using Avalonia.Media;
+using System.Text.Json.Nodes;
 using Odradek.Core;
 using Odradek.Core.Actions;
 using Odradek.Core.Ai;
@@ -160,6 +161,7 @@ public sealed class SettingsEditor(Database db, Action<string, bool> notify)
         {
             if (field.Key == "__extension_token_hash__") { card.Children.Add(BuildExtension()); continue; }
             if (field.Kind == FieldKind.Providers) { card.Children.Add(BuildProviders(state, values)); continue; }
+            if (field.Kind == FieldKind.Actors) { card.Children.Add(BuildActors(state, field, values)); continue; }
             var (control, entry) = BuildField(field, values);
             card.Children.Add(control);
             if (field.Kind == FieldKind.Filter) card.Children.Add(BuildFilterAction(state, field, values));
@@ -471,6 +473,123 @@ public sealed class SettingsEditor(Database db, Action<string, bool> notify)
         providersEntry = new Entry(field, Read, _ => { });
         state.Entries.Add(providersEntry);
         return list;
+    }
+
+    /// <summary>Um cartão da lista de actors: o que a tela deixa mudar, sobre o JSON original (que guarda os campos que ela não mostra).</summary>
+    private sealed class ActorRow(JsonObject original, CheckBox enabled, TextBox label, TextBox id, TextBox count, ComboBox mode, TextBox template)
+    {
+        public JsonObject Original { get; } = original;
+        public CheckBox Enabled { get; } = enabled;
+        public TextBox Label { get; } = label;
+        public TextBox Id { get; } = id;
+        public TextBox Count { get; } = count;
+        public ComboBox Mode { get; } = mode;
+        public TextBox Template { get; } = template;
+        public Control? View { get; set; }
+
+        public JsonObject Current() => ApifyActors.WithEdits(Original, Enabled.IsChecked == true, Label.Text ?? "", Id.Text ?? "", Count.Text ?? "", Mode.SelectedIndex == 1, Template.Text ?? "");
+    }
+
+    private static readonly System.Text.Json.JsonSerializerOptions Indented = new() { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>
+    /// Actors do Apify, um cartão por actor: ligar, desligar, remover, mudar a ordem e adicionar (de uma lista pronta ou em branco). Cada cartão tem os
+    /// seus campos; ao salvar, <see cref="ApifyActors.Merge"/> junta todos em uma só lista, que é o que a coleta lê.
+    /// </summary>
+    private Control BuildActors(TabState state, SettingField field, IReadOnlyDictionary<string, string> values)
+    {
+        values.TryGetValue(field.Key, out var stored);
+        var parsed = ApifyActors.ParseStored(stored);
+        var rows = new List<ActorRow>();
+        var list = new StackPanel { Spacing = 8 };
+        Entry? entry = null;
+        void Changed() { if (entry is not null && _refreshers.TryGetValue(entry, out var refresh)) refresh(); }
+        var empty = new TextBlock { Text = "Nenhum actor na lista. Adicione um abaixo: a lista precisa de pelo menos um para salvar.", Classes = { "muted" }, TextWrapping = TextWrapping.Wrap };
+        void ShowEmpty() => empty.IsVisible = rows.Count == 0;
+
+        void AddRow(JsonObject actor)
+        {
+            var enabled = new CheckBox { Content = "Ativo", IsChecked = actor["enabled"] is null || Text.Truthy(actor["enabled"]) };
+            ToolTip.SetTip(enabled, "Desligado, o actor fica guardado aqui e a coleta o pula (não gasta créditos). Ligue de novo quando quiser usá-lo.");
+            var label = new TextBox { Text = Text.PyStr(actor["label"]), MinWidth = 220, Watermark = "Nome nos Logs" };
+            var id = new TextBox { Text = Text.PyStr(actor["id"]), MinWidth = 340, Watermark = "dono~nome-do-actor" };
+            var count = new TextBox { Text = actor["count"] is null ? "" : Text.PyStr(actor["count"]), Width = 90, Watermark = "padrão" };
+            ToolTip.SetTip(count, "Vagas deste actor por coleta (1 a 100). Vazio usa “Vagas por busca (padrão)”.");
+            var custom = Text.PyStr(actor["input_mode"]).ToLowerInvariant() != "linkedin_search";
+            var mode = new ComboBox { ItemsSource = new[] { "Busca do LinkedIn (endereços)", "Personalizado (modelo JSON)" }, SelectedIndex = custom ? 1 : 0, MinWidth = 260 };
+            var templateNode = actor["input_template"] ?? actor["input"];
+            var template = new TextBox
+            {
+                Text = templateNode is JsonObject or JsonArray ? templateNode.ToJsonString(Indented) : Text.PyStr(templateNode),
+                AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap, MinHeight = 90, MaxHeight = 240, FontFamily = new FontFamily("Consolas"), MinWidth = 320,
+            };
+            var row = new ActorRow(actor, enabled, label, id, count, mode, template);
+            rows.Add(row);
+
+            var templateBox = Ui.Labeled("Entrada do actor (modelo JSON)", template,
+                "O que o actor recebe. Troque os campos pelos do actor (na Apify Store, aba Input › JSON). Marcadores: {{keyword}}, {{location}}, {{country_code}}, {{city}}, {{work_modality}}, {{count_number}} (número), {{count}}, {{keywords}}, {{locations}}, {{max_age_days}}.");
+            void Sync() => templateBox.IsVisible = mode.SelectedIndex == 1;
+            mode.SelectionChanged += (_, _) => Sync();
+            Sync();
+            foreach (var control in new Control[] { enabled, label, id, count, mode, template }) Ui.OnEdited(control, Changed);
+
+            var up = new Button { Content = "▲", Classes = { "quiet" } };
+            var down = new Button { Content = "▼", Classes = { "quiet" } };
+            var remove = new Button { Content = "Remover", Classes = { "quiet" } };
+            var tools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
+            tools.Children.Add(up); tools.Children.Add(down); tools.Children.Add(remove);
+            var header = new DockPanel();
+            DockPanel.SetDock(tools, Dock.Right);
+            header.Children.Add(tools);
+            var title = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+            title.Children.Add(enabled); title.Children.Add(label);
+            header.Children.Add(title);
+
+            var details = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+            details.Children.Add(Ui.Labeled("ID do actor", id));
+            details.Children.Add(Ui.Labeled("Vagas", count));
+            var card = new StackPanel { Spacing = 6 };
+            card.Children.Add(header); card.Children.Add(details); card.Children.Add(Ui.Labeled("Modo", mode)); card.Children.Add(templateBox);
+            var view = Ui.Card(card);
+            row.View = view;
+            list.Children.Add(view);
+
+            void Move(int delta)
+            {
+                var from = rows.IndexOf(row);
+                var to = from + delta;
+                if (to < 0 || to >= rows.Count) return;
+                (rows[from], rows[to]) = (rows[to], rows[from]);
+                list.Children.Move(from, to);
+                Changed();
+            }
+            up.Click += (_, _) => Move(-1);
+            down.Click += (_, _) => Move(1);
+            remove.Click += (_, _) => { rows.Remove(row); list.Children.Remove(view); ShowEmpty(); Changed(); };
+            ShowEmpty();
+        }
+
+        var container = new StackPanel { Spacing = 8 };
+        if (parsed is null)
+        {
+            container.Children.Add(new TextBlock { Text = "A lista salva não é um JSON de actors válido; os actors padrão aparecem no lugar. Salvar troca a lista pela mostrada aqui.", Classes = { "muted" }, TextWrapping = TextWrapping.Wrap });
+            parsed = ApifyActors.Defaults();
+        }
+        foreach (var actor in parsed) AddRow(actor);
+        container.Children.Add(empty);
+        container.Children.Add(list);
+
+        var presets = ApifyActors.Presets();
+        var choice = new ComboBox { ItemsSource = presets.Select(p => p.Label).ToList(), SelectedIndex = 0, MinWidth = 260 };
+        var add = new Button { Content = "Adicionar actor" };
+        add.Click += (_, _) => { AddRow(presets[Math.Max(0, choice.SelectedIndex)].Create()); Changed(); };
+        var addBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        addBar.Children.Add(choice); addBar.Children.Add(add);
+        container.Children.Add(Ui.Labeled("Adicionar", addBar));
+
+        entry = new Entry(field, () => ApifyActors.Merge(rows.Select(r => r.Current())), _ => { });
+        state.Entries.Add(entry);
+        return container;
     }
 
     private readonly Dictionary<Entry, Action> _refreshers = [];

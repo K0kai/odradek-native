@@ -71,6 +71,26 @@ public class AssistantTests : IDisposable
         Assert.Contains("Never attach a number, employer, product, incident or result", prompt);
     }
 
+    // O perfil dizia só "Inglês (fluente)" e o assistente respondeu "C1" num campo de nível de inglês (o nível real é C2):
+    // nível de idioma vale como o contexto escreve, sem converter "fluente" em nível do CEFR.
+    [Fact]
+    public void Prompt_forbids_inventing_a_language_level_the_context_does_not_state()
+    {
+        var prompt = Assistant.BuildPrompt("Qual é o seu nível de inglês (CEFR)?", "Idiomas: Inglês (fluente), Português (nativo)");
+        Assert.Contains("never name a CEFR level (A1 to C2) the context does not state", prompt);
+        Assert.Contains("\"fluente\" or \"fluent\" is not C1", prompt);
+    }
+
+    // Duas perguntas seguidas da entrevista foram respondidas com a mesma empresa e a mesma abertura: com histórico, o prompt
+    // manda variar o exemplo; sem histórico não há o que repetir e a regra não entra.
+    [Fact]
+    public void Prompt_tells_the_model_not_to_repeat_earlier_answers_only_when_there_is_history()
+    {
+        var turns = new List<Assistant.Turn> { new("user", "Como você testa?"), new("assistant", "Na Codificar Sistemas eu testava antes do merge.") };
+        Assert.Contains(Assistant.NoRepeatRule, Assistant.BuildPrompt("Cite um defeito importante.", "name: Ana Exemplo", turns));
+        Assert.DoesNotContain(Assistant.NoRepeatRule, Assistant.BuildPrompt("Cite um defeito importante.", "name: Ana Exemplo"));
+    }
+
     // As instruções mudaram em relação ao app Python (descontinuado): o fixture agora é o retrato do prompt do app nativo.
     [Fact]
     public void Prompt_matches_the_recorded_cases()

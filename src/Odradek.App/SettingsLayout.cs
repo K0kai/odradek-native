@@ -3,7 +3,7 @@ using Odradek.Core;
 namespace Odradek.App;
 
 /// <summary>Como um valor é mostrado: texto, ligado/desligado, segredo (só "configurada") ou opção de lista.</summary>
-public enum FieldKind { Text, Toggle, Secret, Select, Filter, Sources, Providers }
+public enum FieldKind { Text, Toggle, Secret, Select, Filter, Sources, Providers, Actors }
 
 public sealed record SettingField(string Key, string Label, FieldKind Kind = FieldKind.Text, string Secret = "", (string Value, string Label)[]? Options = null, string Help = "");
 
@@ -35,6 +35,9 @@ public static class SettingsLayout
             new("Fontes de vagas", "",
                 [new("sources", "Onde buscar", FieldKind.Sources), new("apify_monthly_credit_limit_usd", "Limite mensal do Apify (USD)"),
                  new("keywords", "Palavras-chave"), new("title_blocklist", "Ignorar vagas cujo título contém (sem gastar IA)"), new("adzuna_countries", "Países do Adzuna")]),
+            new("Actors do Apify",
+                "Cada actor é um cartão separado: ligue, desligue, remova ou adicione sem mexer nos outros. Ao salvar, o app junta todos em uma só lista, e é ela que a coleta lê. Desligado, o actor fica guardado e não roda nem gasta créditos.",
+                [new("apify_actors_json", "", FieldKind.Actors)]) { Guide = Guides.Actors },
             new("Alcance", "",
                 [new("linkedin_max_age_days", "Idade máxima das vagas do LinkedIn (dias)"), new("linkedin_preferred_countries", "Países preferidos (até 5)"),
                  new("geo_eligibility_enabled", "Respeitar elegibilidade geográfica", FieldKind.Toggle,
@@ -47,8 +50,8 @@ public static class SettingsLayout
             new("Avançado", "",
                 [new("locations", "Locais extras dos actors personalizados"),
                  new("linkedin_main_share", "Fatia do filtro principal (%)", Help: "Quanto da busca no LinkedIn vai para o filtro principal (50 a 95). O resto vai para o secundário."),
-                 new("apify_job_count", "Vagas por busca (padrão)", Help: "Vale só para os actors do Apify (LinkedIn e Indeed), a única fonte com cota mensal paga. Remotive, RemoteOK, Adzuna, Himalayas, Jobicy, We Work Remotely, Working Nomads, Arbeitnow e Hacker News trazem tudo o que o feed oferece, sem esse limite."), new("apify_actors_json", "Actors do Apify (JSON)"),
-                 new("linkedin_filter_prompt", "Instruções da IA — filtro principal"), new("transferable_prompt", "Instruções da IA — filtro secundário")]) { Guide = Guides.Actors },
+                 new("apify_job_count", "Vagas por busca (padrão)", Help: "Vale só para os actors do Apify (LinkedIn, Indeed, sites do Brasil, Greenhouse, Lever e Ashby), a única fonte com cota mensal paga. Cada actor pode ter a sua própria quantidade, em Actors do Apify. Remotive, RemoteOK, Adzuna, Himalayas, Jobicy, We Work Remotely, Working Nomads, Arbeitnow e Hacker News trazem tudo o que o feed oferece, sem esse limite."),
+                 new("linkedin_filter_prompt", "Instruções da IA — filtro principal"), new("transferable_prompt", "Instruções da IA — filtro secundário")]),
         ]),
         new("Triagem",
         [
@@ -61,6 +64,8 @@ public static class SettingsLayout
                 [new("job_selection_prompt", "Instruções da seleção"), new("queue_max_workers", "Triagens simultâneas"),
                  new("triage_reserve_final_below", "Descarte de reserva é definitivo abaixo da nota",
                      Help: "Um descarte feito por modelo de reserva espera o provedor principal confirmar. Abaixo desta nota (padrão 40) ele já vale: confirmar um 12 só gastaria cota. 0 deixa todos esperando."),
+                 new("triage_final_providers", "Provedores de reserva com descarte definitivo (ids)",
+                     Help: "Ex.: tokenharbor. O descarte feito por um provedor listado vale na hora, sem esperar o principal, em qualquer nota. Ligue só depois de a medição em sombra (abaixo) mostrar que ele concorda com o principal. Vazio: vale a nota acima."),
                  new("ai_shadow_providers", "Medir provedores de reserva em segundo plano (ids)",
                      Help: "Ex.: codex, openrouter. Nas horas ociosas, cada provedor listado avalia vagas que o principal já decidiu, e só a decisão é gravada para comparar (nada muda nas vagas). Serve para ajustar a nota de corte de cada reserva. O resultado aparece em Atividade › Logs a cada 10 vagas. Vazio desliga."),
                  new("ai_shadow_daily_limit", "Vagas medidas por dia, por provedor", Help: "Protege a cota gratuita do provedor medido (padrão 20)."),
@@ -101,8 +106,8 @@ public static class SettingsLayout
                 [new("salary_expectation_brl", "Pretensão CLT (BRL)"), new("salary_expectation_usd", "Pretensão (USD)"),
                  new("candidate_contract_type", "Contratação preferida", FieldKind.Select,
                      Options: [("employee", "CLT / efetivo"), ("contractor", "PJ / contractor"), ("ask", "Perguntar")])]),
-            new("Experiência para a IA", "Fatos que a IA pode usar sobre você na triagem e nas cartas.",
-                [new("candidate_facts_pt", "Fatos profissionais (português)"), new("candidate_facts_en", "Professional facts (English)"),
+            new("Experiência para a IA", "Informações sobre você que a IA usa na triagem, nas cartas, no Assistente e nos formulários, mesmo que não estejam no currículo. Uma por linha, afirmando ou negando: \"Tenho disponibilidade para viagens\", \"Não tenho CNH B\".",
+                [new("candidate_facts_pt", "Fatos sobre você (português)"), new("candidate_facts_en", "Facts about you (English)"),
                  new("portfolio_profile_url", "URL do portfólio")]),
             new("Diversidade (opcional)", "",
                 [new("candidate_gender", "Gênero", FieldKind.Select, Options: [NotInformed, ("female", "Mulher"), ("male", "Homem"), ("other", "Outro / não binário")]),
@@ -221,6 +226,7 @@ public static class SettingsLayout
             case FieldKind.Filter:
                 return raw.Trim().Length == 0 ? "não gerado" : FilterSummary(raw);
             case FieldKind.Providers:
+            case FieldKind.Actors:
                 return "";
             default:
                 if (raw.Length == 0) return "—";
