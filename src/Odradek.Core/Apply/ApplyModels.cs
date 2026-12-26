@@ -63,7 +63,8 @@ public sealed record ActionOutcome(bool Ok, string Detail = "", IReadOnlyList<st
 public sealed record ApplyBrowserOptions(string ProfileDir, bool Headless, string? ExecutablePath = null, bool Visible = false);
 
 /// <summary>Arquivos que a página pode pedir.</summary>
-public sealed record ApplyFiles(string? ResumePath, string? CoverLetterPath);
+/// <param name="Tailored">O currículo é o desta vaga: só o arquivo com o mesmo nome serve, nunca outro do mesmo idioma.</param>
+public sealed record ApplyFiles(string? ResumePath, string? CoverLetterPath, bool Tailored = false);
 
 /// <summary>Uma parte clicável de um captcha, com o número desenhado na imagem.</summary>
 public sealed record ChallengeMark(string Id, string Kind, string Label);
@@ -95,15 +96,19 @@ public interface IApplySession : IAsyncDisposable
     Task<PageSnapshot> SnapshotAsync(CancellationToken ct);
     /// <summary>Roda o motor de preenchimento da extensão (<c>__odradekFill</c>) em todos os quadros; devolve quantos campos ele preencheu.</summary>
     Task<int> PrefillAsync(JsonObject message, CancellationToken ct);
+    /// <summary>O campo lido continua na página (mesmo que remontado pelo site)?</summary>
+    Task<bool> PresentAsync(string id, CancellationToken ct) => Task.FromResult(true);
     Task<ActionOutcome> ExecuteAsync(ApplyAction action, ApplyFiles files, CancellationToken ct);
     /// <summary>As opções de uma lista fechada (abre, lê e fecha); vazio quando ela só mostra opções depois de digitar.</summary>
     Task<IReadOnlyList<string>> OptionsAsync(string id, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>([]);
     Task<byte[]> ScreenshotAsync(CancellationToken ct);
     /// <summary>
-    /// Põe a janela da automação na tela (true) ou de volta fora dela (false), para o usuário resolver um captcha nela. Devolve false
+    /// Põe a janela da automação na tela (true) ou a minimiza na barra de tarefas (false), para o usuário resolver um captcha nela. Devolve false
     /// quando não há janela para mostrar (navegador sem janela).
     /// </summary>
     Task<bool> ShowWindowAsync(bool visible, CancellationToken ct) => Task.FromResult(false);
+    /// <summary>As opções de uma lista de múltipla escolha (todas, mesmo com busca); vazio quando o campo não é uma.</summary>
+    Task<IReadOnlyList<string>> MultiOptionsAsync(string id, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>([]);
     /// <summary>O HTML da página e dos quadros, para diagnóstico de uma leitura errada; vazio quando a sessão não sabe dar.</summary>
     Task<string> PageHtmlAsync(CancellationToken ct) => Task.FromResult("");
     /// <summary>A parte visível da página (o que as coordenadas do resgate enxergam), não a página inteira.</summary>

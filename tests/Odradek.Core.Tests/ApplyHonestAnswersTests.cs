@@ -74,6 +74,9 @@ public class ApplyHonestAnswersTests
     [InlineData("Cargo pretendido", "text", true)]
     [InlineData("Resumo das qualificações", "textarea", true)]
     [InlineData("Desired position", "text", true)]
+    [InlineData("Nível de experiência", "combobox", true)]
+    [InlineData("Categoria profissional", "combobox", true)]
+    [InlineData("País", "combobox", false)]
     [InlineData("Nome completo", "text", false)]
     [InlineData("Qual sua pretensão salarial?", "text", false)]
     public void Optional_target_role_and_summary_fields_are_worth_filling(string label, string kind, bool expected) =>
@@ -230,6 +233,46 @@ public class ApplyHonestAnswersTests
     public void Only_the_field_itself_counts_as_desired_position(string label, bool expected) =>
         Assert.Equal(expected, SensitiveFields.IsDesiredPosition(label));
 
+    // Vaga 2957 (LinkedIn/HST): "No" em React e Docker, que o currículo cita.
+    [Theory]
+    [InlineData("Possui conhecimento sólido em Docker e Orchestrador?*", "No", false)]
+    [InlineData("Possui conhecimento sólido em Docker e Orchestrador?*", "Yes", true)]
+    [InlineData("Você tem ensino superior completo? *", "No", true)]
+    public async Task The_assistant_never_declares_no_to_a_skill_on_its_own(string label, string reply, bool filled)
+    {
+        var answers = new ApplyAnswers((_, _) => Task.FromResult((reply, "gemini/x")), []);
+        var element = new PageElement("f0e1", "select", label, Required: true, Options: ["Select an option", "Yes", "No"]);
+        var (answered, open) = await answers.ResolveAsync([element], "Vaga: X", CancellationToken.None);
+        Assert.Equal(filled ? 1 : 0, answered.Count);
+        Assert.Equal(filled ? 0 : 1, open.Count);
+    }
+
+    [Fact]
+    public async Task A_multiple_choice_list_is_asked_with_its_options_and_takes_several()
+    {
+        var element = new PageElement("f0e26", CheckboxGroups.Multi, "Em quais áreas? *", Required: true, Options: ["Back-end.", "Front-end.", "Cloud."]);
+        var answers = new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/x")), []);
+        var (_, open) = await answers.ResolveAsync([element], "Vaga: X", CancellationToken.None);
+        Assert.True(Assert.Single(open).Multiple);
+        var action = ApplyAnswers.ToAction(element, "Back-end.; Front-end.");
+        Assert.Equal(("choose", "f0e26", "Back-end.; Front-end."), (action!.Op, action.Id, action.Value));
+    }
+
+    // Vaga 2959 (Indeed): a pretensão vinha "contratação: não informada" com PJ/CLT logo abaixo, já em CLT.
+    [Fact]
+    public async Task The_contract_choice_beside_the_salary_is_asked_together_with_it()
+    {
+        var answers = new ApplyAnswers((_, _) => Task.FromResult(("CLT", "gemini/x")), [])
+        { Job = new ApplyJob(2959, 1, "Product Builder", "Way2", "https://br.indeed.com/viewjob?jk=1", "x") };
+        var salary = new PageElement("f0e23", "text", "Pretensão salarial *", Required: true);
+        var contract = new PageElement("f0e28", "radio", "A qual tipo de contrato essa remuneração se refere? *", Required: true, Value: "CLT", Options: ["PJ", "CLT"]);
+        var (answered, open) = await answers.ResolveAsync([salary, contract], "Vaga: X", CancellationToken.None);
+        Assert.Empty(answered);
+        Assert.Contains("PJ ou CLT", open[0].Question);
+        Assert.Equal(["PJ", "CLT"], open[1].Options);
+        Assert.Contains("#2959", open[1].Question);
+    }
+
     [Fact]
     public async Task A_desired_position_without_an_answer_takes_the_title_of_the_job()
     {
@@ -245,5 +288,17 @@ public class ApplyHonestAnswersTests
     {
         var prompt = ApplyAnswers.BuildQuestion(new PageElement("f0e1", "textarea", "Resumo das qualificações"), "Resumo das qualificações", "Vaga: X");
         Assert.Contains("Do not reply FALTA/MISSING", prompt);
+    }
+
+    [Fact]
+    public void Questions_seen_on_real_forms_are_classified()
+    {
+        static PageElement Field(string label) => new("f0e1", "textarea", label);
+        Assert.True(SensitiveFields.IsPersonalTies("Você possui algum familiar, amigo(a) ou pessoa com vínculo que trabalhe na empresa?"));
+        Assert.True(SensitiveFields.IsPersonalTies("Você possui parentesco que trabalhe atualmente na Zig?"));
+        Assert.False(SensitiveFields.IsPersonalTies("Are you familiar with Python? Please, describe."));
+        Assert.True(SensitiveFields.IsYears(Field("Quanto tempo de experiência como Analista de Dados?")));
+        Assert.True(SensitiveFields.IsYears(Field("Há quanto tempo você trabalha profissionalmente com C# e .NET?")));
+        Assert.True(ActionValidator.IsWorkAuthorization("Will you now or in the future require the support of Dotmatics to maintain that authorization?"));
     }
 }

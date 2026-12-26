@@ -140,8 +140,8 @@ Experience coverage (CRITICAL — follow every time):
         say($"Avaliando com {provider}/{model}, trilha {track}, idioma da vaga {language}");
         var outcome = await JobAssessment.AssessAsync(job, cfg, profile, resumeNorm, callJson, language, EffectivePrompt(cfg), track, say, ct);
         // O currículo é escolhido pelo idioma da vaga (não pelo LLM); cai para o outro se ausente.
-        var other = language == "pt" ? "en" : "pt";
-        var resumeLanguage = analyzed.Contains(language) ? language : other;
+        var wanted = Collector.LanguageDetector.IsOther(job.Title + "\n" + job.Description) ? "en" : language;
+        var resumeLanguage = analyzed.Contains(wanted) ? wanted : wanted == "pt" ? "en" : "pt";
         if (lastModel != model) say($"Modelo de fallback respondeu: {lastModel} (configurado: {model})");
         var (finalProvider, finalModel) = AiClient.SplitModelLabel(provider, lastModel); // "tokenharbor/x" → provedor tokenharbor, modelo x
         return new TriageDecision(outcome, finalProvider, finalModel, resumeLanguage, JobAssessment.ScoringVersion);
@@ -200,7 +200,8 @@ Job description:
             summaries = ResumeData.Summaries(connection);
         }
         if (job is null) throw new TriageValidationException("Vaga não encontrada.");
-        var language = !string.IsNullOrEmpty(resumeLanguage) ? resumeLanguage : job.Language ?? "";
+        var language = !string.IsNullOrEmpty(resumeLanguage) ? resumeLanguage
+            : Collector.LanguageDetector.IsOther(job.Title + "\n" + job.Description) ? "en" : job.Language ?? "";
         if (language is not ("pt" or "en")) throw new TriageValidationException("Idioma da vaga incerto. Corrija o idioma antes de gerar a carta.");
         cfg["resume_summary_pt"] = summaries.GetValueOrDefault("pt", "");
         cfg["resume_summary_en"] = summaries.GetValueOrDefault("en", "");

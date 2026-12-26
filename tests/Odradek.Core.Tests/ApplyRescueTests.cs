@@ -18,6 +18,60 @@ public class ApplyRescueTests
         ["status"] = status, ["notes"] = "n", ["op"] = op, ["id"] = id, ["fact"] = fact, ["x"] = x, ["y"] = y, ["text"] = text,
     };
 
+    [Fact]
+    public void A_skill_level_is_only_answered_by_the_user()
+    {
+        var level = new PageElement("r", "radio", "Asana", Required: true, Options: ["Nenhum", "Básico", "Intermediário", "Avançado"]);
+        Assert.True(SensitiveFields.NeedsOwnAnswer(level));
+        Assert.False(SensitiveFields.NeedsOwnAnswer(level with { Options = ["Nenhum", "Iniciante", "Fluente"] }));
+    }
+
+    [Fact]
+    public void The_saved_solides_resume_is_read_only()
+    {
+        const string url = "https://perfil.vagas.solides.com.br/curriculo?vacancyId=1";
+        var summary = new PageElement("s", "textarea", "Resumo profissional");
+        var language = new PageElement("l", "radio", "Inglês", Options: ["Nenhum", "Básico", "Fluente"]);
+        var level = new PageElement("n", "radio", "Asana", Required: true, Options: ["Nenhum", "Básico", "Intermediário", "Avançado"]);
+        var salary = new PageElement("p", "text", "Pretensão Salarial *", Required: true);
+        var remove = new PageElement("r", "button", "Remover todas as habilidades");
+        var next = new PageElement("a", "button", "Avançar");
+        var save = new PageElement("v", "button", "Salvar currículo");
+        Assert.NotNull(SolidesResume.Refusal("fill", summary));
+        Assert.NotNull(SolidesResume.Refusal("choose", language));
+        Assert.NotNull(SolidesResume.Refusal("click", remove));
+        Assert.Null(SolidesResume.Refusal("choose", level));
+        Assert.Null(SolidesResume.Refusal("fill", salary));
+        Assert.Null(SolidesResume.Refusal("click", next));
+
+        var page = new PageSnapshot(url, "Currículo", "", [summary, level, save, next], []);
+        var step = SolidesResume.Step(page)!;
+        Assert.Equal(("click", "a"), (step.Actions[0].Op, step.Actions[0].Id));
+        Assert.Null(SolidesResume.Step(page with { Overlay = "Vaga afirmativa" }));
+        var last = page with { Elements = [save, new("f", "button", "Salvar e Finalizar")] };
+        Assert.Equal(("submit", "f"), (SolidesResume.Step(last)!.Actions[0].Op, SolidesResume.Step(last)!.Actions[0].Id));
+        Assert.Empty(SolidesResume.Missing(page));
+        Assert.Single(SolidesResume.Missing(page with { Elements = [summary with { Error = "Este campo é obrigatório" }, level, salary] }));
+
+        Assert.NotEmpty(Check(Reply("act", "click_point", x: 1, y: 1), page).Rejected);
+        Assert.NotEmpty(Check(Reply("act", "type", "s", fact: Facts[0].Id), page).Rejected);
+        Assert.Empty(Check(Reply("act", "click", "a"), page).Rejected);
+    }
+
+    [Fact]
+    public void A_section_button_is_not_a_question()
+    {
+        // Vaga 3007 (Sólides): "Habilidades para a vaga" é o botão que abre a seção, não uma pergunta.
+        var header = El("b", "button", "Habilidades para a vaga");
+        var level = new PageElement("r", "radio", "Asana", Required: true, Options: ["Nenhum", "Básico"]);
+        var handoff = Check(Reply("ask_user", id: "b"), Page(header, level));
+        Assert.Equal("handoff", handoff.Status);
+        Assert.Null(handoff.Question);
+        var refused = Check(Reply("ask_user", id: "b"), Page(header));
+        Assert.Null(refused.Question);
+        Assert.NotEmpty(refused.Rejected);
+    }
+
     private static RescueStep Check(JsonObject reply, PageSnapshot page, params string[] answered) =>
         ApplyRescue.Validate(reply, page, Facts, ApplyRescue.Allowed(Facts, answered), element => element.Label);
 
@@ -410,7 +464,30 @@ public class ApplyRescueTests
         await agent.RunAsync(Job, default);
 
         Assert.True(!session.Log.Any(l => l.StartsWith("fill", StringComparison.Ordinal)), string.Join(" / ", session.Log) + " ## " + string.Join(" / ", log));
-        Assert.Contains(log, l => l.Contains("carta de apresentação"));
+        Assert.Contains(log, l => l.Contains("currículo salvo no site"));
+    }
+
+    [Theory]
+    [InlineData(false, "click a")]
+    [InlineData(true, "")]
+    public async Task The_solides_resume_step_needs_no_ai_and_writes_nothing(bool refused, string clicked)
+    {
+        var session = new FakeSession
+        {
+            Custom = _ => new PageSnapshot("https://perfil.vagas.solides.com.br/curriculo", "Currículo", "", [
+                new("s", "textarea", "Resumo profissional", Required: true, Error: refused ? "Este campo é obrigatório" : ""), new("a", "button", "Avançar")], []),
+        };
+        var asked = 0;
+        var agent = new ApplyAgent(session, (_, _, _) => { asked++; throw new InvalidOperationException("sem IA nesta etapa"); },
+            new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []), [], Prefill, new ApplyFiles(null, null),
+            new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).ForRun(1);
+
+        var outcome = await agent.RunAsync(Job, default);
+
+        Assert.Equal(0, asked);
+        Assert.DoesNotContain(session.Log, l => l.StartsWith("fill") || l.StartsWith("prefill"));
+        if (refused) { Assert.Equal(ApplyStates.Manual, outcome.State); Assert.Contains("Resumo profissional", outcome.Detail); }
+        else Assert.Contains(session.Log, l => l.StartsWith(clicked));
     }
 
     [Fact]

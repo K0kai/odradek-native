@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Odradek.Core.Candidate;
 
 namespace Odradek.Core.Collector;
@@ -11,7 +12,7 @@ public sealed record ScopeItem(string Location, string FWt, string Label);
 public sealed record PlannedRun(JsonObject Actor, JsonObject? Filter, List<string>? Urls);
 
 /// <summary>Buscas do LinkedIn e planejamento das execuções do Apify (porte de <c>app.py:1043-1788</c>).</summary>
-public static class LinkedInSearch
+public static partial class LinkedInSearch
 {
     public static readonly HashSet<int> ExperienceCodes = [1, 2, 3, 4, 5, 6];
     public const int MaxAgeDefault = 7;
@@ -115,8 +116,58 @@ public static class LinkedInSearch
 
     // ------------------------------------------------------------ URLs de busca
 
+    [GeneratedRegex(@"\b(de|desenvolvedor|desenvolvedora|analista|engenheiro|engenheira|programador|programadora|suporte|processos|dados|sistemas)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex PortugueseKeyword();
+
+    /// <summary>Fora do Brasil e de Portugal, o cargo em português não acha nada e gasta a cota: saem, se sobrar algum em outra língua.</summary>
+    public static List<string> KeywordsFor(string location, IReadOnlyList<string> keywords)
+    {
+        if (!Geo.IsNonPortuguesePlace(location)) return [.. keywords];
+        var foreign = keywords.Where(k => !PortugueseKeyword().IsMatch(k)).ToList();
+        return foreign.Count > 0 ? foreign : [.. keywords];
+    }
+
+    /// <summary>
+    /// Países, em inglês, dos locais preferidos fora do país do candidato, para os actors que buscam um país por vez (Indeed). Uma região
+    /// vira alguns países dela. Vazio sem país preferido no exterior.
+    /// </summary>
+    public static List<string> AbroadCountries(IReadOnlyDictionary<string, string> cfg)
+    {
+        var home = Geo.CountryCode(JobAssessment.InferCandidateCountry(cfg));
+        return PreferredPlaces(cfg).SelectMany(p => Geo.SearchCountries(p.Name)).Where(name => Geo.CountryCode(name) != home).Distinct().ToList();
+    }
+
+    /// <summary>Actor que recebe o país da busca em <c>{{country_code}}</c>: é o que dá para apontar para outro país.</summary>
+    public static bool UsesCountryCode(JsonObject actor) =>
+        actor["input_template"] is JsonObject or JsonArray && actor["input_template"]!.ToJsonString().Contains("{{country_code}}", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Com locais no exterior, cada execução pede o total do actor (LinkedIn) ou um arredondamento para cima dele (custom), e as primeiras
+    /// comeriam a cota inteira: o resto dos países, o seu e o filtro Secundário ficariam sem busca. Aqui o total do actor é repartido entre
+    /// os filtros e, dentro de cada filtro e janela de publicação, entre as execuções na proporção das buscas de cada uma (no mínimo 1 vaga). No
+    /// LinkedIn o limite da execução é do total dela: sem <c>limitPerSource</c> (<c>limit_per_source</c> aqui) a primeira URL do lote levaria tudo.
+    /// </summary>
+    public static List<PlannedRun> SpreadRunsOverPlaces(IReadOnlyList<PlannedRun> planned, IReadOnlyList<JsonObject> actors, IReadOnlyList<JsonObject> activeFilters, int mainShare)
+    {
+        string Window(PlannedRun run) => run.Urls is { Count: > 0 } urls && urls[0].Split("f_TPR=") is { Length: > 1 } parts ? parts[1].Split('&')[0] : "";
+        (string, JsonObject?, string) Group(PlannedRun run) => (ActorKey(run.Actor), run.Filter, Window(run));
+        int Weight(PlannedRun run) => run.Urls?.Count ?? 1;
+        var sizes = planned.GroupBy(Group).ToDictionary(g => g.Key, g => g.Sum(Weight));
+        return planned.Select(run =>
+        {
+            var key = ActorKey(run.Actor);
+            if (run.Filter is null || actors.FirstOrDefault(a => ActorKey(a) == key) is not { } baseActor) return run;
+            var index = activeFilters.ToList().FindIndex(f => ReferenceEquals(f, run.Filter));
+            if (index < 0) return run;
+            var budget = SplitApifyCount(ApifyClient.RunLimit(baseActor), activeFilters.Count, mainShare)[index];
+            var count = Math.Max(1, budget * Weight(run) / sizes[Group(run)]);
+            return run with { Actor = run.Urls is null ? Spread(run.Actor, ("count", count))
+                : Spread(run.Actor, ("count", count), ("limit_per_source", Math.Max(1, count / Weight(run)))) };
+        }).ToList();
+    }
+
     /// <summary>Todas as combinações palavra-chave × escopo, da janela mais recente (24 h) até <paramref name="maxAgeDays"/>, sem repetir.</summary>
-    public static List<string> BuildSearchUrls(JsonObject filter, IReadOnlyList<ScopeItem> scope, int maxAgeDays = MaxAgeDefault)
+    public static List<string> BuildSearchUrls(JsonObject filter, IReadOnlyList<ScopeItem> scope, int maxAgeDays = MaxAgeDefault, bool englishAbroad = false)
     {
         var keywords = (filter["keywords"] as JsonArray ?? []).Select(S).Where(k => k.Trim().Length > 0).Take(FilterMaxKeywords).ToList();
         if (keywords.Count == 0 || scope.Count == 0) return [];
@@ -125,7 +176,7 @@ public static class LinkedInSearch
         var ordered = new List<string>();
         foreach (var days in RecencyPhases(maxAgeDays)) // mais recente primeiro
             foreach (var item in scope) // dentro da janela, o escopo na ordem dada
-                foreach (var keyword in keywords)
+                foreach (var keyword in englishAbroad ? KeywordsFor(item.Location, keywords) : keywords)
                 {
                     var geoId = Geo.LinkedInGeoId(item.Location);
                     var geo = geoId.Length > 0 ? $"&geoId={geoId}" : "";
@@ -220,7 +271,8 @@ public static class LinkedInSearch
     }
 
     /// <summary>Uma execução por (cargo do filtro × local). Primeiro o 1º cargo de cada filtro em todos os locais, depois as variantes, até o teto.</summary>
-    public static List<PlannedRun> PlanCustomActorRuns(JsonObject actor, IReadOnlyList<JsonObject> active, IReadOnlyList<string> fallbackKeywords, IReadOnlyList<string> locations)
+    public static List<PlannedRun> PlanCustomActorRuns(JsonObject actor, IReadOnlyList<JsonObject> active, IReadOnlyList<string> fallbackKeywords, IReadOnlyList<string> locations,
+        int maxRuns = CustomActorMaxRuns, bool englishAbroad = false)
     {
         var pairs = new List<(JsonObject? Item, string Keyword, string Location)>();
         if (active.Count > 0)
@@ -230,8 +282,9 @@ public static class LinkedInSearch
                 foreach (var location in locations)
                     foreach (var item in active)
                     {
-                        var keywords = item["keywords"] as JsonArray ?? [];
-                        if (index < keywords.Count) pairs.Add((item, S(keywords[index]), location));
+                        var keywords = (item["keywords"] as JsonArray ?? []).Select(S).ToList();
+                        if (englishAbroad) keywords = KeywordsFor(location, keywords);
+                        if (index < keywords.Count) pairs.Add((item, keywords[index], location));
                     }
         }
         else pairs = fallbackKeywords.Take(3).SelectMany(keyword => locations.Select(location => ((JsonObject?)null, keyword, location))).ToList();
@@ -241,7 +294,7 @@ public static class LinkedInSearch
         {
             if (!seen.Add((keyword.ToLowerInvariant(), location.ToLowerInvariant()))) continue;
             runs.Add((item, keyword, location));
-            if (runs.Count >= CustomActorMaxRuns) break;
+            if (runs.Count >= maxRuns) break;
         }
         var count = Text.Truthy(actor["count"]) ? (int)JobAssessment.Number(actor["count"]) : 25;
         var perRun = runs.Count <= 1 ? count : Math.Max(5, (count * 2 + runs.Count - 1) / runs.Count); // ~2x o count do actor no total
@@ -307,7 +360,8 @@ public static class LinkedInSearch
 
     /// <summary>Divide a quantidade entre Principal e Secundário e prioriza os lotes do dia; os actors são intercalados.</summary>
     public static List<PlannedRun> PlanApifyRuns(IReadOnlyList<JsonObject> actors, JsonObject? main, JsonObject? secondary, IReadOnlyList<ScopeItem> scope,
-        int mainShare = 70, int maxAgeDays = MaxAgeDefault, IReadOnlyList<string>? customLocations = null, IReadOnlyList<string>? fallbackKeywords = null)
+        int mainShare = 70, int maxAgeDays = MaxAgeDefault, IReadOnlyList<string>? customLocations = null, IReadOnlyList<string>? fallbackKeywords = null,
+        IReadOnlyList<string>? abroad = null, bool englishAbroad = false)
     {
         var groups = new List<List<PlannedRun>>();
         var active = new[] { main, secondary }.Where(item => item is not null && (item["enabled"] is null || Text.Truthy(item["enabled"]))).Select(item => item!).ToList();
@@ -317,8 +371,16 @@ public static class LinkedInSearch
             if (S(actor["input_mode"]) != "linkedin_search")
             {
                 if (customLocations is { Count: > 0 } && CustomActorUsesSearchPlaceholders(actor))
-                    groups.Add(PlanCustomActorRuns(actor, active, fallbackKeywords ?? [],
-                        UsesCityAndModality(actor) ? CityAndModalityLocations(customLocations) : CustomActorUsesLocation(actor) ? customLocations : ["remote"]));
+                {
+                    var places = UsesCityAndModality(actor) ? CityAndModalityLocations(customLocations) : CustomActorUsesLocation(actor) ? customLocations : ["remote"];
+                    var maxRuns = CustomActorMaxRuns;
+                    if (abroad is { Count: > 0 } && UsesCountryCode(actor))
+                    {
+                        places = places.Concat(abroad).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                        maxRuns = Math.Max(maxRuns, places.Count * Math.Max(1, active.Count));
+                    }
+                    groups.Add(PlanCustomActorRuns(actor, active, fallbackKeywords ?? [], places, maxRuns, englishAbroad));
+                }
                 else groups.Add([new PlannedRun(actor, null, null)]);
                 continue;
             }
@@ -326,7 +388,7 @@ public static class LinkedInSearch
             var planned = new List<PlannedRun>();
             var actorCount = Text.Truthy(actor["count"]) ? (int)JobAssessment.Number(actor["count"]) : 25;
             var counts = SplitApifyCount(actorCount, active.Count, mainShare);
-            var searches = active.Select((item, i) => (Item: item, Urls: BuildSearchUrls(item, scope, maxAgeDays), Count: counts[i])).ToList();
+            var searches = active.Select((item, i) => (Item: item, Urls: BuildSearchUrls(item, scope, maxAgeDays, englishAbroad), Count: counts[i])).ToList();
             foreach (var days in RecencyPhases(maxAgeDays)) // janelas mais recentes sempre primeiro
             {
                 var tpr = Tpr(days);

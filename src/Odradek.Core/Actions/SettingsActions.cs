@@ -27,7 +27,7 @@ public sealed partial class SettingsActions(Database db)
         ["smtp"] = ["smtp_host", "smtp_port", "smtp_user", "smtp_from", "smtp_use_tls"],
         // Candidatura automática pelo navegador (Configurações › Triagem).
         ["apply"] = ["auto_apply_browser", "apply_confirm_submit", "apply_browser_headless", "apply_accept_consent", "apply_captcha_ai", "apply_rescue_ai", "apply_recipes",
-            "apply_daily_cap", "apply_daily_cap_linkedin", "apply_daily_cap_indeed", "apply_min_gap_minutes", "apply_browser_path"],
+            "apply_daily_cap", "apply_daily_cap_linkedin", "apply_daily_cap_indeed", "apply_min_gap_minutes", "apply_browser_path", "apply_blocklist"],
     };
 
     /// <summary>Chaves que vão para o cofre (nome do campo → nome do segredo; "api_key" depende do provedor).</summary>

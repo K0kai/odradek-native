@@ -316,7 +316,9 @@ public static class ApifyActors
         {
             var filter = linkedinFilter ?? mainFilter?.Invoke() ?? throw new ActionException("Gere o filtro Principal no painel antes de coletar no LinkedIn.");
             var urls = linkedinUrls ?? LinkedInSearch.BuildSearchUrls(filter, LinkedInSearch.SearchScope(cfg), LinkedInSearch.MaxAgeDays(cfg));
-            return new JsonObject { ["urls"] = new JsonArray(urls.Select(u => (JsonNode?)JsonValue.Create(u)).ToArray()), ["count"] = count, ["scrapeCompany"] = false };
+            var input = new JsonObject { ["urls"] = new JsonArray(urls.Select(u => (JsonNode?)JsonValue.Create(u)).ToArray()), ["count"] = count, ["scrapeCompany"] = false };
+            if (PyInt(actor["limit_per_source"]) is { } perSource and > 0) input["limitPerSource"] = perSource;
+            return input;
         }
         var template = actor["input_template"];
         if (template is not (JsonObject or JsonArray))

@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -7,9 +8,9 @@ using Odradek.Core.Apply;
 namespace Odradek.Apply;
 
 /// <summary>
-/// Abre o Edge/Chrome instalado (nada é baixado) com um perfil só das candidaturas, numa janela fora da tela: some como um navegador sem
-/// interface, mas os sites o tratam como um navegador comum. Ela nunca vem para a tela: o que precisa de você (captcha, travamento)
-/// continua no seu navegador padrão, com a extensão e os seus logins.
+/// Abre o Edge/Chrome instalado (nada é baixado) com um perfil só das candidaturas, numa janela minimizada: não atrapalha como um navegador sem
+/// interface, mas os sites o tratam como um navegador comum. Um clique no ícone da barra de tarefas mostra a página; ela só vem sozinha para
+/// a tela num captcha.
 /// </summary>
 public sealed class PlaywrightApplyBrowser : IApplyBrowserFactory
 {
@@ -26,9 +27,9 @@ public sealed class PlaywrightApplyBrowser : IApplyBrowserFactory
                 IgnoreDefaultArgs = ["--enable-automation"],
                 Args = options.Headless && !options.Visible
                     ? ["--disable-blink-features=AutomationControlled", "--window-size=1366,900"]
-                    : ["--disable-blink-features=AutomationControlled",
-                       options.Visible ? "--window-position=80,40" : $"--window-position={PlaywrightApplySession.OffScreen},{PlaywrightApplySession.OffScreen}",
-                       "--window-size=1366,900", "--no-first-run", "--no-default-browser-check"],
+                    : ["--disable-blink-features=AutomationControlled", "--window-position=80,40", "--window-size=1366,900", "--no-first-run", "--no-default-browser-check",
+                       // Minimizada, a página segue desenhando e com os temporizadores no ritmo normal.
+                       "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling"],
                 AcceptDownloads = false,
                 Timeout = 60_000,
             };
@@ -36,7 +37,11 @@ public sealed class PlaywrightApplyBrowser : IApplyBrowserFactory
             else launch.Channel = "msedge"; // sempre presente no Windows 11
             var context = await playwright.Chromium.LaunchPersistentContextAsync(options.ProfileDir, launch);
             var page = context.Pages.Count > 0 ? context.Pages[0] : await context.NewPageAsync();
-            return new PlaywrightApplySession(playwright, context, page, options.Headless);
+            var session = new PlaywrightApplySession(playwright, context, page, options.Headless);
+            // A janela fica minimizada na barra de tarefas: um clique no ícone mostra a página a qualquer momento.
+            if (options.Visible) session.Shown = true;
+            else await session.ShowWindowAsync(false, ct);
+            return session;
         }
         catch
         {
@@ -48,7 +53,6 @@ public sealed class PlaywrightApplyBrowser : IApplyBrowserFactory
 
 internal sealed class PlaywrightApplySession : IApplySession
 {
-    public const int OffScreen = -32000;
     private const int MinFrameWidth = 200, MinFrameHeight = 100, MinChallengeSize = 30;
 
     private static readonly string SnapshotScript = Resource("snapshot.js");
@@ -74,6 +78,7 @@ internal sealed class PlaywrightApplySession : IApplySession
         _context.Page += (_, opened) =>
         {
             _page = opened;
+            _ = KeepMinimizedAsync(opened);
             opened.Close += (_, closed) =>
             {
                 if (ReferenceEquals(_page, closed) && _context.Pages.LastOrDefault(p => !p.IsClosed) is { } previous) _page = previous;
@@ -84,12 +89,45 @@ internal sealed class PlaywrightApplySession : IApplySession
 
     private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    /// <summary>A janela está na tela de propósito (login feito por você, captcha): abas novas não a escondem.</summary>
+    internal bool Shown { get; set; }
+
+    /// <summary>
+    /// Uma aba ou janela nova ("Candidatar-se no site da empresa") traz o navegador para a frente, por cima do que você está fazendo: volta
+    /// a minimizar. Mais de uma vez, porque a restauração às vezes chega depois do aviso de aba nova.
+    /// </summary>
+    private async Task KeepMinimizedAsync(IPage opened)
+    {
+        foreach (var wait in (int[])[0, 300, 1200])
+        {
+            await Task.Delay(wait);
+            if (_headless || Shown || opened.IsClosed) return;
+            try { await SetWindowAsync(opened, false); }
+            catch (PlaywrightException) { /* a aba fechou no meio */ }
+        }
+    }
+
+    private async Task SetWindowAsync(IPage page, bool visible)
+    {
+        var cdp = await _context.NewCDPSessionAsync(page);
+        var window = await cdp.SendAsync("Browser.getWindowForTarget");
+        var id = window?.GetProperty("windowId").GetInt32() ?? 0;
+        Task Bounds(Dictionary<string, object> bounds) => cdp.SendAsync("Browser.setWindowBounds", new Dictionary<string, object> { ["windowId"] = id, ["bounds"] = bounds });
+        // O estado vai numa chamada e a posição noutra: o navegador recusa mover uma janela minimizada.
+        await Bounds(new() { ["windowState"] = visible ? "normal" : "minimized" });
+        if (visible) await Bounds(new() { ["left"] = 80, ["top"] = 40, ["width"] = 1366, ["height"] = 900 });
+        await cdp.DetachAsync();
+    }
+
     private static readonly string ChallengeScript = Resource("challenge.js");
 
     // O que o próprio site lê para saber que o captcha passou: o token preenchido (reCAPTCHA, hCaptcha, Turnstile) ou a caixa do reCAPTCHA marcada.
     private const string SolvedScript = """
         () => {
-          const filled = (selector) => [...document.querySelectorAll(selector)].some((el) => String(el.value || "").length > 20);
+          // O reCAPTCHA invisível (o selo) preenche o próprio token sozinho: não diz nada sobre a caixa "Não sou um robô" da página.
+          const silent = (el) => el.name === "g-recaptcha-response"
+            && (!!el.closest(".grecaptcha-badge") || !!el.parentElement?.querySelector('iframe[src*="size=invisible"]'));
+          const filled = (selector) => [...document.querySelectorAll(selector)].some((el) => !silent(el) && String(el.value || "").length > 20);
           return filled('textarea[name="g-recaptcha-response"]') || filled('textarea[name="h-captcha-response"]')
             || filled('input[name="cf-turnstile-response"]') || filled('[name$="-captcha-response"]')
             || document.querySelector('#recaptcha-anchor[aria-checked="true"]') !== null;
@@ -201,8 +239,12 @@ internal sealed class PlaywrightApplySession : IApplySession
     {
         // A janela pode ser fechada pelo X (fecha o contexto) ou ficar só sem abas.
         var until = DateTime.UtcNow + max;
+        // Fechada a janela não há mais o que ler: o login feito nela é guardado enquanto ela está aberta.
         while (DateTime.UtcNow < until && !_closed.Task.IsCompleted && _context.Pages.Any(p => !p.IsClosed))
+        {
+            await KeepSessionsAsync();
             await Task.WhenAny(_closed.Task, Task.Delay(1000, ct));
+        }
         ct.ThrowIfCancellationRequested();
     }
 
@@ -256,6 +298,7 @@ internal sealed class PlaywrightApplySession : IApplySession
         ct.ThrowIfCancellationRequested();
         if (_page.IsClosed) _page = _context.Pages.LastOrDefault(p => !p.IsClosed) ?? await _context.NewPageAsync();
         _frames.Clear();
+        _read.Clear();
         var elements = new List<PageElement>();
         var text = "";
         var title = "";
@@ -273,6 +316,8 @@ internal sealed class PlaywrightApplySession : IApplySession
             catch (PlaywrightException) { continue; }
             if (data is null) continue;
             _frames[index] = frame;
+            _read[index] = (frame.Url, new JsonArray((data["elements"] as JsonArray ?? []).OfType<JsonObject>()
+                .Select(e => (JsonNode?)new JsonObject { ["id"] = Str(e["id"]), ["kind"] = Str(e["kind"]), ["label"] = Str(e["label"]) }).ToArray()).ToJsonString());
             if (frame == _page.MainFrame) { title = Str(data["title"]); text = Str(data["text"]); overlay = Str(data["overlay"]); }
             else if (Str(data["text"]) is { Length: > 0 } inner) text += $"\n[embedded form {new Uri(frame.Url).Host}]\n{Odradek.Core.Text.Take(inner, 2500)}";
             hasPassword |= data["hasPassword"] is JsonValue p && p.GetValue<bool>();
@@ -311,6 +356,38 @@ internal sealed class PlaywrightApplySession : IApplySession
         return total;
     }
 
+    /// <summary>Os campos da última leitura de cada quadro, para <see cref="RebindAsync"/>.</summary>
+    private readonly Dictionary<int, (string Url, string Fields)> _read = [];
+
+    /// <summary>
+    /// O site pode remontar o formulário entre a leitura e a ação: o id some junto com o elemento antigo, a lista saía sem opções e o
+    /// preenchimento esperava até estourar o tempo (Indeed, vaga 2959). Na mesma página, os ids voltam para os elementos novos.
+    /// </summary>
+    private async Task RebindAsync(string id)
+    {
+        if (Locate(id) is not { } target) return;
+        var index = _frames.First(kv => kv.Value == target.Frame).Key;
+        if (!_read.TryGetValue(index, out var read) || Origin(target.Frame.Url) != Origin(read.Url)) return;
+        try
+        {
+            if (await target.Locator.CountAsync() > 0) return;
+            await target.Frame.EvaluateAsync(SnapshotScript); // a página pode ter recarregado
+            await target.Frame.EvaluateAsync("([f, known]) => window.__odr.rebind(f, JSON.parse(known))", new object[] { index, read.Fields });
+        }
+        catch (PlaywrightException) { /* o quadro saiu da página: a ação falha e a próxima leitura vale */ }
+    }
+
+    private static string Origin(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.GetLeftPart(UriPartial.Authority) : url;
+
+    public async Task<bool> PresentAsync(string id, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        await RebindAsync(id);
+        if (Locate(id) is not { } target) return true; // sem quadro conhecido não há o que conferir
+        try { return await target.Locator.CountAsync() > 0; }
+        catch (PlaywrightException) { return false; }
+    }
+
     private (IFrame Frame, ILocator Locator)? Locate(string id)
     {
         var match = System.Text.RegularExpressions.Regex.Match(id, @"^f(\d+)e\d+$");
@@ -322,7 +399,11 @@ internal sealed class PlaywrightApplySession : IApplySession
     {
         ct.ThrowIfCancellationRequested();
         if (action.Op == "wait") { await Task.Delay(2000, ct); return new ActionOutcome(true); }
+        await RebindAsync(action.Id);
         if (Locate(action.Id) is not { } target) return new ActionOutcome(false, "elemento não encontrado");
+        // Sem isto o preenchimento esperava o elemento sumido até estourar o tempo.
+        if (action.Op is "fill" or "choose" or "check" or "uncheck" or "upload" && !await PresentAsync(action.Id, ct))
+            return new ActionOutcome(false, "o campo sumiu da página (o site remontou o formulário)");
         var (frame, locator) = target;
         try
         {
@@ -414,7 +495,73 @@ internal sealed class PlaywrightApplySession : IApplySession
             }
             return;
         }
+        if (await ReadMultiAsync(frame, locator, action.Id, ct) is { Count: > 0 } several)
+        {
+            await ChooseSeveralAsync(frame, locator, action, several, ct);
+            return;
+        }
         await ChooseFromListAsync(frame, locator, action, tag.StartsWith("input|", StringComparison.Ordinal), ct);
+    }
+
+    /// <summary>Os itens de uma lista de múltipla escolha; abre a lista se o site só a desenha aberta.</summary>
+    private async Task<List<(string Id, string Label, bool Checked)>> ReadMultiAsync(IFrame frame, ILocator locator, string id, CancellationToken ct)
+    {
+        var items = await MultiItemsAsync(frame, id);
+        if (items.Count > 0 || await locator.GetAttributeAsync("aria-haspopup", new LocatorGetAttributeOptions { Timeout = 4000 }) != "dialog") return items;
+        // A lista já está no HTML e não é de múltipla escolha (vaga 2760): não se abre nada.
+        if ((await OwnedOptionsAsync(frame, id)).Count > 0) return items;
+        await OpenListAsync(locator);
+        await Task.Delay(500, ct);
+        items = await MultiItemsAsync(frame, id);
+        await CloseListAsync(frame, locator, id);
+        return items;
+    }
+
+    private async Task<List<(string Id, string Label, bool Checked)>> MultiItemsAsync(IFrame frame, string id)
+    {
+        var frameIndex = _frames.First(kv => kv.Value == frame).Key;
+        var json = await frame.EvaluateAsync<string>("([f, id]) => JSON.stringify(window.__odr.multiOptions(f, id))", new object[] { frameIndex, id });
+        return (JsonNode.Parse(json) as JsonArray ?? []).OfType<JsonObject>().Select(o => (Str(o["id"]), Str(o["label"]), o["checked"]?.GetValue<bool>() == true)).ToList();
+    }
+
+    /// <summary>Marca as opções pedidas (e desmarca as outras); só vale se a lista passar a mostrar exatamente elas.</summary>
+    private async Task ChooseSeveralAsync(IFrame frame, ILocator locator, ApplyAction action, List<(string Id, string Label, bool Checked)> items, CancellationToken ct)
+    {
+        var labels = items.Select(o => o.Label).ToList();
+        var wanted = CheckboxGroups.Picked(labels, action.Value);
+        if (wanted.Count == 0) throw NotListed(action.Value, labels, true, await PageHtmlAsync(ct));
+        await locator.PressAsync("Enter", new LocatorPressOptions { Timeout = 4000 });
+        await Task.Delay(500, ct);
+        if (!await frame.EvaluateAsync<bool>("(id) => window.__odr.isOpen(id)", action.Id)) await OpenListAsync(locator);
+        foreach (var item in await MultiItemsAsync(frame, action.Id))
+        {
+            var want = wanted.Contains(item.Label);
+            if (want == item.Checked) continue;
+            var option = frame.Locator($"[data-odr-id=\"{item.Id}\"]").First;
+            await option.EvaluateAsync("(el) => el.click()", null, new LocatorEvaluateOptions { Timeout = 4000 });
+            await Task.Delay(250, ct);
+            // Lista que ignora o clique por script: o teclado marca o item com o foco.
+            if (await option.GetAttributeAsync("aria-checked") == "true" != want)
+            {
+                await option.PressAsync("Space", new LocatorPressOptions { Timeout = 4000 });
+                await Task.Delay(250, ct);
+            }
+        }
+        var after = await MultiItemsAsync(frame, action.Id);
+        await CloseListAsync(frame, locator, action.Id);
+        // Lista que sumiu não prova nada: só vale lida de novo, com exatamente as pedidas marcadas.
+        if (after.Count == 0 || after.Any(o => wanted.Contains(o.Label) != o.Checked))
+            throw new PlaywrightException($"a lista não marcou: {string.Join(CheckboxGroups.Separator, wanted)}");
+        await locator.EvaluateAsync("(el, label) => { el.dataset.odrChosen = label; }", string.Join(CheckboxGroups.Separator, wanted), new LocatorEvaluateOptions { Timeout = 2000 });
+    }
+
+    public async Task<IReadOnlyList<string>> MultiOptionsAsync(string id, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        await RebindAsync(id);
+        if (Locate(id) is not { } target) return [];
+        try { return (await ReadMultiAsync(target.Item1, target.Item2, id, ct)).Select(o => o.Label).Distinct().ToList(); }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException) { return []; }
     }
 
     /// <summary>
@@ -423,6 +570,11 @@ internal sealed class PlaywrightApplySession : IApplySession
     /// </summary>
     private async Task ChooseFromListAsync(IFrame frame, ILocator locator, ApplyAction action, bool typeable, CancellationToken ct)
     {
+        if (await locator.GetAttributeAsync("data-uxi-widget-type", new LocatorGetAttributeOptions { Timeout = 4000 }) == "selectinput")
+        {
+            await ChoosePromptAsync(frame, locator, action, ct);
+            return;
+        }
         await OpenListAsync(locator);
         var offered = false;
         // Campo que não aceita texto, mas cuja lista abre com uma busca própria: digita nela.
@@ -462,6 +614,52 @@ internal sealed class PlaywrightApplySession : IApplySession
         await CloseListAsync(frame, locator, action.Id);
         // Lista com busca desenha só o começo (10 cidades de 5 570): a partir desse tamanho o que se leu não é a lista inteira.
         throw NotListed(action.Value, all.Select(o => o.Label).Distinct().ToList(), search is null || all.Count < 10, html);
+    }
+
+    /// <summary>
+    /// Campo de busca com etiquetas (Workday): a busca só roda com Enter, a lista pode ter categorias, e só vale o que virou etiqueta.
+    /// </summary>
+    private async Task ChoosePromptAsync(IFrame frame, ILocator locator, ApplyAction action, CancellationToken ct)
+    {
+        async Task<bool> Picked()
+        {
+            await Task.Delay(600, ct);
+            var chosen = await frame.EvaluateAsync<string>("(id) => window.__odr.chosen(id)", action.Id);
+            return chosen.Length > 0 && ActionValidator.Aliases(action.Value).Any(wanted => ActionValidator.PickOption([chosen], wanted) is not null);
+        }
+
+        await OpenListAsync(locator);
+        List<(string Id, string Label)> shown = [];
+        foreach (var wanted in ActionValidator.Aliases(action.Value))
+        {
+            await locator.FillAsync(wanted, new LocatorFillOptions { Timeout = 6000 });
+            await locator.PressAsync("Enter", new LocatorPressOptions { Timeout = 4000 });
+            if (await Picked()) return; // resultado único: o site marca sozinho
+            shown = await OpenOptionsAsync(frame, action.Id);
+            // Um clique numa categoria não marca nada, só troca a lista: a opção é procurada de novo nela.
+            for (var level = 0; level < 2 && await ClickOptionAsync(frame, locator, shown, wanted); level++)
+            {
+                if (await Picked()) return;
+                shown = await OpenOptionsAsync(frame, action.Id);
+            }
+        }
+        await locator.FillAsync("", new LocatorFillOptions { Timeout = 6000 });
+        await locator.PressAsync("Enter", new LocatorPressOptions { Timeout = 4000 });
+        await Task.Delay(700, ct);
+        shown = await OpenOptionsAsync(frame, action.Id);
+        // Rede social fica dentro de uma categoria: só as que dizem ser de rede social são abertas (clicar numa opção qualquer a marcaria).
+        if (action.Value.Equals("LinkedIn", StringComparison.OrdinalIgnoreCase)
+            && shown.FirstOrDefault(o => Regex.IsMatch(o.Label, @"rede|social|m[íi]dia|media", RegexOptions.IgnoreCase)) is { Id.Length: > 0 } category)
+        {
+            await frame.Locator($"[data-odr-id=\"{category.Id}\"]").First.ClickAsync(new LocatorClickOptions { Timeout = 6000 });
+            await Task.Delay(700, ct);
+            var inside = await OpenOptionsAsync(frame, action.Id);
+            if (await ClickOptionAsync(frame, locator, inside, action.Value) && await Picked()) return;
+            shown = [.. shown, .. inside];
+        }
+        var html = await PageHtmlAsync(ct);
+        await CloseListAsync(frame, locator, action.Id);
+        throw NotListed(action.Value, shown.Select(o => o.Label).Distinct().ToList(), false, html);
     }
 
     /// <summary>
@@ -539,6 +737,7 @@ internal sealed class PlaywrightApplySession : IApplySession
     public async Task<IReadOnlyList<string>> OptionsAsync(string id, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        await RebindAsync(id);
         if (Locate(id) is not { } target) return [];
         var (frame, locator) = target;
         try
@@ -568,18 +767,8 @@ internal sealed class PlaywrightApplySession : IApplySession
         ct.ThrowIfCancellationRequested();
         try
         {
-            // A janela nasce fora da tela (-32000): o CDP a traz para perto do canto e a devolve depois.
-            var cdp = await _context.NewCDPSessionAsync(_page);
-            var window = await cdp.SendAsync("Browser.getWindowForTarget");
-            var id = window?.GetProperty("windowId").GetInt32() ?? 0;
-            await cdp.SendAsync("Browser.setWindowBounds", new Dictionary<string, object>
-            {
-                ["windowId"] = id,
-                ["bounds"] = visible
-                    ? new Dictionary<string, object> { ["left"] = 80, ["top"] = 40, ["width"] = 1366, ["height"] = 900, ["windowState"] = "normal" }
-                    : new Dictionary<string, object> { ["left"] = OffScreen, ["top"] = OffScreen },
-            });
-            await cdp.DetachAsync();
+            Shown = visible;
+            await SetWindowAsync(_page, visible);
             if (visible) await _page.BringToFrontAsync();
             return true;
         }
@@ -736,8 +925,27 @@ internal sealed class PlaywrightApplySession : IApplySession
         if (converted.Count > 0) await _context.AddCookiesAsync(converted);
     }
 
+    /// <summary>
+    /// O login do Workday vive em cookie de sessão, que o navegador apaga ao fechar: a conta era pedida de novo a cada candidatura. Ele ganha
+    /// validade de 12 horas e passa a ficar no perfil da automação (o site ainda pode encerrar a sessão antes).
+    /// </summary>
+    private async Task KeepSessionsAsync()
+    {
+        try
+        {
+            var until = (float)DateTimeOffset.UtcNow.AddHours(12).ToUnixTimeSeconds();
+            var keep = (await _context.CookiesAsync())
+                .Where(c => c.Expires <= 0 && c.Domain.EndsWith(".myworkdayjobs.com", StringComparison.OrdinalIgnoreCase) && !PageDetectors.ClientBound(c.Name))
+                .Select(c => new Cookie { Name = c.Name, Value = c.Value, Domain = c.Domain, Path = c.Path, Expires = until, HttpOnly = c.HttpOnly, Secure = c.Secure, SameSite = c.SameSite })
+                .ToList();
+            if (keep.Count > 0) await _context.AddCookiesAsync(keep);
+        }
+        catch (PlaywrightException) { /* o navegador já fechou */ }
+    }
+
     public async ValueTask DisposeAsync()
     {
+        await KeepSessionsAsync();
         try { await _context.CloseAsync(); } catch (Exception) { }
         _playwright.Dispose();
     }

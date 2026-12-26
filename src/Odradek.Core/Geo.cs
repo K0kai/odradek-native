@@ -7,12 +7,6 @@ public static partial class Geo
 {
     public const int PreferredCountriesMax = 5;
 
-    private static readonly string[][] CountrySynonyms =
-    [
-        ["brazil", "brasil"], ["united states", "usa", "eua", "estados unidos"], ["united kingdom", "uk", "reino unido"],
-        ["spain", "espanha", "espana"], ["germany", "alemanha"], ["canada"], ["portugal"],
-    ];
-
     [GeneratedRegex(@"[,;\n]+")] private static partial Regex Separators();
     [GeneratedRegex(@"^(.*?)\s*\(([^()]*)\)\s*$", RegexOptions.Singleline)] private static partial Regex Place();
     [GeneratedRegex(@"(\d+)\s*(minute|minutos?|hour|horas?|day|dias?|week|semanas?|month|meses?)")] private static partial Regex RelativeLong();
@@ -88,10 +82,48 @@ public static partial class Geo
     internal static HashSet<string> CountryNames(string name)
     {
         var key = Text.NormalizeText(name);
-        foreach (var group in CountrySynonyms)
-            if (group.Contains(key)) return [.. group];
+        foreach (var (_, names) in CountryCodes)
+        {
+            var group = names.Select(Text.NormalizeText).ToHashSet();
+            if (group.Contains(key)) return group;
+        }
+        foreach (var region in Regions)
+            if (region.Names.Contains(key)) return [.. region.Names];
         return key.Length > 0 ? [key] : [];
     }
+
+    /// <summary>Região (não é país): o nome em inglês primeiro, o geoId do LinkedIn, os países dela e os que os actors por país buscam no lugar dela.</summary>
+    private sealed record Region(string[] Names, string GeoId, string[] Members, string[] Searched);
+
+    private static readonly Region[] Regions =
+    [
+        new(["europe", "europa"], "100506914",
+            ["AT", "BE", "CH", "CZ", "DE", "DK", "ES", "FI", "FR", "GB", "IE", "IT", "LU", "NL", "NO", "PL", "PT", "SE"], ["GB", "DE", "NL", "IE"]),
+        new(["european union", "uniao europeia"], "91000000",
+            ["AT", "BE", "CZ", "DE", "DK", "ES", "FI", "FR", "IE", "IT", "LU", "NL", "PL", "PT", "SE"], ["DE", "NL", "IE", "FR"]),
+    ];
+
+    private static Region? FindRegion(string? name)
+    {
+        var key = Text.NormalizeText(name);
+        return Regions.FirstOrDefault(r => r.Names.Contains(key));
+    }
+
+    /// <summary>
+    /// País ou região de língua não portuguesa: a busca lá usa só os cargos em inglês. Cidade, "remote" e "Worldwide" não contam, porque
+    /// não dizem o país.
+    /// </summary>
+    public static bool IsNonPortuguesePlace(string? location) => FindRegion(location) is not null || CountryCode(location) is not ("" or "BR" or "PT");
+
+    /// <summary>Os países, em inglês, que um actor de um país só deve buscar para este local: o próprio país, os da região, ou nenhum.</summary>
+    public static IReadOnlyList<string> SearchCountries(string? location)
+    {
+        if (FindRegion(location) is { } region) return region.Searched.Select(EnglishName).ToList();
+        var code = CountryCode(location);
+        return code.Length > 0 ? [EnglishName(code)] : [];
+    }
+
+    private static string EnglishName(string code) => CountryCodes.First(c => c.Code == code).Names[0];
 
     private static readonly (string Code, string[] Names)[] CountryCodes =
     [
@@ -100,6 +132,9 @@ public static partial class Geo
         ("DE", ["germany", "alemanha"]), ("CA", ["canada"]), ("AR", ["argentina"]), ("MX", ["mexico", "méxico"]), ("FR", ["france", "franca", "frança"]),
         ("NL", ["netherlands", "holanda", "paises baixos"]), ("IE", ["ireland", "irlanda"]), ("IT", ["italy", "italia", "itália"]),
         ("CL", ["chile"]), ("CO", ["colombia", "colômbia"]), ("AU", ["australia", "austrália"]), ("IN", ["india", "índia"]),
+        ("NZ", ["new zealand", "nova zelandia"]), ("CH", ["switzerland", "suica"]), ("AT", ["austria"]), ("BE", ["belgium", "belgica"]),
+        ("SE", ["sweden", "suecia"]), ("DK", ["denmark", "dinamarca"]), ("NO", ["norway", "noruega"]), ("FI", ["finland", "finlandia"]),
+        ("PL", ["poland", "polonia"]), ("CZ", ["czechia", "czech republic", "tchequia", "republica tcheca"]), ("LU", ["luxembourg", "luxemburgo"]),
     ];
 
     /// <summary>Código ISO de 2 letras do país (nome em português ou inglês); <c>""</c> se não for um país conhecido ("remote", uma cidade).</summary>
@@ -120,23 +155,31 @@ public static partial class Geo
     {
         ["BR"] = "106057199", ["PT"] = "100364837", ["US"] = "103644278", ["GB"] = "101165590", ["CA"] = "101174742",
         ["DE"] = "101282230", ["ES"] = "105646813", ["NL"] = "102890719", ["IE"] = "104738515",
+        ["FR"] = "105015875", ["IT"] = "103350119", ["CH"] = "106693272", ["AT"] = "103883259", ["BE"] = "100565514", ["SE"] = "105117694",
+        ["DK"] = "104514075", ["NO"] = "103819153", ["FI"] = "100456013", ["PL"] = "105072130", ["CZ"] = "104508036", ["LU"] = "104042105",
+        ["AU"] = "101452733", ["NZ"] = "105490917",
     };
 
     /// <summary>
-    /// geoId do LinkedIn para um local de busca: o país (nome em português ou inglês) ou "Worldwide". Vazio para cidades e países sem id
+    /// geoId do LinkedIn para um local de busca: o país ou a região (nome em português ou inglês) ou "Worldwide". Vazio para cidades e países sem id
     /// conhecido: nesses casos a busca continua só com o texto do local. Com o geoId o LinkedIn filtra pelo local de verdade, em vez de
     /// adivinhar o que o texto livre quer dizer.
     /// </summary>
     public static string LinkedInGeoId(string? location)
     {
         if (Text.NormalizeText(location) == "worldwide") return LinkedInWorldwideGeoId;
+        if (FindRegion(location) is { } region) return region.GeoId;
         return LinkedInGeoIds.GetValueOrDefault(CountryCode(location), "");
     }
 
     public static bool LocationInCountries(string? location, IReadOnlyList<string> countries)
     {
         var haystack = $" {Text.NormalizeText(location)} ";
-        return countries.Any(country => CountryNames(country).Any(alias => haystack.Contains($" {alias} ", StringComparison.Ordinal)));
+        // Uma região vale pelo próprio nome ou pelo de qualquer país dela ("Europa" casa com "Berlin, Germany").
+        IEnumerable<string> Aliases(string country) => FindRegion(country) is { } region
+            ? CountryNames(country).Concat(region.Members.SelectMany(code => CountryNames(EnglishName(code))))
+            : CountryNames(country);
+        return countries.Any(country => Aliases(country).Any(alias => haystack.Contains($" {alias} ", StringComparison.Ordinal)));
     }
 
     /// <summary>Idade em dias da postagem (ISO ou texto relativo do LinkedIn); <c>null</c> se não der para inferir.</summary>

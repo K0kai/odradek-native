@@ -147,6 +147,15 @@ Candidate facts (id | label | value):
             case "ask_user":
             {
                 var target = page.Find(id);
+                // Título de seção, botão ou link não é pergunta (Sólides, "Habilidades para a vaga": virava um campo aberto). Havendo campos
+                // pendentes na tela, o fluxo normal os lê com as opções.
+                if (target is { Kind: "button" or "link" })
+                    return page.Elements.Any(e => e.Kind is "text" or "textarea" or "select" or "combobox" or "radio" && !e.Disabled && !e.Checked
+                        && e.Value.Length == 0 && (e.Required || e.Error.Length > 0))
+                        ? new RescueStep("handoff", notes, [])
+                        : Reject($"ask_user: \"{Text.Take(target.Label, 40)}\" não é um campo; use o id do campo sem resposta");
+                if (target is not null && SolidesResume.OnResume(page.Url) && !SolidesResume.JobField(target))
+                    return Reject($"ask_user: \"{Text.Take(target.Label, 40)}\" é do currículo salvo, que a candidatura não altera");
                 return target is null ? Reject($"ask_user: elemento {id} não existe")
                     : new RescueStep("ask_user", notes, [], Question: new OpenQuestion(target.Id, questionText(target), target.OptionList, true));
             }
@@ -157,6 +166,13 @@ Candidate facts (id | label | value):
         PageElement? element = id.Length > 0 ? page.Find(id) : null;
         if (id.Length > 0 && element is null) return Reject($"elemento {id} não existe na página");
         if (element is { Disabled: true }) return Reject($"\"{Text.Take(element.Label, 40)}\" está desabilitado");
+        if (element is not null && ActionValidator.SocialLink(element)) return Reject($"\"{element.Label}\" é o link da rede social da empresa");
+        // Currículo salvo da Sólides: o resgate só clica em botão identificado, fecha e rola. Nada de digitar, escolher ou clicar por coordenada.
+        if (SolidesResume.OnResume(page.Url) && (op is "type" or "pick_option" or "click_point" || op == "click" && element is null
+            || op == "press" && !text.Equals("Escape", StringComparison.OrdinalIgnoreCase)))
+            return Reject("no currículo salvo o resgate só clica em botão pelo id");
+        if (SolidesResume.OnResume(page.Url) && element is not null && SolidesResume.Refusal(op, element) is { } saved)
+            return Reject($"\"{Text.Take(element.Label, 40)}\" {saved}");
 
         switch (op)
         {
@@ -188,7 +204,7 @@ Candidate facts (id | label | value):
                 if (element is not null)
                 {
                     if (element.Type == "password") return Reject("não digito em campo de senha");
-                    if (SensitiveFields.NeedsOwnAnswer(element)) return Reject($"\"{Text.Take(element.Label, 40)}\" é uma resposta sua (salário ou anos): use ask_user");
+                    if (SensitiveFields.NeedsOwnAnswer(element)) return Reject($"\"{Text.Take(element.Label, 40)}\" é uma resposta sua (salário, anos ou nível): use ask_user");
                     if (element.Kind is "text" or "textarea" && source.Length > 0)
                         return new RescueStep("act", notes, [new(new ApplyAction("fill", element.Id, value, source, "rescue"))]);
                     // Controle personalizado (lista com busca): clica nele para o foco e digita.
@@ -269,7 +285,11 @@ Candidate facts (id | label | value):
             {
                 case "give_up":
                     return new RescueResult(false, $"a IA desistiu: {step.Notes}", []);
+                case "handoff":
+                    return new RescueResult(true, "há campos sem resposta na tela: voltando ao preenchimento normal", []);
                 case "ask_user":
+                    // A página já andou nesta rodada: o fluxo normal lê todas as perguntas da etapa nova, com as opções.
+                    if (done.Count > 0 && page.Fingerprint() != start) return new RescueResult(true, Summary(), []);
                     return new RescueResult(false, $"precisa da sua resposta: {step.Notes}", [step.Question!]);
                 case "done":
                     var finished = (await session.SnapshotAsync(ct)).Fingerprint();

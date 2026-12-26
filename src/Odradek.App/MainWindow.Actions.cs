@@ -81,7 +81,7 @@ public partial class MainWindow
         SavedButton.IsVisible = job.Status != "saved";
         IgnoredButton.IsVisible = job.Status != "ignored";
         WorthButton.IsVisible = job.Status != "worth";
-        AutoApplyButton.IsVisible = job.Status == "worth";
+        AutoApplyButton.IsVisible = TailoredApplyButton.IsVisible = job.Status == "worth";
         LetterTxtButton.IsVisible = LetterPdfButton.IsVisible = job.HasCoverLetter;
         LetterGenerateButton.IsVisible = !job.HasCoverLetter;
         var nl = Environment.NewLine;
@@ -291,6 +291,7 @@ public partial class MainWindow
         foreach (var item in MoreMenu.Children.OfType<Button>()) item.Click += (_, _) => MoreButton.Flyout?.Hide(); // o menu fecha ao escolher
         OpenJobButton.Click += (_, _) => Format.OpenInBrowser(_detailJob?.Url);
         AutoApplyButton.Click += (_, _) => { if (_detailJob is { } job) QueueAutoApply(job.Id); };
+        TailoredApplyButton.Click += (_, _) => { if (_detailJob is { } job) QueueAutoApply(job.Id, tailoredResume: true); };
         NotesSaveButton.Click += (_, _) => { if (_detailJob is { } job) { var text = NotesBox.Text ?? ""; _ = RunAsync(() => new JobActions(_database).SetNotes(job.Id, text)); } };
         LetterGenerateButton.Click += async (_, _) => await GenerateLetterAsync();
         LetterTxtButton.Click += async (_, _) => await SaveLetterAsync("txt");

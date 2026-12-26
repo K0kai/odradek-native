@@ -75,7 +75,14 @@ public sealed class OdradekEngines : IDisposable
         var sources = new JobSources(db, apify, secret, Quotas.RefreshApifyQuietlyAsync);
         Collector = new JobCollector(db, sources.Providers(), ct => Portfolio.SyncNowAsync(false, ct));
         Backup = new BackupService(db, backupUrl ?? (() => { var env = (Environment.GetEnvironmentVariable(BackupService.StandbyEnv) ?? "").Trim(); if (env.Length > 0) return env; if ((Environment.GetEnvironmentVariable("ODRADEK_DATA_DIR") ?? "").Trim().Length > 0) return ""; /* banco de teste: nunca grava no backup real do cofre */ return secret(BackupService.UrlSecret).Trim(); }));
-        Apply = new ApplyRunner(db, Ai, secret, applyBrowsers, ensureLetter: async (jobId, ct) => await Triage.CreateCoverLetterAsync(jobId, ct: ct));
+        Apply = new ApplyRunner(db, Ai, secret, applyBrowsers, ensureLetter: async (jobId, ct) => await Triage.CreateCoverLetterAsync(jobId, ct: ct),
+            tailorResume: async (jobId, ct) =>
+            {
+                // Um gravado com linhas no outro idioma (gerado antes da tradução) não vai: é refeito.
+                var resume = Triage.LoadTailoredResume(jobId) is { } saved && !Triage.TailoredResumeOutdated(jobId, saved.Body)
+                    ? saved : await Triage.CreateTailoredResumeAsync(jobId, ct: ct);
+                return (resume.Body, resume.Notes);
+            });
         Scheduler = new DailyScheduler(db, ct => Portfolio.SyncNowAsync(false, ct), () => Queue.PurgeTerminalOlderThan(DailyScheduler.RetentionDays));
     }
 

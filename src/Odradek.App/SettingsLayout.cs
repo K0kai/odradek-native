@@ -39,7 +39,8 @@ public static class SettingsLayout
                 "Cada actor é um cartão separado: ligue, desligue, remova ou adicione sem mexer nos outros. Ao salvar, o app junta todos em uma só lista, e é ela que a coleta lê. Desligado, o actor fica guardado e não roda nem gasta créditos.",
                 [new("apify_actors_json", "", FieldKind.Actors)]) { Guide = Guides.Actors },
             new("Alcance", "",
-                [new("linkedin_max_age_days", "Idade máxima das vagas do LinkedIn (dias)"), new("linkedin_preferred_countries", "Países preferidos (até 5)"),
+                [new("linkedin_max_age_days", "Idade máxima das vagas do LinkedIn (dias)"), new("linkedin_preferred_countries", "Países ou regiões preferidos (até 5)",
+                     Help: "Buscados primeiro, na ordem escrita. Aceita país ou região (Europa, União Europeia), com a sua cidade entre parênteses. Ex.: Brasil (Belo Horizonte), Estados Unidos, Canadá, Europa."),
                  new("geo_eligibility_enabled", "Respeitar elegibilidade geográfica", FieldKind.Toggle,
                      Help: "Barra vagas que não servem de onde você mora: restrição explícita a candidatos, presencial ou híbrido no exterior, ou presencial/híbrido fora da sua cidade."),
                  new("geo_accept_visa_sponsorship", "Aceitar vagas no exterior com patrocínio de visto", FieldKind.Toggle,
@@ -73,7 +74,7 @@ public static class SettingsLayout
             new("Candidatura automática",
                 "Cada vaga que vai para “Para revisar” é aberta num navegador em segundo plano e preenchida só com os seus dados e respostas. O andamento fica em Candidaturas.",
                 [new("auto_apply_browser", "Candidatar-se automaticamente às vagas aprovadas", FieldKind.Toggle,
-                     Help: "Usa o Edge (ou o navegador escolhido abaixo) com um perfil só do Odradek, fora da tela. Logins vêm do seu navegador pela extensão; captcha ou travamento voltam para você, no seu navegador padrão."),
+                     Help: "Usa o Edge (ou o navegador escolhido abaixo) com um perfil só do Odradek, minimizado na barra de tarefas (clique no ícone para ver a página). Logins vêm do seu navegador pela extensão; captcha ou travamento voltam para você, no seu navegador padrão."),
                  new("apply_confirm_submit", "Pedir minha aprovação antes de enviar", FieldKind.Toggle,
                      Help: "Ligado: a candidatura para no botão de envio e mostra o que foi preenchido e uma captura da página. Desligue quando confiar no resultado."),
                  new("apply_accept_consent", "Marcar consentimentos padrão de privacidade", FieldKind.Toggle,
@@ -84,12 +85,14 @@ public static class SettingsLayout
                      Help: "Quando a página para de avançar, a IA olha a captura da tela e tenta destravar com uma ação por vez (clicar, rolar, apertar uma tecla, escolher na lista aberta), no máximo 12 ações e 2 resgates por candidatura. Ela só digita ou escolhe valores do seu perfil ou respostas que você já deu; o que não souber vira pergunta para você, e o envio continua passando pela sua aprovação. Gasta mais chamadas de IA, mas só nas candidaturas que travariam."),
                  new("apply_recipes", "Aprender com as candidaturas (receitas)", FieldKind.Toggle,
                      Help: "Anota, por site e por campo, o que funcionou nas candidaturas que chegaram à aprovação ou ao envio (nunca o valor digitado nem o envio). Uma receita só conta depois de 2 vagas diferentes. O resto só é comparado com o que a IA decide, no log de cada candidatura (\"Receitas (sombra)\"). A única coisa executada por receita é o clique de navegação numa página de vaga (\"Candidatar-se\"), sem chamar a IA; se a página não mudar, a IA decide o passo e a receita perde confiança (3 falhas a desligam)."),
+                 new("apply_blocklist", "Empresas e domínios bloqueados (golpe)",
+                     Help: "Um por linha: o nome exato da empresa ou o domínio (ex.: exemplo.com). A candidatura para antes de preencher."),
                  new("apply_daily_cap", "Limite diário de candidaturas"),
                  new("apply_daily_cap_linkedin", "Limite diário no LinkedIn", Help: "O LinkedIn e o Indeed restringem contas que se candidatam rápido demais; mantenha baixo."),
                  new("apply_daily_cap_indeed", "Limite diário no Indeed"),
                  new("apply_min_gap_minutes", "Intervalo mínimo entre candidaturas (min)"),
                  new("apply_browser_headless", "Sem janela (headless)", FieldKind.Toggle,
-                     Help: "Alguns sites bloqueiam navegadores sem janela. Desligado, a janela fica fora da tela e nunca aparece."),
+                     Help: "Alguns sites bloqueiam navegadores sem janela. Desligado, a janela fica minimizada na barra de tarefas: clique no ícone para ver a página quando quiser."),
                  new("apply_browser_path", "Navegador da automação (caminho do .exe)", Help: "Vazio = Microsoft Edge. Ex.: C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")]),
         ]),
         new("Perfil",
@@ -157,7 +160,7 @@ public static class SettingsLayout
     public static readonly HashSet<string> MultiLine =
     [
         "keywords", "title_blocklist", "locations", "apify_actors_json", "linkedin_filter_prompt", "transferable_prompt", "job_selection_prompt",
-        "candidate_facts_pt", "candidate_facts_en", "candidate_diversity_note",
+        "candidate_facts_pt", "candidate_facts_en", "candidate_diversity_note", "apply_blocklist",
     ];
 
     /// <summary>Campos com controle deslizante (mínimo, máximo, padrão).</summary>

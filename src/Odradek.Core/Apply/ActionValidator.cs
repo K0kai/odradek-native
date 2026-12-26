@@ -13,7 +13,7 @@ public static partial class ActionValidator
 {
     public sealed record Result(List<ApplyAction> Ready, List<PageElement> ToAnswer, List<string> Rejected, ApplyAction? Submit = null);
 
-    [GeneratedRegex(@"^\s*(submit|send|enviar|finalizar|concluir|confirmar)\s*$|\b(submit( (my|your))? application|send application|complete application|finish application|enviar\s+((a\s+)?(sua|minha)\s+|a\s+)?candidatura|finalizar\s+((a\s+)?(sua|minha)\s+|a\s+)?candidatura|concluir\s+((a\s+)?(sua|minha)\s+|a\s+)?candidatura|confirmar\s+((a\s+)?(sua|minha)\s+|a\s+)?candidatura|enviar\s+((a\s+)?(sua|minha)\s+|a\s+)?inscri[çc][ãa]o|finalizar\s+((a\s+)?(sua|minha)\s+|a\s+)?inscri[çc][ãa]o)\b",
+    [GeneratedRegex(@"^\s*(submit|send|enviar|finalizar|concluir|confirmar)\s*$|\b(submit( (my|your))? application|send application|complete application|finish application|enviar\s+((a\s+)?(sua|minha)\s+|a\s+)?candidatura|finalizar\s+((a\s+)?(sua|minha)\s+|a\s+)?candidatura|concluir\s+((a\s+)?(sua|minha)\s+|a\s+)?candidatura|salvar\s+e\s+finalizar|confirmar\s+((a\s+)?(sua|minha)\s+|a\s+)?candidatura|enviar\s+((a\s+)?(sua|minha)\s+|a\s+)?inscri[çc][ãa]o|finalizar\s+((a\s+)?(sua|minha)\s+|a\s+)?inscri[çc][ãa]o)\b",
         RegexOptions.IgnoreCase)]
     private static partial Regex SubmitLabel();
 
@@ -23,7 +23,7 @@ public static partial class ActionValidator
     private static readonly HashSet<string> TextKinds = ["text", "textarea"];
     private static readonly HashSet<string> ChoiceKinds = ["select", "radio", "combobox"];
 
-    [GeneratedRegex(@"\b(sponsorship|visas?|immigration|work (authori[sz]ation|permit)|(authori[sz]ed|eligible|permitted|allowed|legally able) to work|right to work|autoriza[çc][ãa]o (de|para) trabalh\w*|autorizad[oa] a trabalhar|permiss[ãa]o (de|para) trabalh\w*|visto de trabalho|patroc[íi]nio de visto)\b",
+    [GeneratedRegex(@"\b(sponsorship|visas?|immigration|work (authori[sz]ation|permit)|(authori[sz]ed|eligible|permitted|allowed|legally able) to work|right to work|autoriza[çc][ãa]o (de|para) trabalh\w*|autorizad[oa] a trabalhar|permiss[ãa]o (de|para) trabalh\w*|visto de trabalho|patroc[íi]nio de visto|(maintain|obtain)\b[^.?!]{0,30}\bauthori[sz]ation)\b",
         RegexOptions.IgnoreCase)]
     private static partial Regex WorkAuthorizationLabel();
 
@@ -35,6 +35,17 @@ public static partial class ActionValidator
 
     [GeneratedRegex(@"resum[eé]|curr[íi]cul|(?<![a-z])cv(?![a-z])", RegexOptions.IgnoreCase)]
     private static partial Regex ResumeSlot();
+
+    // Anexo que pede outra coisa que não currículo nem carta. As extensões aceitas não servem de sinal: o Indeed lista JPG e PNG em todos.
+    [GeneratedRegex(@"imagem|\bfoto|photo|picture|headshot|avatar|certificad|certificate|diploma|hist[óo]rico escolar|transcript|comprovante|portf[óo]li|\blaudo\b|identidade|identification|\brg\b|\bcpf\b",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex OtherFileSlot();
+
+    [GeneratedRegex(@"documentos? (de apoio|adicionais|complementares)|outros (documentos|anexos)|supporting documents?|additional (documents?|files?)", RegexOptions.IgnoreCase)]
+    private static partial Regex SupportingSlot();
+
+    public static bool SocialLink(PageElement element) =>
+        element.Kind == "link" && Fold(element.Label).Trim() is "linkedin" or "facebook" or "instagram" or "youtube" or "twitter" or "x";
 
     public static bool LooksLikeSubmit(string label) => SubmitLabel().IsMatch(label);
     public static bool IsConsent(string label) => ConsentLabel().IsMatch(label);
@@ -87,6 +98,10 @@ public static partial class ActionValidator
                 case "click" or "submit" when element.Kind is "button" or "link" && page.Overlay.Length == 0 && Fold(element.Label) is "yes" or "no" or "sim" or "nao":
                     // Um "No" solto responde uma pergunta que ninguém conferiu qual é: não é clicado.
                     rejected.Add($"{action.Op} {action.Id}: \"{element.Label}\" responde uma pergunta que a leitura da página não identificou");
+                    break;
+                case "click" or "submit" when SocialLink(element):
+                    // O "LinkedIn" do rodapé não é a resposta de "como ficou sabendo": leva embora da candidatura (vaga 3027).
+                    rejected.Add($"{action.Op} {action.Id}: \"{element.Label}\" é o link da rede social da empresa, não uma opção do formulário");
                     break;
                 case "click" or "submit" when ApplyRescue.LooksLikeOverwrite(element.Label):
                     rejected.Add($"{action.Op} {action.Id}: \"{Text.Take(element.Label, 40)}\" substitui os dados guardados no site: use Cancelar");
@@ -154,6 +169,11 @@ public static partial class ActionValidator
 
                 case "upload" when element.Kind == "file":
                     var file = UploadSlot(element.Label, action.Value);
+                    if (file.Length == 0)
+                    {
+                        rejected.Add($"upload {action.Id}: \"{Text.Take(element.Label, 60)}\" não pede currículo nem carta");
+                        break;
+                    }
                     ready.Add(new ApplyAction("upload", element.Id, file, file, element.Label));
                     break;
 
@@ -184,14 +204,21 @@ public static partial class ActionValidator
 
     /// <summary>
     /// Qual arquivo vai neste anexo. O que a seção diz ("Cover Letter", "Resume/CV") vale mais que a escolha da IA; só quando
-    /// ela não diz (ou diz os dois) vale o pedido.
+    /// ela não diz (ou diz os dois) vale o pedido. Vazio = nenhum arquivo vai ali (foto, certificado, documento; ou documentos de
+    /// apoio, onde só a carta entra).
     /// </summary>
     public static string UploadSlot(string label, string proposed)
     {
         var cover = CoverLetterSlot().IsMatch(label);
         var resume = ResumeSlot().IsMatch(label);
         if (cover != resume) return cover ? "cover_letter" : "resume";
-        return proposed.Equals("cover_letter", StringComparison.OrdinalIgnoreCase) ? "cover_letter" : "resume";
+        var letter = proposed.Equals("cover_letter", StringComparison.OrdinalIgnoreCase);
+        if (!cover && !resume)
+        {
+            if (OtherFileSlot().IsMatch(label)) return "";
+            if (SupportingSlot().IsMatch(label)) return letter ? "cover_letter" : "";
+        }
+        return letter ? "cover_letter" : "resume";
     }
 
     /// <summary>
@@ -386,7 +413,7 @@ public static partial class ActionValidator
     [GeneratedRegex(@"(?:maior|mais|exced\w*|m[áa]x\w*|at most|no more than|less than|more than|exceed\w*|over)\D{0,30}(?<n>\d[\d.]*)\s*(?:caracteres|characters|chars?)", RegexOptions.IgnoreCase)]
     private static partial Regex LimitInError();
 
-    [GeneratedRegex(@"^[\s\-–—]*(selecione|selecionar|escolha|escolher|select|choose|pick)\b[^.]{0,40}$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^[\s\-–—]*((please|por favor)[\s,]+)?(selecione|selecionar|escolha|escolher|select|choose|pick)\b[^.]{0,40}$", RegexOptions.IgnoreCase)]
     private static partial Regex PlaceholderText();
 
     /// <summary>"Selecione uma opção" numa lista (select ou caixa personalizada) é o texto de exemplo: o valor dela é vazio.</summary>

@@ -147,11 +147,16 @@ public sealed partial class JobSources(Database db, ApifyClient client, Func<str
         var customLocations = LinkedInSearch.CustomSearchLocations(cfg);
         if (customUsesSearch) Log("info", "Locais das buscas custom (Indeed etc.): " + string.Join(", ", customLocations) + ".");
 
+        var abroad = LinkedInSearch.AbroadCountries(cfg);
+        if (customUsesSearch && abroad.Count > 0 && actors.Any(LinkedInSearch.UsesCountryCode))
+            Log("info", "Países no exterior (actors por país, como o Indeed): " + string.Join(", ", abroad) + ".");
+
         var results = new List<CollectedJob>();
         var errors = new List<string>();
-        var planned = LinkedInSearch.PlanApifyRuns(actors, mainFilter, secondaryFilter, scope, mainShare, LinkedInSearch.MaxAgeDays(cfg), customLocations, LinkedInSearch.Terms(cfg.GetValueOrDefault("keywords")));
+        var planned = LinkedInSearch.PlanApifyRuns(actors, mainFilter, secondaryFilter, scope, mainShare, LinkedInSearch.MaxAgeDays(cfg), customLocations, LinkedInSearch.Terms(cfg.GetValueOrDefault("keywords")), abroad, englishAbroad: true);
         var enabledFilters = new[] { mainFilter, secondaryFilter }.Where(f => f is not null && (f["enabled"] is null || Text.Truthy(f["enabled"]))).Select(f => f!).ToList();
         planned = LinkedInSearch.FitCustomRunsToLimit(planned, actors, enabledFilters, mainShare);
+        if (abroad.Count > 0) planned = LinkedInSearch.SpreadRunsOverPlaces(planned, actors, enabledFilters, mainShare);
         var activeCount = new[] { mainFilter, secondaryFilter }.Count(f => f is not null);
         Log("info", $"Coleta planejada: Principal{(secondaryFilter is not null ? " + Secundário" : "")} ({activeCount} filtro(s)), {planned.Count} execução(ões) Apify.");
         var attempted = 0;

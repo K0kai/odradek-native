@@ -58,7 +58,7 @@ public static class Defaults
         // Candidatura automática pelo navegador (Apply/ApplyRunner.cs): desligada por padrão; envio só com a sua aprovação até você desligar.
         ("auto_apply_browser", "0"), ("apply_confirm_submit", "1"), ("apply_browser_headless", "0"), ("apply_accept_consent", "1"),
         ("apply_daily_cap", "20"), ("apply_daily_cap_linkedin", "10"), ("apply_daily_cap_indeed", "10"), ("apply_min_gap_minutes", "3"),
-        ("apply_browser_path", ""), ("apply_captcha_ai", "0"), ("apply_rescue_ai", "1"), ("apply_recipes", "1"),
+        ("apply_browser_path", ""), ("apply_blocklist", ""), ("apply_captcha_ai", "0"), ("apply_rescue_ai", "1"), ("apply_recipes", "1"),
     ];
 
     public static readonly FormRuleRow[] FormRules =

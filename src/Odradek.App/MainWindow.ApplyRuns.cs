@@ -123,14 +123,14 @@ public partial class MainWindow
     /// Botão "Auto"/"Candidatura automática" da vaga: põe esta vaga na fila do navegador, mesmo com a opção geral desligada
     /// (ela só decide se as vagas aprovadas entram sozinhas).
     /// </summary>
-    private void QueueAutoApply(long jobId)
+    private void QueueAutoApply(long jobId, bool tailoredResume = false)
     {
         if (ApplyStoreOrNull is not { } store) return;
         _ = RunAsync(() =>
         {
             var existing = store.List().FirstOrDefault(r => r.JobId == jobId && ApplyStates.Active.Contains(r.State));
             if (existing is not null) return $"Esta vaga já está na candidatura automática ({ApplyStates.Label(existing.State)}). Veja em Candidaturas.";
-            if (store.Enqueue(jobId, "pedida por você") is null) return "Esta vaga não pode entrar na candidatura automática (já candidatada ou removida).";
+            if (store.Enqueue(jobId, tailoredResume ? "pedida por você, com currículo sob medida" : "pedida por você", tailoredResume) is null) return "Esta vaga não pode entrar na candidatura automática (já candidatada ou removida).";
             ApplyRuntime.Wake();
             var browserOff = Program.EnginesCreated && !Program.Engines.Apply.BrowserAvailable;
             return browserOff ? "Na fila, mas o navegador da candidatura não está disponível nesta instalação."

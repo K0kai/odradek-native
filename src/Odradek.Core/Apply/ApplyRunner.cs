@@ -49,6 +49,7 @@ public sealed class ApplyRunner : IDisposable
     private readonly SemaphoreSlim _wake = new(0, int.MaxValue);
     private readonly Func<ApplyAgentOptions, ApplyAgentOptions>? _tuneOptions;
     private readonly Func<long, CancellationToken, Task>? _ensureLetter;
+    private readonly Func<long, CancellationToken, Task<(string Body, IReadOnlyList<string> Notes)>>? _tailorResume;
     private CancellationTokenSource? _stop;
     private Task? _loop;
     private CancellationTokenSource? _current;
@@ -56,9 +57,11 @@ public sealed class ApplyRunner : IDisposable
     private readonly SemaphoreSlim _browserLock = new(1, 1);
 
     public ApplyRunner(Database db, AiClient ai, Func<string, string> secret, IApplyBrowserFactory? browsers, IApplyNotifier? notifier = null,
-        Func<ApplyAgentOptions, ApplyAgentOptions>? tuneOptions = null, Func<long, CancellationToken, Task>? ensureLetter = null)
+        Func<ApplyAgentOptions, ApplyAgentOptions>? tuneOptions = null, Func<long, CancellationToken, Task>? ensureLetter = null,
+        Func<long, CancellationToken, Task<(string Body, IReadOnlyList<string> Notes)>>? tailorResume = null)
     {
         _ensureLetter = ensureLetter;
+        _tailorResume = tailorResume;
         _db = db;
         _store = new ApplyStore(db);
         _ai = ai;
@@ -89,7 +92,9 @@ public sealed class ApplyRunner : IDisposable
         try
         {
             using var connection = _db.Open();
-            var ids = connection.Query<long>("SELECT id FROM apply_runs WHERE state='needs_login' AND domain=@domain", new { domain }).ToList();
+            // Onde copiar a sessão já não adiantou, cookies novos (anônimos) só repetiam a mesma tela: espera o navegador da automação.
+            var ids = connection.Query<long>("SELECT id FROM apply_runs WHERE state='needs_login' AND domain=@domain AND instr(detail, @mark) = 0",
+                new { domain, mark = PageDetectors.CopyUselessMark }).ToList();
             foreach (var id in ids)
             {
                 _store.Retry(id, byUser: false);
@@ -107,8 +112,13 @@ public sealed class ApplyRunner : IDisposable
         if (recovered > 0) _log.Add("info", "auto-apply", $"{recovered} candidatura(s) interrompida(s) voltaram para a fila.");
         // Quem esperava login continua esperando depois de reiniciar: a extensão volta a mandar a sessão desses sites.
         using (var connection = _db.Open())
+        {
+            // Execuções antigas do Workday esperavam pelo domínio de todas as empresas: passam a esperar pela empresa delas.
+            foreach (var (id, url) in connection.Query<(long, string)>("SELECT id, url FROM apply_runs WHERE state='needs_login' AND domain='myworkdayjobs.com'").ToList())
+                connection.Execute("UPDATE apply_runs SET domain=@domain WHERE id=@id", new { domain = PageDetectors.SiteKey(url), id });
             foreach (var domain in connection.Query<string>("SELECT DISTINCT domain FROM apply_runs WHERE state='needs_login' AND domain != ''"))
                 ApplyRuntime.Watch(domain);
+        }
         _stop = new CancellationTokenSource();
         var token = _stop.Token;
         _loop = Task.Run(() => LoopAsync(token));
@@ -257,17 +267,29 @@ public sealed class ApplyRunner : IDisposable
 
     private static TimeSpan Clamp(TimeSpan span) => span < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : span > TimeSpan.FromMinutes(30) ? TimeSpan.FromMinutes(30) : span;
 
-    private sealed record JobInfo(long Id, string Title, string Company, string Url, string Description, string Status, string Language);
+    private sealed record JobInfo(long Id, string Title, string Company, string Url, string Description, string Status, string Language, string Location);
 
     /// <summary>Executa uma candidatura (público para o botão "tentar agora" e para os testes).</summary>
     public async Task RunOneAsync(ApplyRun run, ApplySettings settings, CancellationToken stop)
     {
         JobInfo? job;
         using (var connection = _db.Open())
-            job = connection.QueryFirstOrDefault<JobInfo>("SELECT id AS Id, title AS Title, company AS Company, url AS Url, description AS Description, status AS Status, language AS Language FROM jobs WHERE id=@id", new { id = run.JobId });
+            job = connection.QueryFirstOrDefault<JobInfo>("SELECT id AS Id, title AS Title, company AS Company, url AS Url, description AS Description, status AS Status, language AS Language, COALESCE(location, '') AS Location FROM jobs WHERE id=@id", new { id = run.JobId });
         if (job is null) { _store.SetState(run.Id, ApplyStates.Cancelled, "a vaga não existe mais"); return; }
         if (job.Status == "applied") { _store.SetState(run.Id, ApplyStates.Cancelled, "a vaga já está marcada como aplicada"); return; }
         if (_browsers is null) { _store.SetState(run.Id, ApplyStates.Failed, "navegador da candidatura indisponível nesta instalação"); return; }
+
+        // Golpe: barrado antes de abrir o navegador. Pedir de novo libera o aviso de cobrança; a lista só libera tirando o item dela.
+        var blocklist = new SettingsStore(_db).All().GetValueOrDefault(ScamGuard.SettingKey) ?? "";
+        var reviewed = run.Log.Contains($"{ScamGuard.Marker}: a ", StringComparison.Ordinal);
+        var blocked = ScamGuard.Listed(blocklist, job.Company, job.Url) is { Length: > 0 } listed ? $"\"{listed}\" está na sua lista de bloqueio"
+            : !reviewed && ScamGuard.Request(job.Description) is { Length: > 0 } asked ? $"a vaga pede dinheiro ou dados bancários (\"{asked}\"). Só repita se tiver certeza" : "";
+        if (blocked.Length > 0)
+        {
+            _store.AppendLog(run.Id, $"{ScamGuard.Marker}: {blocked}");
+            _store.SetState(run.Id, ApplyStates.Manual, $"{ScamGuard.Marker}: {blocked}");
+            return;
+        }
 
         var domain = PageDetectors.RegistrableDomain(job.Url);
         var (today, todayDomain) = _store.SubmittedToday(domain, DateTime.Now);
@@ -300,18 +322,33 @@ public sealed class ApplyRunner : IDisposable
             if (Paused && !IsReleased(run.Id)) { _store.Hold(run.Id); return; } // parada entre a reivindicação e o começo
             if (_store.Get(run.Id)?.State == ApplyStates.Cancelled) return; // cancelada nesse mesmo intervalo
             await EnsureLetterAsync(job.Id, ct);
-            var files = PrepareFiles(job, folder, cfg);
+            string? tailored = null;
+            if (run.TailoredResume)
+            {
+                // Pedida com o currículo sob medida: sem ele nada vai, nunca o do cadastro no lugar.
+                try { tailored = await TailoredBodyAsync(job.Id, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _store.SetState(run.Id, ApplyStates.Failed, Text.Take($"currículo sob medida não gerado: {ex.Message}", 300));
+                    return;
+                }
+            }
+            var files = PrepareFiles(job, folder, cfg, tailored);
             var userAnswers = _store.UserAnswers();
             var facts = ApplyProfile.Facts(cfg, userAnswers, ApplyProfile.CoverLetter(_db, job.Id));
-            var answers = new ApplyAnswers((question, token) => AskAssistantAsync(question, cfg, call, token), userAnswers, settings.AllowConsent)
+            var answers = new ApplyAnswers((question, token) => AskAssistantAsync(question, cfg, call, tailored, token), userAnswers, settings.AllowConsent)
             {
                 Mentions = (question, skills) => ApplyAnswers.MentionsAny(AssistantContext(question, cfg), skills),
+                HomeCountry = JobAssessment.InferCandidateCountry(cfg),
+                HomeCities = JobAssessment.AcceptedCities(cfg),
             };
             answers.AddUserAnswers(ApplyRuntime.UnsavedFor(run.Id)); // as que você deu sem salvar (valem só para esta execução)
             var options = new ApplyAgentOptions
             {
                 ConfirmBeforeSubmit = settings.ConfirmSubmit, SubmitApproved = run.SubmitApproved, AllowConsent = settings.AllowConsent,
                 DiscardIneligible = DiscardsIneligible(job.Id, cfg),
+                Blocklist = blocklist, RequestsReviewed = reviewed,
+                PreviousAnswers = ApplyAgent.AssistantAnswers(_store.Logs(job.Id)),
             };
             if (_tuneOptions is not null) options = _tuneOptions(options);
 
@@ -377,7 +414,7 @@ public sealed class ApplyRunner : IDisposable
             _currentAgent = agent;
             current.Token.ThrowIfCancellationRequested();
 
-            var outcome = await agent.RunAsync(new ApplyJob(job.Id, run.Id, job.Title, job.Company, job.Url, job.Description), ct);
+            var outcome = await agent.RunAsync(new ApplyJob(job.Id, run.Id, job.Title, job.Company, job.Url, job.Description, job.Location), ct);
             Finish(run, job, outcome, folder);
         }
         catch (Exception) when (_held && !stop.IsCancellationRequested)
@@ -465,9 +502,9 @@ public sealed class ApplyRunner : IDisposable
                 _store.SetState(run.Id, ApplyStates.Pending, $"{outcome.Domain} pediu login com a sessão copiada; nova tentativa", nextRunAt: DateTime.UtcNow);
                 Wake();
                 break;
-            case ApplyStates.NeedsLogin when outcome.Detail.Contains("não aceitou", StringComparison.Ordinal):
+            case ApplyStates.NeedsLogin when outcome.Detail.Contains("não aceitou", StringComparison.Ordinal) || PageDetectors.PerCompanyAccount(outcome.Domain):
                 // Entrar de novo no navegador do usuário não adianta: o login tem de ser feito uma vez no navegador da automação.
-                Notifier.Attention(fresh, $"{outcome.Domain} não aceitou a sessão copiada. Clique e use \"Entrar no navegador da automação\" para \"{job.Title}\".");
+                Notifier.Attention(fresh, $"{outcome.Domain} pede login próprio. Clique e use \"Entrar no navegador da automação\" para \"{job.Title}\".");
                 break;
             case ApplyStates.NeedsLogin:
                 Notifier.Attention(fresh, $"Faça login em {outcome.Domain} no seu navegador (clique para abrir). \"{job.Title}\" recomeça sozinha depois.", outcome.Url);
@@ -512,7 +549,7 @@ public sealed class ApplyRunner : IDisposable
     {
         if (_browsers is null) return "Navegador da candidatura indisponível nesta instalação.";
         if (!await _browserLock.WaitAsync(TimeSpan.FromSeconds(2), ct)) return "Uma candidatura está em andamento; tente de novo quando ela terminar.";
-        var domain = PageDetectors.RegistrableDomain(url);
+        var domain = PageDetectors.SiteKey(url);
         try
         {
             var settings = ApplySettings.Read(new SettingsStore(_db).All());
@@ -568,15 +605,34 @@ public sealed class ApplyRunner : IDisposable
         catch (Exception ex) when (ex is not OperationCanceledException) { _log.Add("warning", "apply", $"Vaga #{jobId}: carta não gerada ({ex.Message}); a candidatura segue sem ela."); }
     }
 
-    private ApplyFiles PrepareFiles(JobInfo job, string folder, IReadOnlyDictionary<string, string> cfg)
+    /// <summary>Texto do currículo sob medida: o já gravado para a vaga, com as suas edições, ou um novo.</summary>
+    private async Task<string> TailoredBodyAsync(long jobId, CancellationToken ct)
+    {
+        if (_tailorResume is null) throw new InvalidOperationException("gerador de currículo indisponível");
+        var (body, notes) = await _tailorResume(jobId, ct);
+        if (notes.Count > 0) _log.Add("info", "apply", $"Vaga #{jobId}: currículo sob medida com {notes.Count} ponto(s) para conferir: {Text.Take(string.Join(" | ", notes), 800)}");
+        return string.IsNullOrWhiteSpace(body) ? throw new InvalidOperationException("o texto veio vazio") : body;
+    }
+
+    private ApplyFiles PrepareFiles(JobInfo job, string folder, IReadOnlyDictionary<string, string> cfg, string? tailored)
     {
         using var connection = _db.Open();
         var language = connection.ExecuteScalar<string?>("SELECT resume_language FROM ai_decisions WHERE job_id=@id AND resume_language != '' ORDER BY id DESC LIMIT 1", new { id = job.Id })
             ?? (job.Language == "en" ? "en" : "pt");
+        var other = Collector.LanguageDetector.IsOther(job.Title + "\n" + job.Description);
+        if (other) language = "en";
         var first = new string(((cfg.GetValueOrDefault("candidate_name") ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "")
             .Normalize(System.Text.NormalizationForm.FormD).Where(char.IsAsciiLetterOrDigit).ToArray());
         string? resumePath = null;
-        foreach (var lang in new[] { language, language == "pt" ? "en" : "pt" })
+        if (tailored is not null)
+        {
+            // Nome único por vaga: um cartão guardado no site com o mesmo nome seria escolhido no lugar deste arquivo.
+            // O currículo sob medida sai no idioma da vaga.
+            var lang = !other && job.Language is "en" or "pt" ? job.Language : language;
+            resumePath = Path.Combine(folder, $"{string.Join('_', new[] { "CV", first, job.Id.ToString(), lang.ToUpperInvariant() }.Where(s => s.Length > 0))}.pdf");
+            File.WriteAllBytes(resumePath, LetterExport.ResumePdf(tailored));
+        }
+        else foreach (var lang in new[] { language, language == "pt" ? "en" : "pt" })
         {
             if (ResumeActions.ReadPdf(connection, lang) is not { } pdf) continue;
             resumePath = Path.Combine(folder, $"{string.Join('_', new[] { "CV", first, lang.ToUpperInvariant() }.Where(s => s.Length > 0))}.pdf");
@@ -589,7 +645,7 @@ public sealed class ApplyRunner : IDisposable
             letterPath = Path.Combine(folder, $"{string.Join('_', new[] { "Cover_Letter", first }.Where(s => s.Length > 0))}.pdf");
             File.WriteAllBytes(letterPath, LetterExport.Pdf(body));
         }
-        return new ApplyFiles(resumePath, letterPath);
+        return new ApplyFiles(resumePath, letterPath, tailored is not null);
     }
 
     /// <summary>Uma pergunta de formulário para o Assistente, com o mesmo contexto e as mesmas regras do painel.</summary>
@@ -603,15 +659,38 @@ public sealed class ApplyRunner : IDisposable
         return Assistant.BuildContext(cfg, lang => resumes.TryGetValue(lang, out var row) ? row : null, extra);
     }
 
-    private async Task<(string Text, string Model)> AskAssistantAsync(string question, IReadOnlyDictionary<string, string> cfg, AiCall call, CancellationToken ct)
+    private async Task<(string Text, string Model)> AskAssistantAsync(string question, IReadOnlyDictionary<string, string> cfg, AiCall call, string? tailored, CancellationToken ct)
     {
         var context = AssistantContext(question, cfg);
-        var prompt = Assistant.BuildPrompt(Text.Take(question, Assistant.MaxQuestionChars), context);
+        var prompt = Assistant.BuildPrompt(Text.Take(question, Assistant.MaxQuestionChars), context) + FitToRole(tailored);
         var used = call.Model;
         var text = await _ai.TextAsync(prompt, call, maxOutputTokens: 900, temperature: 0.2, timeoutSeconds: 90, onModel: label => used = label, ct: ct);
         var (provider, model) = AiClient.SplitModelLabel(call.Provider, used);
         return (text ?? "", $"{provider}/{model}");
     }
+
+    /// <summary>
+    /// Só na candidatura: a resposta se ajusta à vaga (sem despejar a experiência técnica numa vaga de outra área) e, com currículo sob
+    /// medida, conta a mesma história dele. Omite e reescreve; nunca nega o que o candidato tem.
+    /// </summary>
+    public static string FitToRole(string? tailoredResume) => """
+
+
+This answer goes into the application for the job named in the question.
+- Write it in the language of the form field itself (the last part of the question), whatever the language of the context.
+- Whether the candidate is comfortable, willing or agrees to do something (cold calls, contract terms, schedule, travel) is their decision: unless the context states it, reply "MISSING:" or "FALTA:" and nothing else, even for a yes/no field.
+When it describes experience or abilities:
+- Use only what resembles the daily work of that job. Leave out unrelated projects, technology lists and seniority the job does not ask for.
+- If the job is not a software or technical job, describe technical work by what it did for the business, in plain words, not by how it was built.
+- 2 to 4 sentences, unless the question asks for more.
+- Where the context lacks the experience asked about, give the closest transferable example without claiming the missing one.
+- Leaving out is fine; denying is not. A direct question about a skill, degree, job title or tool is answered truthfully from the whole context. These rules never override the rules above about missing information and invention.
+""" + (string.IsNullOrWhiteSpace(tailoredResume) ? "" : """
+
+
+The resume attached to this application follows. Present experience the way it does, with the same emphasis. It adds no fact beyond the candidate context.
+
+""" + Text.Take(tailoredResume, 6000));
 
     public void Dispose()
     {

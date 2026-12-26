@@ -17,7 +17,7 @@ public static partial class SensitiveFields
     [GeneratedRegex(@"\b(tipo de contrat\w+|contract type|type of contract)\b", RegexOptions.IgnoreCase)]
     private static partial Regex ContractQuestion();
 
-    [GeneratedRegex(@"\b(quantos anos|anos de experi[êe]ncia|how many years|years of( \S+){0,3} experience)\b", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(quantos anos|anos de experi[êe]ncia|quanto tempo (voc[êe] )?((tem|possui) )?(de )?experi[êe]ncia|how long .{0,30}experience|h[áa] quanto tempo (voc[êe] )?(trabalha|usa|atua|programa|desenvolve)|how many years|years of( \S+){0,3} experience)\b", RegexOptions.IgnoreCase)]
     private static partial Regex YearsLabel();
 
     // "Quantos anos você tem?" é idade, não experiência.
@@ -145,7 +145,7 @@ public static partial class SensitiveFields
     }
 
     // Disponibilidade e modelo de trabalho (remoto, presencial, híbrido, início, viagem, mudança): decisão do candidato, nunca do Assistente.
-    [GeneratedRegex(@"\bdisponibilidade\b|\bdispon[íi]vel\b|\bavailab(le|ility)\b|modelo (de trabalho|remoto|h[íi]brido|presencial)|regime (de trabalho|remoto|h[íi]brido|presencial)|\bwork (model|arrangement|setup|location preference)\b|trabalhar (de forma |em regime |no modelo |de modo )?(remot|presencial|h[íi]brid)|\b(remote|hybrid|on-?site|in-office)\b.{0,30}\b(work|working|position|role|basis)\b|willing to (relocate|travel|work (remotely|on-?site|in))|\b(relocat\w+|mudan[çc]a de (cidade|estado)|viagens?|travel)\b|(quando|when) (voc[êe] )?(pode|poderia|can|could) (come[çc]ar|iniciar|start)|\bstart date\b|data de in[íi]cio",
+    [GeneratedRegex(@"\bdisponibilidade\b|\bdispon[íi]vel\b|\bavailab(le|ility)\b|modelo (de trabalho|remoto|h[íi]brido|presencial)|regime (de trabalho|remoto|h[íi]brido|presencial)|\bwork (model|arrangement|setup|location preference)\b|trabalhar (de forma |em regime |no modelo |de modo )?(remot|presencial|h[íi]brid)|\b(remote|hybrid|on-?site|in-office)\b.{0,30}\b(work|working|position|role|basis)\b|willing to (relocate|travel|work (remotely|on-?site|in))|\b(relocat\w+|mudan[çc]a de (cidade|estado)|viagens?|travel)\b|(quando|when) (voc[êe] )?(pode|poderia|can|could) (come[çc]ar|iniciar|start)|\bwhen (can|could|would) you (be able to )?start\b|\bstart date\b|data de in[íi]cio|\bwill you (be )?work(ing)? from\b",
         RegexOptions.IgnoreCase)]
     private static partial Regex AvailabilityLabel();
 
@@ -176,7 +176,7 @@ public static partial class SensitiveFields
     }
 
     // Parentes na empresa e indicação por funcionário: fato da vida do candidato que nenhum contexto traz; o Assistente inventava "não tenho".
-    [GeneratedRegex(@"\b(parentes?|familiares?|c[ôo]njuge|relatives?|family members?)\b|indicad[oa] por|foi indicad[oa]|referred by|referral from|conhece algu[ée]m (que trabalha|na empresa|aqui)|know (anyone|someone) (who works|at|here)",
+    [GeneratedRegex(@"\b(parentes?|parentesco|familiares|(algum|um|de|possui|tem) familiar|c[ôo]njuge|relatives?|family members?)\b|indicad[oa] por|foi indicad[oa]|referred by|referral from|conhece algu[ée]m (que trabalha|na empresa|aqui)|know (anyone|someone) (who works|at|here)",
         RegexOptions.IgnoreCase)]
     private static partial Regex PersonalTiesLabel();
 
@@ -212,6 +212,9 @@ public static partial class SensitiveFields
 
     private static bool Fillable(PageElement element) => element.Kind is "text" or "textarea" or "select" or "radio" or "combobox";
 
+    /// <summary>A escolha PJ/CLT que acompanha a pretensão: é respondida junto dela, por você, vaga a vaga.</summary>
+    public static bool IsContractChoice(PageElement element) =>
+        element.Kind is "radio" or "select" or "combobox" && ContractQuestion().IsMatch(element.Label);
     public static bool IsSalaryQuestion(string label) => SalaryLabel().IsMatch(label) && !ContractQuestion().IsMatch(label);
     public static bool IsSalary(PageElement element) => Fillable(element) && IsSalaryQuestion(element.Label);
     // Só o rótulo do próprio campo: "anos de experiência no cargo pretendido?" ou "por que o cargo pretendido?" são outras perguntas.
@@ -220,6 +223,16 @@ public static partial class SensitiveFields
 
     [GeneratedRegex(@"\b(resumo (das? )?(qualifica[cç][õo]es|profissional|do perfil)|perfil profissional|professional (summary|profile)|(summary|statement) of qualifications|sobre (voc[êe]|mim)|about (you|yourself)|apresente-se)\b", RegexOptions.IgnoreCase)]
     private static partial Regex SummaryLabel();
+
+    // Listas da Quickin sem asterisco que o envio recusa vazias ("Deve ser igual a um dos valores permitidos").
+    [GeneratedRegex(@"^\s*(n[ií]vel de experi[êe]ncia|categoria profissional|experience level|professional category)\s*[*:]?\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex UsefulOptionalList();
+
+    [GeneratedRegex(@"\b(conhecimentos?|experi[êe]ncia|profici[êe]ncia|proficiente|dom[ií]nio|viv[êe]ncia|familiaridade|knowledge|experience|experienced|proficiency|proficient|familiar(ity)?)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex SkillLabel();
+
+    /// <summary>"Possui conhecimento sólido em Docker?": o "não" elimina da vaga, então só você o declara.</summary>
+    public static bool IsSkillQuestion(string label) => SkillLabel().IsMatch(Text.Take(label, 300));
 
     /// <summary>"Cargo pretendido": nenhum fato do candidato responde (a IA pôs a empresa atual, vaga 2897); quem responde conhece a vaga.</summary>
     public static bool IsDesiredPosition(string label) => DesiredPositionLabel().IsMatch(Text.Take(label, 300));
@@ -232,8 +245,9 @@ public static partial class SensitiveFields
     /// Só texto, sem erro, e a pergunta não pode ser de salário ou de anos (essas têm regra própria).
     /// </summary>
     public static bool IsUsefulOptional(PageElement element) =>
-        element.Kind is "text" or "textarea" && !element.Required && !element.Disabled && element.Value.Length == 0 && element.Error.Length == 0
-        && !NeedsOwnAnswer(element) && (IsDesiredPosition(element.Label) || IsSummary(element.Label));
+        !element.Required && !element.Disabled && element.Value.Length == 0 && element.Error.Length == 0 && !NeedsOwnAnswer(element)
+        && (element.Kind is "text" or "textarea" && (IsDesiredPosition(element.Label) || IsSummary(element.Label))
+            || element.Kind is "select" or "combobox" && UsefulOptionalList().IsMatch(element.Label));
 
     [GeneratedRegex(@"\b(?:experi[êe]ncia|experience)\b.*?\b(?:com|with|em|in|using|utilizando|usando)\s+(?<list>[^?*\n(]{2,120})", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
     private static partial Regex SkillsAfterExperience();
@@ -260,7 +274,24 @@ public static partial class SensitiveFields
     }
 
     public static bool IsYears(PageElement element) => Fillable(element) && YearsLabel().IsMatch(element.Label) && !AgeLabel().IsMatch(element.Label);
-    public static bool NeedsOwnAnswer(PageElement element) => IsSalary(element) || IsYears(element);
+    public static bool NeedsOwnAnswer(PageElement element) => IsSalary(element) || IsYears(element) || IsSkillLevel(element)
+        || Fillable(element) && (IsParentName(element.Label) || IsSecurityClearance(element.Label));
+
+    // Filiação ("Sobrenome da mãe", "Nome do pai", "mother's maiden name"): o nome do candidato nunca é a resposta, nem em parte.
+    [GeneratedRegex(@"\b(sobrenome|nome)( completo)? (d[ao]|de) (m[ãa]e|pai)\b|\b(sobrenome|nome) materno\b|\b(mother|father)('?s)? ((maiden|full|first|last|family) )?(name|surname)\b|\bmaiden name\b",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex ParentNameLabel();
+
+    [GeneratedRegex(@"\bsecurity clearance\b|\bclearance (level|status|type)\b|(credencial|habilita[çc][ãa]o) de seguran[çc]a", RegexOptions.IgnoreCase)]
+    private static partial Regex ClearanceLabel();
+
+    public static bool IsSecurityClearance(string label) => ClearanceLabel().IsMatch(Text.Take(label, 300));
+
+    public static bool IsParentName(string label) => ParentNameLabel().IsMatch(Text.Take(label, 200));
+
+    /// <summary>Nível de uma habilidade (Sólides, "Habilidades para a vaga"): autoavaliação eliminatória, gravada no currículo. Só você.</summary>
+    public static bool IsSkillLevel(PageElement element) => element.Kind is "radio" or "select"
+        && element.OptionList.Select(ActionValidator.Fold).SequenceEqual(["nenhum", "basico", "intermediario", "avancado"]);
 
     private static readonly (string Name, Regex Pattern)[] Levels =
     [
@@ -310,10 +341,13 @@ public static partial class SensitiveFields
     private static partial Regex LevelInDescription();
 
     /// <summary>O que o usuário precisa para dizer o valor: de qual vaga, senioridade, tipo de contratação e moeda.</summary>
-    public static string SalaryContext(ApplyJob job, string label)
+    public static string SalaryContext(ApplyJob job, string label, IReadOnlyList<string>? formContracts = null)
     {
         var level = Found(Levels, label, job.Title, string.Join(' ', LevelInDescription().Matches(job.Description).Select(m => m.Groups[1].Value)));
-        var contract = Found(Contracts, label, job.Title, job.Description);
+        // O formulário pergunta o contrato à parte: vale o que ele oferece, não o que a descrição diz.
+        var contract = formContracts is { Count: > 0 }
+            ? $"escolha na pergunta do contrato ({string.Join(" ou ", formContracts)})"
+            : Found(Contracts, label, job.Title, job.Description);
         var currency = Found(Currencies, label, job.Title, job.Description);
         static string Or(string value) => value.Length > 0 ? value : "não informada na vaga";
         return $"Vaga #{job.JobId}: {Text.Take(job.Title, 120)} — {Text.Take(job.Company, 80)} · senioridade: {Or(level)} · contratação: {(contract.Length > 0 ? contract : "não informada na vaga")} · moeda: {Or(currency)}";

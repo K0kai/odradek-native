@@ -131,7 +131,11 @@
     }
     // Vuetify: a mensagem fica em v-input__details, irmã do controle; no textarea o v-input está além dos níveis acima (vaga 2897).
     if (!texts.length) {
-      const message = el.closest(".v-input--error")?.querySelector(".v-input__details .v-messages__message");
+      const input = el.closest(".v-input--error");
+      // A Quickin troca os detalhes do Vuetify por um bloco próprio ("text-error") logo depois do v-input.
+      const after = input?.nextElementSibling;
+      const message = input?.querySelector(".v-input__details .v-messages__message")
+        || (after && errorClass(after) && !after.querySelector(CONTROLS) ? after : null);
       if (message && visible(message)) texts.push(clean(message.innerText));
     }
     if (!texts.length && el.matches("input, select, textarea, [role='combobox'], [aria-haspopup='listbox']")) texts.push(errorBelow(el));
@@ -243,6 +247,10 @@
   // aponta para ele ("for=question_1[]_validation"), mas ninguém digita ali; lido como campo, a pergunta virava um texto livre sem opções.
   const validationProxy = (el) => el.matches("input:not([type]), input[type='text']") && el.getAttribute("aria-hidden") === "true" && el.getAttribute("tabindex") === "-1"
     && /(^|[\s_-])(visually-hidden|sr-only|screen-reader)([\s_-]|$)/i.test(el.getAttribute("class") || "");
+
+  // Campo armadilha contra robôs (Jobbol: rótulo ".", fora do teclado e do leitor de tela): quem escreve nele é marcado como robô.
+  const trapField = (el) => el.matches("input:not([type]), input[type='text'], input[type='email'], input[type='tel'], input[type='url'], textarea")
+    && el.getAttribute("tabindex") === "-1" && Boolean(el.closest("[aria-hidden='true']"));
 
   function checkboxBlock(el) {
     const box = sharedBox(el, BOXES, 4);
@@ -361,7 +369,8 @@
         top = inner;
       }
       if (!top) return false;
-      return !(top === el || el.contains(top) || top.contains(el));
+      // O desenho do próprio controle (o círculo do rádio da Sólides fica num <div> irmão, dentro do mesmo rótulo) não o cobre.
+      return !(top === el || el.contains(top) || top.contains(el) || [...(el.labels || [])].some((label) => label.contains(top)));
     } catch { return false; }
   }
 
@@ -369,7 +378,7 @@
 
   // react-dropdown-select (Inhire e outros): a caixa é um <div> sem papel nenhum, e o <input> dentro dela é transparente.
   const isDropdownHost = (el) => el.matches(".react-dropdown-select");
-  const isCombobox = (el) => el.getAttribute("role") === "combobox" || el.getAttribute("aria-autocomplete") === "list" || el.getAttribute("aria-haspopup") === "listbox" || isDropdownHost(el)
+  const isCombobox = (el) => isPromptInput(el) || el.getAttribute("role") === "combobox" || el.getAttribute("aria-autocomplete") === "list" || el.getAttribute("aria-haspopup") === "listbox" || isDropdownHost(el)
     || Boolean(comboHost(el));
 
   // O papel "combobox" está no envoltório e o campo de texto é um <input> dentro dele (Vuetify, ARIA 1.1): o envoltório é o dono da
@@ -415,7 +424,13 @@
 
   // O que está escolhido: o texto desenhado na caixa ou o que está no próprio campo. Quando o site mostra só um pedaço da
   // opção clicada ("+55" para "Brazil +55"), vale a opção inteira, guardada em data-odr-chosen na hora da escolha.
+  // Campo de busca com escolhas em etiquetas (Workday): o texto digitado não é escolha; vale o que virou etiqueta.
+  const isPromptInput = (el) => el.matches("[data-uxi-widget-type='selectinput']");
+  const promptPicked = (el) => [...(el.closest("[data-automation-id='multiSelectContainer']")?.querySelectorAll("[data-automation-id='selectedItem']") || [])]
+    .map((item) => clean(item.innerText)).filter(Boolean).join(", ");
+
   function comboValue(el) {
+    if (isPromptInput(el)) return promptPicked(el);
     if (isDropdownHost(el)) return unlessPlaceholder(dropdownValue(el));
     if (!el.matches("input")) {
       // O rótulo flutuante e o texto de exemplo ficam dentro da caixa e não são o que foi escolhido.
@@ -488,7 +503,7 @@
     for (const el of all("input, textarea, select, [contenteditable='true'], [role='combobox'], [role='textbox'], .react-dropdown-select")) {
       const type = (el.getAttribute("type") || "").toLowerCase();
       if (el.matches("input") && ["hidden", "submit", "button", "image", "reset", "radio", "checkbox"].includes(type)) continue;
-      if (validationProxy(el)) continue; // não é um campo: só carrega a validação de um grupo de caixas
+      if (validationProxy(el) || trapField(el)) continue; // não é um campo: só carrega a validação de um grupo de caixas, ou é armadilha
       if (type === "file") {
         const label = fileLabel(el);
         const mandatory = required(el, label) || /\*(\s|$)/.test(label);
@@ -508,10 +523,11 @@
         const chosen = el.selectedIndex >= 0 && el.options[el.selectedIndex]?.value !== "" ? clean(el.options[el.selectedIndex].text) : "";
         push(el, { kind: "select", type: "select", label, required: required(el, label), value: chosen, options, error: errorOf(el), disabled });
       } else if (isCombobox(el)) {
-        push(el, { kind: "combobox", type: type || "combobox", label, required: required(el, label), value: comboValue(el), options: comboboxOptions(el), error: errorOf(comboHost(el) || el), disabled });
+        // Busca com etiquetas (Workday): a lista aberta mostra categorias, não as respostas; conferir a resposta contra elas a recusava.
+        push(el, { kind: "combobox", type: type || "combobox", label, required: required(el, label), value: comboValue(el), options: isPromptInput(el) ? [] : comboboxOptions(el), error: errorOf(comboHost(el) || el), disabled });
       } else {
         const multiline = el.matches("textarea") || el.isContentEditable;
-        const value = el.matches("input, textarea") ? el.value : el.innerText;
+        const value = isPromptInput(el) ? promptPicked(el) : el.matches("input, textarea") ? el.value : el.innerText;
         push(el, { kind: multiline ? "textarea" : "text", type: type || (multiline ? "textarea" : "text"), label, required: required(el, label), value: clean(value).slice(0, 300), error: errorOf(el), disabled, placeholder: el.getAttribute("placeholder") || "", prefix: prefixOf(el) });
       }
     }
@@ -531,7 +547,8 @@
       const question = groupQuestion(radios);
       const checked = radios.find(isChecked);
       push(radios[0], {
-        kind: "radio", type: "radio", label: question, required: radios.some((radio) => radio.required || radio.getAttribute("aria-required") === "true") || /\*\s*$/.test(question),
+        kind: "radio", type: "radio", label: question, // Nível das "Habilidades para a vaga" da Sólides: eliminatório, mas sem asterisco nem atributo até o "Avançar" recusar.
+        required: radios.some((radio) => radio.required || radio.getAttribute("aria-required") === "true" || /^skills\.\d+\.level$/.test(radio.name || "")) || /\*\s*$/.test(question),
         value: checked ? optionLabel(checked) : "", options: radios.map(optionLabel).filter(Boolean), error: groupError(radios),
       });
       for (const radio of radios) { idFor(radio, frame); seen.add(radio); }
@@ -588,6 +605,20 @@
       const isLink = el.matches("a, [role='link']");
       if (isLink && !actiony.test(text) && ++links > 25) continue;
       // Um botão que abre um menu ("Candidate-se com ▾"): aberto, os itens dele são os próximos da lista e clicar nele de novo só fecha.
+      // Lista suspensa desenhada como botão, com rótulo ligado a ele (Workday: "Estado", "Tipo de telefone", as perguntas da vaga).
+      // Nas perguntas da vaga o enunciado pode não estar ligado ao botão (<fieldset>/<legend> no bloco formField). Só dentro de um
+      // formField: os menus de idioma e de configurações do cabeçalho também abrem listas.
+      const field = !isLink && el.matches("button[aria-haspopup='listbox']") ? el.closest("[data-automation-id^='formField']") : null;
+      if (!isLink && el.matches("button[aria-haspopup='listbox']") && (el.labels?.length || field)) {
+        // Último recurso: o aria-label do botão ("<pergunta> <escolhido> Obrigatório"), sem o escolhido e sem a marca.
+        const spoken = () => clean(clean(el.getAttribute("aria-label")).replace(/\s*(obrigat[óo]rio|required)\s*$/i, "").replace(text, ""));
+        const name = clean(el.labels?.[0]?.innerText || field?.querySelector("legend, label")?.innerText) || spoken();
+        if (name) {
+          push(el, { kind: "combobox", type: "combobox", label: name, required: required(el, name) || /obrigat[óo]rio|required/i.test(el.getAttribute("aria-label") || ""),
+            value: unlessPlaceholder(text), options: comboboxOptions(el), error: errorOf(el), disabled: Boolean(el.disabled) });
+          continue;
+        }
+      }
       const menuOpen = el.getAttribute("aria-expanded") === "true" && el.getAttribute("aria-haspopup") !== "dialog";
       push(el, { kind: isLink ? "link" : "button", type: el.getAttribute("type") || "", label: text, value: menuOpen ? "[expanded]" : "", disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true") });
     }
@@ -668,7 +699,8 @@
   function openOptions(frame, id) {
     const field = id ? find(id) : null;
     const list = field ? listOf(field) : null;
-    const found = list ? itemsOf(list) : all("[role='option'], [role='menuitem'], li[class*='option' i], div[class*='option' i]");
+    const found = (list ? itemsOf(list) : all("[role='option'], [role='menuitem'], li[class*='option' i], div[class*='option' i], [data-automation-id='promptOption']"))
+      .filter((option) => !option.closest("[data-automation-id='selectedItem']")); // as etiquetas já escolhidas não são opções
     // "No options" é um aviso, não uma opção (e a classe dele também contém "option").
     return found.filter((option) => visible(option) && !/no-?options|notice/i.test(option.getAttribute("class") || ""))
       .slice(0, MAX_OPTIONS).map((option) => ({ id: idFor(option, frame), label: clean(option.innerText) })).filter((option) => option.label);
@@ -685,8 +717,40 @@
     return itemsOf(list).slice(0, MAX_OPTIONS).map((option) => ({ id: idFor(option, frame), label: clean(option.textContent) })).filter((option) => option.label);
   }
 
+  // Lista de múltipla escolha (Indeed): itens "menuitemcheckbox", todos no HTML mesmo com a caixa de busca e a lista fechada.
+  function multiOptions(frame, id) {
+    const field = id ? find(id) : null;
+    const holder = field ? comboHost(field) || field : null;
+    const listId = holder?.getAttribute("aria-controls") || holder?.getAttribute("aria-owns");
+    const popup = listId ? byDomId(field, listId) : null;
+    if (!popup) return [];
+    return [...popup.querySelectorAll("[role='menuitemcheckbox']")].slice(0, MAX_OPTIONS)
+      .map((option) => ({ id: idFor(option, frame), label: clean(option.textContent), checked: option.getAttribute("aria-checked") === "true" }))
+      .filter((option) => option.label);
+  }
+
   const chosen = (id) => { const el = find(id); return el ? comboValue(el) : ""; };
   const isOpen = (id) => find(id)?.getAttribute("aria-expanded") === "true";
 
-  window.__odr = { snapshot, find, radioFor, openOptions, ownedOptions, chosen, isOpen, listSearch };
+  // O site remontou o formulário (Indeed, entre a leitura da página e o preenchimento): os campos são os mesmos em elementos novos,
+  // sem id. Cada campo lido que sumiu devolve o id dele ao elemento novo de mesmo tipo, rótulo e ordem. Botões e links ficam de
+  // fora: um "Continuar" de outra etapa tem o mesmo rótulo.
+  function rebind(frame, known) {
+    const fieldsRead = known.filter((item) => item.kind !== "button" && item.kind !== "link");
+    const missing = fieldsRead.filter((item) => !find(item.id));
+    if (!missing.length) return 0;
+    // Página recarregada: a contagem voltou a zero, e um id novo não pode repetir um já lido.
+    counter = Math.max(counter, ...known.map((item) => Number(item.id.split("e")[1]) || 0));
+    const now = snapshot(frame).elements;
+    let restored = 0;
+    for (const item of missing) {
+      const alike = (other) => other.kind === item.kind && other.label === item.label;
+      const match = now.filter(alike)[fieldsRead.filter(alike).indexOf(item)];
+      const element = match && find(match.id);
+      if (element) { element.dataset.odrId = item.id; restored++; }
+    }
+    return restored;
+  }
+
+  window.__odr = { snapshot, find, radioFor, openOptions, ownedOptions, multiOptions, chosen, isOpen, listSearch, rebind };
 })();

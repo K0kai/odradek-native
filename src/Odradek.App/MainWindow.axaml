@@ -587,6 +587,8 @@
                 <!-- no máximo quatro ações à vista (a principal em destaque); o resto fica no menu "⋯" -->
                 <Button x:Name="AutoApplyButton" Content="Candidatura automática" Margin="0,0,8,8" Classes="icon primary" Tag="&#xE768;" IsVisible="False"
                         ToolTip.Tip="O Odradek abre a vaga em segundo plano, preenche com os seus dados e envia (com a sua aprovação, se ligada). Acompanhe em Candidaturas." />
+                <Button x:Name="TailoredApplyButton" Content="Auto com currículo sob medida" Margin="0,0,8,8" Classes="icon" Tag="&#xE8A5;" IsVisible="False"
+                        ToolTip.Tip="Candidatura automática com um currículo montado para esta vaga. Se já houver um gravado em “Currículo para a vaga”, ele é enviado, com as suas edições." />
                 <Button x:Name="AppliedButton" Classes="icon primary" Content="Marcar como candidatada" Margin="0,0,8,8"  Tag="&#xE73E;"
                         ToolTip.Tip="Use depois de enviar a candidatura por conta própria. Atalho: C" />
                 <Button x:Name="SavedButton" Content="Salvar vaga" Margin="0,0,8,8"  Classes="icon" Tag="&#xE734;" ToolTip.Tip="Atalho: S"/>
@@ -602,7 +604,7 @@
                         <Button x:Name="LetterGenerateButton" Content="Gerar carta" Classes="icon menu" Tag="&#xE70F;" IsVisible="False"
                                 ToolTip.Tip="Gera a carta de apresentação com a IA para esta vaga (vagas que a triagem não aprovou não têm carta)." />
                         <Button x:Name="TailoredResumeButton" Content="Currículo para a vaga" Classes="icon menu" Tag="&#xE8A5;"
-                                ToolTip.Tip="Monta com a IA um currículo em PDF voltado a esta vaga, com prévia para revisar. Não muda o currículo das candidaturas automáticas." />
+                                ToolTip.Tip="Monta com a IA um currículo em PDF voltado a esta vaga, com prévia para revisar. O texto gravado aqui é o enviado por “Auto com currículo sob medida”." />
                         <Button x:Name="LetterTxtButton" Content="Carta em TXT" Classes="icon menu" Tag="&#xE8A5;"/>
                         <Button x:Name="LetterPdfButton" Content="Carta em PDF" Classes="icon menu" Tag="&#xEA90;"/>
                       </StackPanel>

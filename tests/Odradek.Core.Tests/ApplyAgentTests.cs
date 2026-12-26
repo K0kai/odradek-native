@@ -173,6 +173,59 @@ public class ActionValidatorTests
         Assert.Contains("Outras informações", prompt);
     }
 
+    [Fact]
+    public void Workday_companies_are_separate_and_the_apply_method_screen_is_not_a_login()
+    {
+        const string relx = "https://relx.wd3.myworkdayjobs.com/pt-BR/LexisNexisLegal/job/Cape-Town/Junior-Software-Engineer_R121310/apply?source=LinkedIn";
+        Assert.Equal("relx.wd3.myworkdayjobs.com", PageDetectors.SiteKey(relx));
+        Assert.Equal("solides.com.br", PageDetectors.SiteKey("https://perfil.vagas.solides.com.br/curriculo"));
+        Assert.Equal("R121310", PageDetectors.Requisition(relx));
+        Assert.Equal("R121310", PageDetectors.Requisition(relx.Replace("R121310/apply", "R121310-1/apply/applyManually")));
+        Assert.Equal("R122009", PageDetectors.Requisition(relx.Replace("R121310", "R122009")));
+        Assert.Equal("", PageDetectors.Requisition("https://jobs.acme.test/jobs/R_123456"));
+
+        var chooser = new PageSnapshot(relx, "Comece sua candidatura", "", [
+            new("a", "link", "Preencher automaticamente com base no currículo"), new("m", "link", "Candidatar-se manualmente")], []);
+        Assert.Equal("m", PageDetectors.GuestOption(chooser)!.Id);
+
+        Assert.True(ActionValidator.SocialLink(new PageElement("l", "link", "LinkedIn")));
+        Assert.False(ActionValidator.SocialLink(new PageElement("b", "button", "Aplicar com LinkedIn")));
+    }
+
+    [Fact]
+    public void Scam_signals_block_and_ordinary_text_does_not()
+    {
+        const string list = "Loja Exemplo\ngolpe.example";
+        Assert.Equal("Loja Exemplo", ScamGuard.Listed(list, "loja exemplo", "https://www.linkedin.com/jobs/view/1"));
+        Assert.Equal("golpe.example", ScamGuard.Listed(list, "Outra", "https://x.golpe.example/apply"));
+        Assert.Equal("", ScamGuard.Listed(list, "Loja Boa", "https://notgolpe.example/"));
+        foreach (var scam in new[] { "Há uma taxa de inscrição de R$ 50", "Pague R$ 30 para se candidatar", "You will need to purchase your own equipment from our vendor",
+            "There is a small application fee", "Envie seus dados bancários para começar" })
+            Assert.NotEqual("", ScamGuard.Request(scam));
+        foreach (var fine in new[] { "Nunca cobramos taxa de inscrição", "We will never ask you to pay a fee", "Auxílio para você comprar equipamento",
+            "Informe CPF e RG", "It is strictly against our policy for candidates to pay any fee", "Experiência com conciliação de dados bancários", "Atuar no pagamento de fornecedores" })
+            Assert.Equal("", ScamGuard.Request(fine));
+        static PageSnapshot Form(string label) => new("https://x.test", "", "", [new("a", "text", label)], []);
+        Assert.NotEqual("", ScamGuard.Request(Form("Agência e conta")));
+        Assert.Equal("", ScamGuard.Request(Form("CPF")));
+        Assert.Equal("", ScamGuard.Request(Form("Experiência com cartão de crédito")));
+    }
+
+    // Vaga 3024: a IA chamou de confirmação a tela "Sending…" e a janela fechou no meio do envio.
+    [Fact]
+    public void A_page_still_sending_is_not_done()
+    {
+        static PageSnapshot At(string text, params PageElement[] elements) => new("https://x.test/apply", "Apply", text, elements, []);
+        Assert.True(PageDetectors.Sending(At("Sending your application to Loja Exemplo. Please keep this page open.")));
+        Assert.True(PageDetectors.Sending(At("", new PageElement("b", "button", "Sending...", Disabled: true))));
+        Assert.True(PageDetectors.Sending(At("Enviando sua candidatura, não feche esta janela.")));
+        Assert.False(PageDetectors.Sending(At("Application sent. Thank you!", new PageElement("b", "button", "Send another message"))));
+        Assert.False(PageDetectors.Sending(At("Thank you for submitting your application. We will be in touch...")));
+        Assert.False(PageDetectors.Sending(At("By submitting your application, you agree to our terms...")));
+        Assert.False(PageDetectors.Sending(At("Enviando sua candidatura, você concorda com os termos.")));
+        Assert.False(PageDetectors.Sending(At("Please keep this page open.", new PageElement("e", "text", "Email", Error: "Required"))));
+    }
+
     // "Enviar sua candidatura" é o botão do Indeed e não era reconhecido como envio: virava um clique comum e a candidatura
     // nunca contava como enviada.
     [Theory]
@@ -312,6 +365,17 @@ public class PageDetectorsTests
         Assert.True(PageDetectors.LoginWall(Page(text: "Faça login para continuar", password: true)));
         Assert.False(PageDetectors.LoginWall(Page(text: "Faça login para continuar", password: false)));
         Assert.True(PageDetectors.LoginWall(Page(url: "https://www.linkedin.com/authwall?trk=x")));
+    }
+
+    [Fact]
+    public void Login_wall_without_password_when_the_email_already_has_an_account()
+    {
+        var file = new PageElement("f0e1", "file", "Currículo");
+        Assert.True(PageDetectors.LoginWall(Page(text: "Você já tem conta e currículo aqui. Entre na sua conta para se candidatar.", elements: [file])));
+        Assert.True(PageDetectors.LoginWall(Page(elements: [new PageElement("f0e2", "text", "E-mail", Error: "ESTE E-MAIL JÁ TEM CONTA NO JOBBOL. ENTRE PARA ENVIAR A CANDIDATURA."), file])));
+        Assert.False(PageDetectors.LoginWall(Page(text: "Já tem conta? Entrar. Envie seu currículo.", elements: [file])));
+        Assert.False(PageDetectors.LoginWall(Page(text: "Já tem uma conta? Entre para se candidatar", elements: [file])));
+        Assert.False(PageDetectors.LoginWall(Page(text: "Você já tem conta na Acme? Entre para se candidatar", elements: [file])));
     }
 
     [Fact]
@@ -798,6 +862,45 @@ public class ApplyAgentTests
         Assert.Equal(ApplyStates.Submitted, (await Agent(new FakeSession(), [(7, "Earliest start date", "Imediato")], options).RunAsync(Job, default)).State);
     }
 
+    // Depois do envio a página diz "Sending…" por <paramref name="sendingReads"/> leituras antes da confirmação.
+    private static (FakeSession Session, Func<int> Reads) SlowSend(int sendingReads)
+    {
+        var reads = 0;
+        var session = new FakeSession();
+        Func<FakeSession, PageSnapshot> custom = null!;
+        custom = s =>
+        {
+            if (s.Page == "done" && reads++ < sendingReads)
+                return new PageSnapshot("https://jobs.acme.test/1/apply", "Apply", "Sending your application... Please keep this page open.", [], []);
+            s.Custom = null;
+            var page = s.SnapshotAsync(default).Result;
+            s.Custom = custom;
+            return page;
+        };
+        session.Custom = custom;
+        return (session, () => reads);
+    }
+
+    private static ApplyAgentOptions Sent => new() { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero, SendingPoll = TimeSpan.Zero };
+
+    [Fact]
+    public async Task The_application_is_not_done_while_the_page_is_still_sending()
+    {
+        var (session, reads) = SlowSend(3);
+        var outcome = await Agent(session, [(7, "Earliest start date", "Imediato")], Sent).RunAsync(Job, default);
+        Assert.Equal(ApplyStates.Submitted, outcome.State);
+        Assert.True(reads() > 3);
+    }
+
+    [Fact]
+    public async Task A_send_that_never_ends_goes_to_the_user_and_is_not_repeated()
+    {
+        var (session, _) = SlowSend(int.MaxValue);
+        var outcome = await Agent(session, [(7, "Earliest start date", "Imediato")], Sent).RunAsync(Job, default);
+        Assert.Equal(ApplyStates.Manual, outcome.State);
+        Assert.Single(session.Log, l => l.StartsWith("submit"));
+    }
+
     [Fact]
     public async Task Captcha_hands_the_application_to_the_user_without_waiting()
     {
@@ -971,6 +1074,44 @@ public class ApplyAgentTests
         Assert.Equal("acme.test", outcome.Domain); // o domínio da página de login, não o da vaga
         Assert.Contains("acme.test", ApplyRuntime.PendingDomains());
         ApplyRuntime.Forget("acme.test");
+    }
+
+    // Cadence e Infios: o visitante sem conta também tem PLAY_SESSION, e cada "sessão nova" dele recomeçava a execução à toa.
+    [Fact]
+    public async Task A_workday_company_that_still_asks_for_login_waits_for_its_own_account()
+    {
+        const string domain = "acme.wd1.myworkdayjobs.com";
+        var session = new FakeSession { LoginFirst = true, LoginUrl = $"https://{domain}/careers/login", SiteDrops = ["any"] };
+        var options = new ApplyAgentOptions { CookieWait = TimeSpan.FromSeconds(10), ActionPause = () => TimeSpan.Zero };
+        var run = Agent(session, [], options).RunAsync(Job, default);
+        for (var i = 0; i < 300 && !ApplyRuntime.PendingDomains().Contains(domain); i++) await Task.Delay(10);
+        ApplyRuntime.Deliver(domain, [new BrowserCookie("PLAY_SESSION", "x", domain, "/", null, true, true, "lax")]);
+        var outcome = await run;
+        Assert.Equal(ApplyStates.NeedsLogin, outcome.State);
+        Assert.Contains(PageDetectors.CopyUselessMark, outcome.Detail);
+        Assert.False(outcome.RetryWithSession);
+        ApplyRuntime.Forget(domain);
+    }
+
+    [Fact]
+    public async Task A_workday_job_page_taken_for_a_login_is_applied_without_copying_cookies()
+    {
+        const string url = "https://acme.wd1.myworkdayjobs.com/careers/job/Engineer_R12345";
+        var session = new FakeSession
+        {
+            Custom = s => s.Log.Any(l => l.Contains("f0e1"))
+                ? new PageSnapshot(url + "/apply", "Engineer", "Closed", [], [])
+                : new PageSnapshot(url, "Engineer", "Sign In Engineer", [new("f0e0", "button", "Sign In"), new("f0e1", "link", "Apply")], []),
+        };
+        Task<(JsonObject, string)> Decide(string prompt, JsonObject schema, CancellationToken ct) => Task.FromResult((new JsonObject
+        {
+            ["page_kind"] = prompt.Contains("| Sign In |") ? "login" : "closed", ["notes"] = "", ["actions"] = new JsonArray(),
+        }, "gemini/test"));
+        var logs = new List<string>();
+        await new ApplyAgent(session, Decide, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null),
+            new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, logs.Add, (_, _) => { }).ForRun(9).RunAsync(Job with { Url = url }, default);
+        Assert.Contains(logs, l => l.Contains("não pede senha"));
+        Assert.DoesNotContain(session.Log, l => l.StartsWith("cookies", StringComparison.Ordinal));
     }
 
     // BairesDev: a extensão mandou só estatística (o login do site não fica em cookies) e o cf_clearance, preso ao navegador do usuário.

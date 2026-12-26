@@ -34,6 +34,14 @@ public static partial class PageDetectors
     [GeneratedRegex(@"/(login|signin|sign-in|log-in|auth|authwall|uas/login|account/login|entrar|session/new)(\b|/|\?|$)", RegexOptions.IgnoreCase)]
     private static partial Regex LoginUrl();
 
+    // Jobbol deslogado: nenhum campo de senha (o acesso é por link no e-mail), só o aviso de que o e-mail já tem conta e que é preciso
+    // entrar para enviar. As duas frases juntas: "já tem conta? entre" solto é convite, não bloqueio.
+    [GeneratedRegex(@"(e-?mail|voc[êe]) j[áa] tem (uma )?conta(?![^.!]{0,60}\?)", RegexOptions.IgnoreCase)]
+    private static partial Regex AccountExistsText();
+
+    [GeneratedRegex(@"entr(e|ar) (na (sua )?conta )?para (se candidatar|enviar (a |sua )?candidatura)", RegexOptions.IgnoreCase)]
+    private static partial Regex LoginToApplyText();
+
     [GeneratedRegex(@"\b(apply|candidat|inscrev|inscri[çc][ãa]o|aplicar|postular|easy apply)", RegexOptions.IgnoreCase)]
     private static partial Regex ApplyLabel();
 
@@ -110,7 +118,7 @@ public static partial class PageDetectors
         return key.Length < 8 || !Text.NormalizeText(page.Title + " " + Text.Take(page.Text, 3000)).Contains(key[..Math.Min(key.Length, 30)], StringComparison.Ordinal);
     }
 
-    [GeneratedRegex(@"sem (cadastro|login|conta|se cadastrar)|como convidado|guest|without (an )?(account|login|signing in)|continu(e|ar) sem|(enviar|anexar|carregar|subir|usar) (o |seu |meu )?(pr[óo]prio )?curr[íi]culo|upload (your |a )?(own )?(resume|cv)|use (my|your) (own )?(resume|cv)|apply with (your )?(resume|cv)|candidatura r[áa]pida|candidatar-se sem", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"sem (cadastro|login|conta|se cadastrar)|como convidado|guest|without (an )?(account|login|signing in)|continu(e|ar) sem|(enviar|anexar|carregar|subir|usar) (o |seu |meu )?(pr[óo]prio )?curr[íi]culo|upload (your |a )?(own )?(resume|cv)|use (my|your) (own )?(resume|cv)|apply with (your )?(resume|cv)|candidatura r[áa]pida|candidatar-se sem|candidatar-se manualmente|apply manually", RegexOptions.IgnoreCase)]
     private static partial Regex GuestLabel();
 
     /// <summary>Caminho sem login oferecido na própria página (enviar o próprio currículo, continuar sem conta): o login é opcional.</summary>
@@ -125,6 +133,9 @@ public static partial class PageDetectors
     public static bool LoginWall(PageSnapshot page)
     {
         if (page.Url.Contains("linkedin.com/authwall", StringComparison.OrdinalIgnoreCase)) return true;
+        // Antes da saída sem login: o formulário bloqueado continua mostrando o campo de anexar currículo.
+        var shown = Text.Take(page.Text, 6000) + " " + string.Join(' ', page.Elements.Select(e => e.Error).Where(e => e.Length > 0).Distinct());
+        if (AccountExistsText().IsMatch(shown) && LoginToApplyText().IsMatch(shown)) return true;
         if (!page.HasPasswordField || GuestOption(page) is not null) return false;
         return LoginUrl().IsMatch(page.Url) || LoginText().IsMatch(page.Title) || LoginText().IsMatch(Text.Take(page.Text, 3000))
             || page.Elements.Any(e => e.Kind == "button" && LoginText().IsMatch(e.Label));
@@ -133,6 +144,18 @@ public static partial class PageDetectors
     /// <summary>Botão ou link que envia a candidatura, ainda na tela e clicável. Numa confirmação de verdade ele não existe mais.</summary>
     public static PageElement? SubmitButton(PageSnapshot page) =>
         page.Elements.FirstOrDefault(e => e.Kind is "button" or "link" && !e.Disabled && e.Label.Length <= 80 && ActionValidator.LooksLikeSubmit(e.Label));
+
+    [GeneratedRegex(@"(?<!\b(for|by|when|after|before|upon|por|ao) )\b((sending|submitting) (your |the |my )?application|enviando (a |sua |a sua )?candidatura)[^.!?…\n]{0,60}(\.{3}|…)|keep this (page|window|tab) open|do(n'?t| not) close (this|the) (page|window|tab)|n[ãa]o feche (est[ae]|a) (p[áa]gina|janela|aba|guia)", RegexOptions.IgnoreCase)]
+    private static partial Regex SendingText();
+
+    [GeneratedRegex(@"^\W*(sending|submitting|enviando)\s*(\.{2,}|…)?\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex SendingLabel();
+
+    /// <summary>O envio ainda está em andamento ("Sending…", "keep this page open"): fechar a janela agora pode perder a candidatura (vaga 3024).</summary>
+    public static bool Sending(PageSnapshot page) =>
+        // Com erro de campo na tela o envio foi recusado, não está em andamento.
+        page.Elements.All(e => e.Error.Length == 0)
+        && (SendingText().IsMatch(Text.Take(page.Text, 6000)) || page.Elements.Any(e => e.Kind == "button" && SendingLabel().IsMatch(e.Label)));
 
     /// <summary>
     /// A página mostra a mensagem de candidatura enviada, sem mais campo obrigatório para preencher e sem o botão de envio na tela
@@ -214,7 +237,36 @@ public static partial class PageDetectors
         "com.co", "com.pe", "com.cl", "co.za", "com.sg", "com.hk", "com.tr", "com.pt", "co.il", "co.kr",
     ];
 
+    [GeneratedRegex(@"\bvoc[êe] j[áa] se candidatou (a|para) (est[ea]|ess[ea]) (cargo|vaga|posi[çc][ãa]o)|\byou(['’]ve| have)? already applied (for|to) this (job|position|role)", RegexOptions.IgnoreCase)]
+    private static partial Regex AlreadyAppliedText();
+
+    /// <summary>A página é o aviso de que a candidatura já existe: a frase na tela e nenhum campo para preencher.</summary>
+    public static bool AlreadyApplied(PageSnapshot page) =>
+        AlreadyAppliedText().IsMatch(Text.Take(page.Text, 3000)) && !page.Elements.Any(e => e.Kind is "text" or "textarea" or "file" or "select" or "radio");
+
+    /// <summary>Chave (<see cref="SiteKey"/>) de um site em que cada empresa exige conta própria: hoje, o Workday.</summary>
+    public static bool PerCompanyAccount(string domain) => domain.EndsWith(".myworkdayjobs.com", StringComparison.Ordinal);
+
+    /// <summary>Marca do aviso em que copiar a sessão não adiantou: a chegada de cookies novos não recomeça essa execução.</summary>
+    public const string CopyUselessMark = "a sessão do seu navegador não serviu";
+
+    public static string OwnAccountNotice(string domain) =>
+        $"cada empresa no Workday tem conta própria e {CopyUselessMark}: entre ou crie a conta em {domain} pelo \"Entrar no navegador da automação\"";
+
     /// <summary>O domínio registrável de um endereço ("jobs.acme.com.br" → "acme.com.br"): é por ele que os cookies são pedidos à extensão.</summary>
+    public static string SiteKey(string url)
+    {
+        // No Workday cada empresa (cada endereço) tem conta e sessão próprias: tratar todas como um site só acordava a Cadence com o login da RELX.
+        var domain = RegistrableDomain(url);
+        return domain == "myworkdayjobs.com" && HostOf(url) is { Length: > 0 } host ? host : domain;
+    }
+
+    [GeneratedRegex(@"myworkdayjobs\.com/.*?_(?<req>(?:JR|R|JREQ-)?-?\d{4,})(?:-\d{1,2})?(?=/|\?|$)", RegexOptions.IgnoreCase)]
+    private static partial Regex WorkdayRequisition();
+
+    /// <summary>Número da vaga no endereço do Workday (<c>…_R122009/apply</c>); vazio em outros sites.</summary>
+    public static string Requisition(string url) => WorkdayRequisition().Match(url) is { Success: true } match ? match.Groups["req"].Value : "";
+
     public static string RegistrableDomain(string url)
     {
         var host = HostOf(url);

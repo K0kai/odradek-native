@@ -7,7 +7,7 @@ using Odradek.Core.Data;
 
 namespace Odradek.Core.Engines;
 
-/// <summary>Currículo para a vaga, só a pedido do usuário. Não troca o currículo anexado nas candidaturas nem muda o status da vaga.</summary>
+/// <summary>Currículo para a vaga: a pedido, ou na candidatura automática pedida com currículo sob medida. Não muda o status da vaga.</summary>
 public sealed partial class TriageService
 {
     public sealed record SavedResume(string Body, IReadOnlyList<string> Notes);
@@ -17,6 +17,21 @@ public sealed partial class TriageService
         using var connection = db.Open();
         var row = connection.QueryFirstOrDefault<(string Body, string Notes)?>("SELECT body, notes FROM tailored_resumes WHERE job_id=@jobId", new { jobId });
         return row is { } r ? new SavedResume(r.Body, JsonSerializer.Deserialize<string[]>(r.Notes) ?? []) : null;
+    }
+
+    /// <summary>
+    /// Um gravado com linhas no outro idioma (gerado antes da tradução) é refeito; se tem edições suas, a candidatura para em vez de apagá-las.
+    /// </summary>
+    public bool TailoredResumeOutdated(long jobId, string body)
+    {
+        using var connection = db.Open();
+        var row = connection.QueryFirstOrDefault<(string Language, string Created, string Updated)?>(
+            "SELECT language, created_at, updated_at FROM tailored_resumes WHERE job_id=@jobId", new { jobId });
+        if (row is not { Language: "pt" or "en" } saved) return false;
+        // "Objetivo:" leva o título da vaga como ele veio.
+        if (!body.Split('\n').Any(line => !line.StartsWith("Objective:") && !line.StartsWith("Objetivo:") && TailoredResume.Foreign(line, saved.Language))) return false;
+        return saved.Created == saved.Updated ? true
+            : throw new TriageValidationException("O currículo gravado, com as suas edições, tem linhas em outro idioma. Corrija em “Currículo para a vaga” ou use “Gerar de novo”.");
     }
 
     /// <summary>Grava o texto editado na prévia.</summary>
@@ -38,7 +53,7 @@ public sealed partial class TriageService
             sourceText = string.Join('\n', connection.Query<string>("SELECT COALESCE(extracted_text,'') FROM resumes"));
         }
         if (job is null) throw new TriageValidationException("Vaga não encontrada.");
-        var language = job.Language ?? "";
+        var language = Collector.LanguageDetector.IsOther(job.Title + "\n" + job.Description) ? "en" : job.Language ?? "";
         if (language is not ("pt" or "en")) throw new TriageValidationException("Idioma da vaga incerto. Corrija o idioma antes de gerar o currículo.");
         if (string.IsNullOrWhiteSpace(job.Description)) throw new TriageValidationException("Vaga sem descrição: não há o que usar para montar o currículo.");
         var bundle = ResumeData.MergedProfile(db, language)
@@ -63,7 +78,7 @@ public sealed partial class TriageService
         {
             reply = await callJson(request, TailoredResume.Schema(), 8192, null, ct, answer =>
             {
-                var reason = TailoredResume.Thin(profile, answer);
+                var reason = TailoredResume.Thin(profile, answer) ?? TailoredResume.Mixed(answer, language);
                 if (reason is not null && answer["roles"] is JsonArray { Count: > 0 }) thin = (JsonObject)answer.DeepClone();
                 return reason;
             });
@@ -72,6 +87,12 @@ public sealed partial class TriageService
         {
             reply = thin;
         }
+        try
+        {
+            var translation = await callJson(TailoredResume.TranslationPrompt(profile, reply, language), TailoredResume.TranslationSchema(), 8192, null, ct, _ => null);
+            TailoredResume.Translate(profile, reply, translation);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { } // sem tradução, a conferência tira as linhas no outro idioma
         var document = TailoredResume.Build(profile, reply, cfg, language, sourceText, $"{job.Title} {Text.StripTags(job.Description)}", job.Title ?? "");
 
         var (finalProvider, finalModel) = AiClient.SplitModelLabel(provider, used);

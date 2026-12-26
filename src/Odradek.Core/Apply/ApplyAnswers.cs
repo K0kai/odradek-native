@@ -61,18 +61,34 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
     /// <summary>A vaga da candidatura em curso: acompanha a pergunta de salário.</summary>
     public ApplyJob? Job { get; set; }
 
+    private IReadOnlyList<string>? _formContracts;
+
+    /// <summary>País e cidades do candidato, para saber se a vaga é no exterior. Sem país, nenhuma é.</summary>
+    public string HomeCountry { get; set; } = "";
+    public IReadOnlyList<string> HomeCities { get; set; } = [];
+
+    // Na dúvida (local sem o país, como "Austin, TX" ou "Remote") conta como exterior: o custo é só perguntar de novo.
+    private bool Abroad(ApplyJob job) =>
+        HomeCountry.Length > 0 && !Geo.LocationInCountries(job.Location, [HomeCountry]) && !Geo.InArea(job.Location, HomeCities);
+
     /// <summary>Pergunta como o usuário a vê: o rótulo do campo e, no salário, a vaga com senioridade, contratação e moeda.</summary>
     public string QuestionText(PageElement element)
     {
         var label = Text.Take(element.Label.Trim(), 600);
         // A vaga entra na própria pergunta: assim a resposta salva vale só para ela, nunca para a próxima.
-        return Job is { } job && label.Length > 0 && SensitiveFields.IsSalary(element) ? $"{label}\n{SensitiveFields.SalaryContext(job, label)}" : label;
+        if (Job is not { } job || label.Length == 0) return label;
+        // "Autorizado a trabalhar no país da vaga?" tem resposta diferente em cada país: no exterior a resposta salva vale só para a vaga.
+        if (ActionValidator.IsWorkAuthorization(label) && Abroad(job))
+            return $"{label}\nVaga #{job.JobId}: {Text.Take(job.Title, 120)} — {Text.Take(job.Company, 80)} ({Text.Take(job.Location, 80)})";
+        if (SensitiveFields.IsContractChoice(element)) return $"{label}\nVaga #{job.JobId}: {Text.Take(job.Title, 120)} — {Text.Take(job.Company, 80)}";
+        return SensitiveFields.IsSalary(element) ? $"{label}\n{SensitiveFields.SalaryContext(job, label, _formContracts)}" : label;
     }
 
     public async Task<(List<Answered> Answered, List<OpenQuestion> Open)> ResolveAsync(IReadOnlyList<PageElement> elements, string jobBlock, CancellationToken ct)
     {
         var answered = new List<Answered>();
         var open = new List<OpenQuestion>();
+        _formContracts = elements.FirstOrDefault(SensitiveFields.IsContractChoice)?.OptionList;
         foreach (var element in elements)
         {
             // Obrigatório para o site ou com o erro dele na tela: o campo que o site não marca ('* obrigatório' no fim do rótulo) e recusa continua segurando a página.
@@ -97,9 +113,11 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 open.Add(new OpenQuestion(element.Id, question, element.OptionList, needed));
                 continue;
             }
-            if (SensitiveFields.IsSalary(element) || SensitiveFields.IsOwnCompensation(question))
+            if (SensitiveFields.IsSalary(element) || SensitiveFields.IsContractChoice(element) || SensitiveFields.IsOwnCompensation(question)
+                || SensitiveFields.IsSkillLevel(element))
             {
-                // Pretensão salarial, salário e benefícios atuais ou do último emprego: sempre você, vaga a vaga.
+                // Pretensão salarial, salário e benefícios atuais ou do último emprego: sempre você, vaga a vaga. O nível de cada habilidade
+                // também: eliminatório, o Assistente respondia "Avançado" (vaga 3007). A sua resposta, já salva, vale antes daqui.
                 open.Add(new OpenQuestion(element.Id, question, element.OptionList, true));
                 continue;
             }
@@ -144,9 +162,15 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
                 continue;
             }
-            if (SensitiveFields.IsPersonalTies(question))
+            if (SensitiveFields.IsSecurityClearance(question))
             {
-                // Parentes ou conhecidos na empresa, indicação: só a sua resposta, que fica salva.
+                // Credencial de segurança é declaração legal que o perfil não traz: só a sua resposta, que fica salva.
+                open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
+                continue;
+            }
+            if (SensitiveFields.IsPersonalTies(question) || SensitiveFields.IsParentName(question))
+            {
+                // Parentes ou conhecidos na empresa, indicação, nome dos pais: só a sua resposta, que fica salva.
                 open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
                 continue;
             }
@@ -197,12 +221,25 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 if (required || element.Kind is "textarea" || element.OptionList.Count > 0) open.Add(new OpenQuestion(element.Id, question, element.OptionList, required));
                 continue;
             }
+            // "Não" a conhecimento ou experiência nunca é preenchido sozinho: o modelo negava React e Docker que o currículo cita (HST, vaga 2957).
+            if (IsYesNo(element) && SensitiveFields.IsSkillQuestion(question) && ActionValidator.Fold(text) is "no" or "nao")
+            {
+                open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
+                continue;
+            }
             answered.Add(new Answered(action, question, text, $"assistant:{reply.Model}"));
         }
         // Caixas de uma pergunta de múltipla escolha: quem responde pode marcar várias.
         var multiple = elements.Where(e => e.Kind == CheckboxGroups.Multi).Select(e => e.Id).ToHashSet(StringComparer.Ordinal);
         if (multiple.Count > 0) open = open.Select(q => multiple.Contains(q.ElementId) ? q with { Multiple = true } : q).ToList();
         return (answered, open);
+    }
+
+    private static bool IsYesNo(PageElement element)
+    {
+        if (element.Kind == "checkbox") return true;
+        var options = element.OptionList.Where(o => ActionValidator.WithoutPlaceholder("select", o).Length > 0).Select(ActionValidator.Fold).ToList();
+        return options.Count == 2 && options.All(o => o is "yes" or "no" or "sim" or "nao");
     }
 
     private const int MaxListedChoices = 60;
@@ -231,6 +268,8 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
             options += "\n\nThis asks which position the candidate is applying for: reply with the title of the job above, without location, company or codes. Never reply with an employer name.";
         if (element.Kind == "textarea" && SensitiveFields.IsSummary(element.Label))
             options += "\n\nThis asks for a written summary of qualifications (category C, not a specific fact): write 3 to 5 sentences in the candidate's voice, only with experience, skills and education stated in the context, most relevant to this job first. Do not reply FALTA/MISSING.";
+        if (IsYesNo(element) && SensitiveFields.IsSkillQuestion(element.Label) && !SensitiveFields.IsYears(element))
+            options += "\n\nReply Yes when the context shows the candidate used what is asked (listed skills, jobs and projects count; adjectives such as \"solid\" or \"sólido\" need no literal statement; for a list of technologies, most of them are enough). If the context does not show it, reply MISSING instead of an option. Never reply No.";
         // Sem isto a mesma resposta recusada volta igual.
         if (element.Error.Length > 0 && element.Value.Length > 0)
             options += $"\n\nThe form rejected the value \"{Text.Take(element.Value, 200)}\" with the message \"{element.Error}\". Reply with the same information in the format the field accepts (often digits only).";
@@ -275,6 +314,8 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
     /// <summary>Transforma a resposta em ação para o campo; <c>null</c> se ela não cabe (opção que não existe).</summary>
     public static ApplyAction? ToAction(PageElement element, string answer)
     {
+        // "Please Select" devolvido como resposta não é escolha: o campo ficava vazio e ninguém perguntava.
+        if (element.Kind is "select" or "radio" or "combobox" && ActionValidator.WithoutPlaceholder("select", answer.Trim()).Length == 0) return null;
         switch (element.Kind)
         {
             case "checkbox":

@@ -24,6 +24,12 @@ public sealed class ApplyAgentOptions
     public bool ConfirmBeforeSubmit { get; init; } = true;
     public bool SubmitApproved { get; init; }
     public bool AllowConsent { get; init; }
+    /// <summary>Empresas e domínios bloqueados (<see cref="ScamGuard"/>).</summary>
+    public string Blocklist { get; init; } = "";
+    /// <summary>Você pediu de novo uma candidatura parada por pedido de dinheiro ou de banco: os avisos do texto não param mais.</summary>
+    public bool RequestsReviewed { get; init; }
+    /// <summary>Começo das respostas que o Assistente já deu a esta vaga: um rascunho restaurado pelo site é respondido de novo.</summary>
+    public IReadOnlyList<string> PreviousAnswers { get; init; } = [];
     /// <summary>Descartar a vaga cujo formulário só aceita quem mora num lugar onde o candidato não mora.</summary>
     public bool DiscardIneligible { get; init; } = true;
     public int StallRepeats { get; init; } = 3;
@@ -33,10 +39,12 @@ public sealed class ApplyAgentOptions
     /// <summary>Quanto a candidatura espera você resolver um captcha na janela da automação (zero = não mostra a janela).</summary>
     public TimeSpan CaptchaWait { get; init; } = TimeSpan.FromMinutes(10);
     public TimeSpan CaptchaPoll { get; init; } = TimeSpan.FromSeconds(2);
+    /// <summary>Intervalo entre as leituras enquanto a página ainda diz que está enviando; no máximo <see cref="ApplyAgent.MaxSendingPolls"/>.</summary>
+    public TimeSpan SendingPoll { get; init; } = TimeSpan.FromSeconds(3);
 }
 
 /// <summary>O que o agente sabe da vaga.</summary>
-public sealed record ApplyJob(long JobId, long RunId, string Title, string Company, string Url, string Description);
+public sealed record ApplyJob(long JobId, long RunId, string Title, string Company, string Url, string Description, string Location = "");
 
 /// <summary>
 /// O laço de uma candidatura: abre a vaga, e a cada passo confere captcha, login e confirmação (sem IA), preenche o que o motor da extensão
@@ -152,21 +160,17 @@ public sealed class ApplyAgent(
         return true;
     }
 
-    /// <summary>
-    /// Na Sólides o formulário é o currículo salvo do candidato: a carta não vai para o resumo, e um campo já preenchido (sem erro, e não
-    /// por esta execução) não é reescrito.
-    /// </summary>
-    private string? ProtectedProfileWrite(ApplyAction action, PageSnapshot page)
+    /// <summary>No currículo salvo da Sólides só se escreve o que é da vaga; a pretensão já gravada só muda pela sua resposta.</summary>
+    private static string? ProtectedProfileWrite(ApplyAction action, PageSnapshot page)
     {
-        if (action.Op is not ("fill" or "choose") || PageDetectors.RegistrableDomain(page.Url) != "solides.com.br" || page.Find(action.Id) is not { } element) return null;
-        var letter = facts.FirstOrDefault(f => f.Id == "cover_letter")?.Value;
-        if (ActionValidator.Fold(element.Label).Contains("resumo", StringComparison.Ordinal)
-            && (action.Source.Contains("cover_letter", StringComparison.Ordinal) || letter is { Length: > 0 } && action.Value.Trim() == letter.Trim()))
-            return "a carta de apresentação não vai para o resumo do currículo";
-        return element.Value.Trim().Length > 0 && element.Error.Length == 0 && !_own.Contains(FieldKey(page, action.Id))
+        if (!SolidesResume.OnResume(page.Url) || page.Find(action.Id) is not { } element) return null;
+        if (SolidesResume.Refusal(action.Op, element) is { } why) return why;
+        return action.Op == "fill" && element.Value.Trim().Length > 0 && element.Error.Length == 0 && action.Source != "user"
             ? "já está preenchido no seu currículo do site" : null;
     }
 
+    private string _submittedPrint = "";
+    private string _requisition = "";
     private bool _dumpedStall;
 
     /// <summary>Todo travamento guarda a página e a lista de controles lidos: sem isso, cada falha nova exige outro build só para vê-la.</summary>
@@ -307,7 +311,11 @@ public sealed class ApplyAgent(
         }
         log($"Resgate não resolveu: {result.Summary}");
         // IA fora do ar sem nada destravado: a fila tenta de novo mais tarde. Depois do envio não: recomeçar podia enviar duas vezes.
-        if (result.Outage is { } outage && !_submitClicked) throw outage;
+        if (result.Outage is { } outage && !_submitClicked)
+        {
+            await DumpStalledAsync(ct); // a fila volta para "pendente" sem passar por Outcome: sem isto a página que travou se perde
+            throw outage;
+        }
         return (false, null, $"; resgate com a IA: {result.Summary}");
     }
 
@@ -335,6 +343,8 @@ public sealed class ApplyAgent(
 
     private int _captchaHandoffs;
     private DateTime _started;
+
+    public const int MaxSendingPolls = 40;
 
     /// <summary>
     /// O captcha vai para você na própria janela da automação: ela aparece na tela, a candidatura espera (com a página aberta) até o desafio
@@ -404,6 +414,45 @@ public sealed class ApplyAgent(
             await session.SettleAsync(options.Settle, ct);
             var page = await session.SnapshotAsync(ct);
 
+            // Depois do envio, nada é concluído (nem a janela fechada) enquanto a página disser que ainda está enviando.
+            if (submits > 0 && PageDetectors.Sending(page))
+            {
+                log("Envio em andamento: esperando a página terminar");
+                for (var poll = 0; poll < MaxSendingPolls && PageDetectors.Sending(page); poll++)
+                {
+                    await Task.Delay(options.SendingPoll, ct);
+                    page = await session.SnapshotAsync(ct);
+                }
+                if (PageDetectors.Sending(page))
+                    return await Outcome(ApplyStates.Manual, "o envio não terminou: confira no site se a candidatura chegou antes de repetir", ct);
+            }
+
+            // Currículo da Sólides: depois de um envio, só se age de novo quando a tela mudar, senão o mesmo botão era clicado duas vezes.
+            if (submits > 0 && SolidesResume.OnResume(page.Url) && _submittedPrint.Length > 0)
+            {
+                for (var poll = 0; poll < MaxSendingPolls && page.Fingerprint() == _submittedPrint; poll++)
+                {
+                    await Task.Delay(options.SendingPoll, ct);
+                    page = await session.SnapshotAsync(ct);
+                }
+                if (page.Fingerprint() == _submittedPrint)
+                    return await Outcome(ApplyStates.Manual, "enviada, mas a página não mudou; confira no site se a candidatura chegou antes de repetir", ct);
+                _submittedPrint = "";
+            }
+
+            // O Workday liga vagas umas às outras: um clique errado levava ao formulário de outra vaga (vaga 3027).
+            if (PageDetectors.Requisition(page.Url) is { Length: > 0 } requisition)
+            {
+                if (_requisition.Length == 0) _requisition = requisition;
+                else if (!requisition.Equals(_requisition, StringComparison.OrdinalIgnoreCase))
+                    return await Outcome(ApplyStates.Manual, $"a página mudou para outra vaga ({requisition}, a desta candidatura é {_requisition}): nada foi enviado por ela", ct);
+            }
+
+            if (ScamGuard.Listed(options.Blocklist, job.Company, page.Url) is { Length: > 0 } banned)
+                return await Outcome(ApplyStates.Manual, $"{ScamGuard.Marker}: \"{banned}\" está na sua lista de bloqueio", ct);
+            if (!options.RequestsReviewed && ScamGuard.Request(page) is { Length: > 0 } demand)
+                return await Outcome(ApplyStates.Manual, $"{ScamGuard.Marker}: a página pede dinheiro ou dados bancários (\"{demand}\"). Só repita se tiver certeza", ct);
+
             if (PageDetectors.AffirmativeDeclaration(page))
                 return await Outcome(ApplyStates.Manual, "vaga afirmativa: continuar é declarar que você atende ao requisito; decida e conclua no seu navegador", ct);
 
@@ -425,6 +474,10 @@ public sealed class ApplyAgent(
                 && !page.Elements.Any(e => e.Error.Length > 0))
                 return await Outcome(ApplyStates.Submitted, "depois do envio o site levou para a lista de vagas (sem mensagem de confirmação)", ct, page.Url);
 
+            // O site diz que a candidatura já existe (Workday): não há formulário, e a IA tomava por confirmação até travar.
+            if (submits == 0 && PageDetectors.AlreadyApplied(page))
+                return await Outcome(ApplyStates.Manual, "o site diz que você já se candidatou a esta vaga; confira lá", ct, page.Url);
+
             // 3. Login: cookies da extensão uma vez por domínio; sem eles, o usuário entra no site pelo navegador dele.
             if (PageDetectors.LoginWall(page))
             {
@@ -436,7 +489,7 @@ public sealed class ApplyAgent(
             // 4. O motor da extensão preenche o que reconhece, uma vez por página, e só numa página que a IA já confirmou ser o formulário de
             //    candidatura (ele preenche tudo o que reconhece: numa página de produto, cairia no formulário de vendas e na newsletter).
             var print = page.Fingerprint();
-            if (_formPages.Contains(Path(page.Url)) && !prefilled.Contains(page.Url.Split('#')[0] + "|" + page.Elements.Count)
+            if (!SolidesResume.OnResume(page.Url) && _formPages.Contains(Path(page.Url)) && !prefilled.Contains(page.Url.Split('#')[0] + "|" + page.Elements.Count)
                 && page.Elements.Any(e => e.Kind is "text" or "textarea" or "select" && e.Value.Length == 0))
             {
                 prefilled.Add(page.Url.Split('#')[0] + "|" + page.Elements.Count);
@@ -494,10 +547,15 @@ public sealed class ApplyAgent(
             if (await TryRecipeClickAsync(page, step, ct)) continue;
 
             // 6b. A IA decide o passo.
-            var prompt = ApplyPrompt.Build(job.Title, job.Company, job.Url, page, facts, _history, options.AllowConsent, ApplyPrompt.SiteHint(page.Url));
-            var (reply, model) = await decide(prompt, ApplyPrompt.Schema(), ct);
-            _model = model;
-            var agentStep = RemapStaleClicks(ApplyPrompt.Parse(reply), page);
+            // Na etapa do currículo salvo da Sólides a IA não é chamada: nada lá é para escrever, e o botão é conhecido.
+            var agentStep = SolidesResume.Step(page);
+            if (agentStep is null)
+            {
+                var prompt = ApplyPrompt.Build(job.Title, job.Company, job.Url, page, facts, _history, options.AllowConsent, ApplyPrompt.SiteHint(page.Url));
+                var (reply, model) = await decide(prompt, ApplyPrompt.Schema(), ct);
+                _model = model;
+                agentStep = RemapStaleClicks(ApplyPrompt.Parse(reply), page);
+            }
             _pageKind = agentStep.PageKind;
             log($"Passo {step} ({agentStep.PageKind}): {agentStep.Notes}");
 
@@ -527,6 +585,15 @@ public sealed class ApplyAgent(
                     // Há um campo para enviar o currículo: o formulário segue sem login; a IA olha de novo com essa dica (no máximo 2 vezes).
                     _history.Add("login is optional here: the page has a resume upload field, so fill the application form without logging in");
                     continue;
+                case "login" when PageDetectors.PerCompanyAccount(PageDetectors.SiteKey(page.Url)) && !page.HasPasswordField
+                    && PageDetectors.ApplyButton(page) is { } entry && _guestTried.Add(entry.Id):
+                    // A página da vaga no Workday tem "Sign In" no cabeçalho e a IA toma por login. Copiar os cookies ali gravava uma sessão
+                    // anônima por cima do login feito no navegador da automação.
+                    log($"A IA viu um login, mas a página não pede senha e tem \"{Text.Take(entry.Label, 60)}\": seguindo por ele");
+                    _history.Add($"this is the job posting, not a login page: clicked [{entry.Id}] \"{Text.Take(entry.Label, 60)}\"");
+                    var entered = await session.ExecuteAsync(new ApplyAction("click", entry.Id), files, ct);
+                    if (!entered.Ok) log($"Falhou: click \"{Text.Take(entry.Label, 60)}\": {entered.Detail}");
+                    continue;
                 case "login":
                 {
                     var login = await HandleLoginAsync(page, jobUrl, triedCookies, ct);
@@ -534,6 +601,11 @@ public sealed class ApplyAgent(
                     continue;
                 }
                 case "confirmation" when submits > 0 && !page.Elements.Any(e => e.Required && e.Value.Length == 0 && e.Kind is "text" or "textarea"):
+                    // A palavra da IA não basta se a tela ainda está mudando: lê de novo antes de fechar.
+                    await session.SettleAsync(options.Settle, ct);
+                    await Task.Delay(options.SendingPoll, ct);
+                    var after = await session.SnapshotAsync(ct);
+                    if (after.Fingerprint() != page.Fingerprint() || PageDetectors.Sending(after)) continue;
                     return await Outcome(ApplyStates.Submitted, "a página confirmou a candidatura", ct, page.Url);
             }
 
@@ -541,7 +613,7 @@ public sealed class ApplyAgent(
             // qualquer envio nosso é, na prática, a revisão do formulário (o site pede para conferir e enviar): vale como formulário.
             var formPage = agentStep.PageKind is "form" or "review" || agentStep.PageKind is "confirmation" && submits == 0;
             if (formPage && await ResidenceBlockAsync(page, ct) is { } excluded) return await Outcome(ApplyStates.Cancelled, excluded, ct, ineligible: true);
-            if (formPage && _formPages.Add(Path(page.Url)))
+            if (formPage && _formPages.Add(Path(page.Url)) && !SolidesResume.OnResume(page.Url))
             {
                 var count = await session.PrefillAsync(prefillMessage, ct);
                 prefilled.Add(page.Url.Split('#')[0] + "|" + page.Elements.Count);
@@ -578,8 +650,48 @@ public sealed class ApplyAgent(
                 foreach (var element in page.Elements.Where(e => SensitiveFields.IsUsefulOptional(e) && !(e.Covered && page.Overlay.Length > 0)
                     && !_own.Contains(FieldKey(page, e.Id)) && _optionalTried.Add(FieldKey(page, e.Id))))
                     if (!checkedStep.ToAnswer.Contains(element)) checkedStep.ToAnswer.Add(element);
+                // Pretensão salarial com PJ/CLT ao lado: as duas vão juntas para você, mesmo com uma opção já marcada.
+                if (checkedStep.ToAnswer.Any(SensitiveFields.IsSalary))
+                    foreach (var element in page.Elements.Where(e => SensitiveFields.IsContractChoice(e) && !e.Disabled && !(e.Covered && page.Overlay.Length > 0)))
+                        if (!checkedStep.ToAnswer.Contains(element)) checkedStep.ToAnswer.Add(element);
+            }
+            if (SolidesResume.OnResume(page.Url))
+            {
+                // Currículo salvo: o que a IA ou o laço acima juntaram fora do que é da vaga não é respondido nem escrito.
+                checkedStep.ToAnswer.RemoveAll(e => !SolidesResume.JobField(e));
+                var missing = page.Overlay.Length == 0 ? SolidesResume.Missing(page) : [];
+                if (missing.Count > 0)
+                {
+                    // Campo salvo pode demorar a aparecer preenchido: só vale se continuar vazio numa segunda leitura.
+                    await session.SettleAsync(options.Settle, ct);
+                    await Task.Delay(options.SendingPoll, ct);
+                    missing = SolidesResume.Missing(await session.SnapshotAsync(ct));
+                }
+                if (missing.Count > 0)
+                    return await Outcome(ApplyStates.Manual, $"falta no seu currículo da Sólides: {string.Join(", ", missing.Take(5).Select(e => Text.Take(e.Label, 40)))}. Preencha no site e repita a candidatura", ct);
             }
             foreach (var rejected in checkedStep.Rejected) log($"Ignorado: {rejected}");
+            // Anexo que pede outro arquivo (foto de perfil, certificado) fica vazio; obrigatório, a candidatura vai para você. Vale mesmo
+            // quando a IA nem propõe o envio: senão ela só repete "Continuar" até travar.
+            if (formPage)
+            {
+                var other = page.Elements.Where(e => e.Kind == "file" && e.Value.Length == 0 && !e.Disabled && ActionValidator.UploadSlot(e.Label, "cover_letter").Length == 0);
+                if (other.FirstOrDefault(e => e.Required || e.Error.Length > 0) is { } demanded)
+                    return await Outcome(ApplyStates.Manual, $"o anexo obrigatório \"{Text.Take(demanded.Label, 80)}\" pede um arquivo que não é currículo nem carta", ct);
+            }
+            // Botão de envio desativado sem captcha reconhecido: os quadros ficam no log, para a falha não passar em silêncio.
+            if (formPage && page.Elements.Any(e => e.Disabled && e.Kind == "button" && ActionValidator.LooksLikeSubmit(e.Label)) && PageDetectors.Captcha(page).Length == 0)
+                log($"Envio desativado sem captcha reconhecido (resolvido: {(page.ChallengeSolved ? "sim" : "não")}; quadros visíveis: {string.Join(", ", page.FrameUrls.Where(PageDetectors.IsChallengeFrame).Select(PageDetectors.HostOf).DefaultIfEmpty("nenhum de desafio"))})");
+            // Envio travado só pelo captcha: o site deixa o botão desativado até a caixa ser marcada, o "submit" é recusado e o trecho
+            // de captcha do envio nunca seria alcançado (vaga 2944, Indeed).
+            if (formPage && agentStep.Actions.Any(a => a.Op is "submit" or "click" && page.Find(a.Id) is { Disabled: true } button && ActionValidator.LooksLikeSubmit(button.Label))
+                && ActionValidator.Blockers(page).Count == 0 && PageDetectors.Captcha(page) is { Length: > 0 } locked)
+            {
+                if (!await TryCaptchaAsync(locked, ct)) return await Outcome(ApplyStates.Manual, $"captcha ({locked}): continue no seu navegador", ct);
+                lastPrints.Clear();
+                idleSteps = 0;
+                continue;
+            }
             await DumpCoveredAsync(page, checkedStep.Rejected, ct);
             ShadowRecipes(page, checkedStep, failed);
 
@@ -603,9 +715,30 @@ public sealed class ApplyAgent(
                 if (at >= 0) ready[at] = ready[at] with { Op = "choose" };
                 else ready.Insert(0, new ApplyAction("choose", element.Id, element.Value));
             }
+            // Campo que sumiu sem substituto igual: perguntar agora sairia sem opções. Lê a página de novo (no máximo 2 vezes).
+            if (_rereads < 2)
+            {
+                var gone = false;
+                foreach (var element in checkedStep.ToAnswer)
+                    if (gone = !await session.PresentAsync(element.Id, ct)) break;
+                if (gone)
+                {
+                    _rereads++;
+                    log("O site remontou o formulário: lendo a página de novo");
+                    lastPrints.Clear();
+                    continue;
+                }
+            }
             // Caixas que são opções de uma mesma pergunta ("… — Sim" / "… — Não"): perguntadas como uma escolha só.
             var boxGroups = CheckboxGroups.Find(page);
             if (boxGroups.Count > 0) CheckboxGroups.Collapse(checkedStep.ToAnswer, boxGroups);
+            // Pergunta em inglês com um texto em português já na caixa (rascunho que o site guardou): responde de novo.
+            // O mesmo para a resposta que o app escreveu numa tentativa anterior desta vaga: as regras atuais valem para ela. Entra como
+            // obrigatória: sem resposta nova a pergunta é sua, nunca o texto velho enviado.
+            checkedStep.ToAnswer.AddRange(page.Elements.Where(e => e.Kind is "text" or "textarea" && !e.Disabled
+                && (e.Kind == "textarea" && StaleDraft(e) || OwnDraft(e, options.PreviousAnswers))
+                && !_written.ContainsKey(FieldKey(page, e.Id)) && !_own.Contains(FieldKey(page, e.Id)) && checkedStep.ToAnswer.All(a => a.Id != e.Id))
+                .Select(e => e with { Required = true }).ToList());
             if (checkedStep.ToAnswer.Count > 0)
             {
                 // Lista fechada não mostra as opções na leitura da página: abre para quem for responder (o Assistente ou você) escolher uma delas.
@@ -615,7 +748,9 @@ public sealed class ApplyAgent(
                 foreach (var element in checkedStep.ToAnswer)
                 {
                     // Lista que a abertura não leu, mas a tentativa de escolha leu: a pergunta sai com essas opções (vaga 2760).
-                    var listed = element.Kind == "combobox" && element.OptionList.Count == 0
+                    var several = element.Kind == "combobox" ? await session.MultiOptionsAsync(element.Id, ct) : [];
+                    var listed = several.Count > 0 ? element with { Kind = CheckboxGroups.Multi, Options = several }
+                        : element.Kind == "combobox" && element.OptionList.Count == 0
                         && (_offered.GetValueOrDefault(FieldKey(page, element.Id)) ?? await session.OptionsAsync(element.Id, ct)) is { Count: > 0 } found
                         ? element with { Options = found } : element;
                     var failures = _failures.GetValueOrDefault(FieldKey(page, element.Id));
@@ -675,6 +810,19 @@ public sealed class ApplyAgent(
                     var detail = $"{blocking.Count} pergunta(s) obrigatória(s) que o seu perfil não responde";
                     // O que já tem resposta vai para a página antes: o passo seguinte parte dela, e nada do que foi resolvido se perde.
                     foreach (var action in ready.Where(a => a.Op is not ("click" or "submit"))) await ActAsync(action, page, files, ct);
+                    // O que acabou de ser preenchido pode ter trocado o formulário (o país esconde o estado): pergunta só o que continua lá.
+                    if (_rereads < 2)
+                    {
+                        var after = await session.SnapshotAsync(ct);
+                        if (blocking.Any(q => page.Find(q.ElementId) is not null && after.Find(q.ElementId) is null))
+                        {
+                            _rereads++;
+                            log("Um campo perguntado sumiu depois do preenchimento: lendo a página de novo");
+                            lastPrints.Clear();
+                            continue;
+                        }
+                    }
+                    await DumpQuestionPageAsync(ct);
                     if (onQuestions is not null && options.QuestionWait > TimeSpan.Zero)
                     {
                         log($"{ApplyStates.Label(ApplyStates.Question)}: {detail} (esperando com a página aberta)");
@@ -742,8 +890,14 @@ public sealed class ApplyAgent(
                         if (PageDetectors.Captcha(await session.SnapshotAsync(ct)).Length > 0)
                             return await Outcome(ApplyStates.Manual, $"captcha ({formCaptcha}): continue no seu navegador", ct);
                     }
+                    if (StoredResumes.Indeed(current.Url) && files.ResumePath is { Length: > 0 } prepared
+                        && StoredResumes.WrongLanguage(current.Text, prepared, files.Tailored) is { Length: > 0 } wrong)
+                        return await Outcome(ApplyStates.Manual, $"o currículo na revisão é \"{Text.Take(wrong, 60)}\", e não o preparado para esta vaga ({System.IO.Path.GetFileName(prepared)}): troque no site antes de enviar", ct);
                     var approval = await ApproveAsync(ct);
                     if (approval is not null) return approval;
+                    // O token do captcha vale poucos minutos e a aprovação pode demorar mais que isso.
+                    if (PageDetectors.Captcha(await session.SnapshotAsync(ct)) is { Length: > 0 } expired && !await TryCaptchaAsync(expired, ct))
+                        return await Outcome(ApplyStates.Manual, $"captcha ({expired}): continue no seu navegador", ct);
                     submits++;
                     lock (_submitGate)
                     {
@@ -751,6 +905,7 @@ public sealed class ApplyAgent(
                         _submitClicked = true;
                     }
                     _submittedFrom = page.Url;
+                    _submittedPrint = current.Fingerprint();
                     stepsSinceSubmit = 0;
                     log("Enviando a candidatura");
                 }
@@ -776,9 +931,16 @@ public sealed class ApplyAgent(
     private async Task<bool> StoredResumeStepAsync(PageSnapshot page, List<PageElement> toAnswer, List<ApplyAction> ready, CancellationToken ct)
     {
         if (files.ResumePath is not { Length: > 0 } resumePath) return false;
+        var indeed = StoredResumes.Indeed(page.Url);
         var cards = StoredResumes.Cards(page);
-        var uploads = StoredResumes.UploadFields(page).Where(e => !e.Disabled).ToList();
-        if (cards is null && uploads.Count == 0) return false;
+        var uploads = indeed && !StoredResumes.IndeedResumeStep(page.Url) ? []
+            : StoredResumes.UploadFields(page).Where(e => !e.Disabled).ToList();
+        if (cards is null && uploads.Count == 0)
+        {
+            // Passo do currículo do Indeed sem nada reconhecido: fica a página para corrigir a leitura (o envio confere o idioma).
+            if (StoredResumes.IndeedResumeStep(page.Url)) await DumpResumePageAsync(ct);
+            return false;
+        }
         var uploadIds = uploads.Select(e => e.Id).ToHashSet(StringComparer.Ordinal);
         ready.RemoveAll(a => a.Op == "upload" && uploadIds.Contains(a.Id) || cards is not null && a.Id == cards.Id);
         if (cards is not null) toAnswer.RemoveAll(e => e.Id == cards.Id);
@@ -788,24 +950,10 @@ public sealed class ApplyAgent(
         {
             _resumeListLogged = true;
             if (cards is not null) log($"Currículos guardados no site: {string.Join(", ", cards.OptionList.Select(o => $"\"{Text.Take(o, 60)}\""))}");
-            else if (page.Elements.Any(e => e.Kind == "radio") && saveDiagnostic is not null)
-            {
-                // Há escolhas na tela, mas nenhuma lida como lista de currículos: a página fica guardada para corrigir a leitura.
-                try
-                {
-                    var html = await session.PageHtmlAsync(ct);
-                    if (html.Length > 0)
-                    {
-                        var name = $"pagina-curriculo-{DateTime.Now:yyyyMMdd-HHmmss}.html";
-                        saveDiagnostic(name, html);
-                        log($"Passo do currículo sem lista de currículos reconhecida: página guardada em {name} para diagnóstico");
-                    }
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException) { }
-            }
+            else if (indeed || page.Elements.Any(e => e.Kind == "radio")) await DumpResumePageAsync(ct);
         }
 
-        if (cards is not null && StoredResumes.Pick(cards, resumePath) is { } match)
+        if (cards is not null && StoredResumes.Pick(cards, resumePath, files.Tailored) is { } match)
         {
             if (StoredResumes.Selected(cards, match))
             {
@@ -828,12 +976,57 @@ public sealed class ApplyAgent(
         if (_resumeUploaded || uploads.Count == 0) return false;
         // Escolhas na tela que não foram lidas como a lista: os currículos podem estar lá sem serem reconhecidos. Enviar aqui criaria
         // uma cópia por vaga; o envio fica bloqueado e a escolha segue o caminho comum (a página ficou guardada para diagnóstico).
-        if (cards is null && page.Elements.Any(e => e.Kind == "radio")) return false;
+        // No Indeed o envio vai mesmo assim: sem ele segue o currículo que já vem marcado, talvez no outro idioma.
+        if (!indeed && cards is null && page.Elements.Any(e => e.Kind == "radio")) return false;
         log($"Currículo {wanted} ainda não está guardado no site: enviando uma vez (nas próximas vagas ele é escolhido na lista)");
         ready.Insert(0, new ApplyAction("upload", uploads[0].Id, "resume", "resume", uploads[0].Label));
         // O avanço espera o próximo passo: o site ainda processa o arquivo, e a leitura seguinte confere o cartão novo já marcado.
         ready.RemoveAll(a => a.Op is "click" or "submit");
         return false;
+    }
+
+    public static bool StaleDraft(PageElement element) => element.Value.Length > 0
+        && Candidate.TailoredResume.Foreign(element.Label, "pt") && Candidate.TailoredResume.Foreign(element.Value, "en");
+
+    /// <summary>O texto na caixa começa como uma resposta do Assistente anotada numa tentativa anterior (o registro guarda o começo).</summary>
+    public static bool OwnDraft(PageElement element, IReadOnlyList<string> previous) =>
+        element.Value.Length > 0 && previous.Any(start => element.Value.ReplaceLineEndings("\n").StartsWith(start, StringComparison.Ordinal));
+
+    /// <summary>Os começos (30 letras ou mais) das respostas do Assistente nos registros.</summary>
+    public static List<string> AssistantAnswers(IEnumerable<string> logs) => logs.SelectMany(log => log.Split('\n'))
+        .Where(line => line.Contains("Resposta (Assistente): ", StringComparison.Ordinal) && line.Contains(" → ", StringComparison.Ordinal))
+        .Select(line => line[(line.LastIndexOf(" → ", StringComparison.Ordinal) + 3)..].TrimEnd('\r', '…', ' '))
+        .Where(start => start.Length >= 30).Distinct().ToList();
+
+    private bool _resumeDumped, _questionDumped;
+
+    /// <summary>Fica a página das perguntas, para conferir depois um campo que você não encontrou nela.</summary>
+    private async Task DumpQuestionPageAsync(CancellationToken ct)
+    {
+        if (_questionDumped || saveDiagnostic is null) return;
+        try
+        {
+            var html = await session.PageHtmlAsync(ct);
+            if (html.Length == 0) return;
+            _questionDumped = true;
+            saveDiagnostic($"pagina-pergunta-{DateTime.Now:yyyyMMdd-HHmmss}.html", html);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { }
+    }
+
+    private async Task DumpResumePageAsync(CancellationToken ct)
+    {
+        if (_resumeDumped || saveDiagnostic is null) return;
+        try
+        {
+            var html = await session.PageHtmlAsync(ct);
+            if (html.Length == 0) return;
+            _resumeDumped = true;
+            var name = $"pagina-curriculo-{DateTime.Now:yyyyMMdd-HHmmss}.html";
+            saveDiagnostic(name, html);
+            log($"Passo do currículo sem lista de currículos reconhecida: página guardada em {name} para diagnóstico");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { }
     }
 
     /// <summary>Executa uma ação na página e a registra (histórico para a IA, log e o que foi preenchido).</summary>
@@ -907,6 +1100,7 @@ public sealed class ApplyAgent(
     private const int MaxFieldFailures = 3;
     // Os ids recomeçam a cada documento: o campo é o mesmo só na mesma página e com o mesmo rótulo.
     private static string FieldKey(PageSnapshot page, string id) => $"{Path(page.Url)}|{id}|{page.Find(id)?.Label}";
+    private int _rereads;
     private readonly Dictionary<string, int> _failures = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IReadOnlyList<string>> _offered = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _written = new(StringComparer.Ordinal);
@@ -966,7 +1160,7 @@ public sealed class ApplyAgent(
 
     private async Task<AgentOutcome?> HandleLoginAsync(PageSnapshot page, string jobUrl, HashSet<string> triedCookies, CancellationToken ct)
     {
-        var domain = PageDetectors.RegistrableDomain(page.Url);
+        var domain = PageDetectors.SiteKey(page.Url);
         // Sites cujo token de sessão não pode ser copiado (o LinkedIn): a sessão do navegador do usuário nem é pedida. Usado por
         // dois navegadores, o token é invalidado pelo site e o login cai no navegador dele; a sessão da automação é feita uma vez,
         // na janela de login, e fica guardada no perfil dela.
@@ -985,6 +1179,7 @@ public sealed class ApplyAgent(
             {
                 await session.AddCookiesAsync(cookies, ct);
                 triedCookies.Add(AppliedKey(domain));
+                _guestTried.Clear(); // a tela de "como se candidatar" volta depois do login, com o mesmo botão
                 var expected = PageDetectors.SessionCookies(domain).Where(name => cookies.Any(c => c.Name == name)).ToList();
                 var missingFromBrowser = PageDetectors.SessionCookies(domain).Except(cookies.Select(c => c.Name)).ToList();
                 var names = cookies.Select(c => c.Name).Distinct().ToList();
@@ -1017,12 +1212,18 @@ public sealed class ApplyAgent(
         if (triedCookies.Contains(AppliedKey(domain)))
         {
             log($"{domain} ainda pede login depois de copiar a sessão do seu navegador");
+            // Workday: o visitante sem conta também tem PLAY_SESSION e CALYPSO_SESSION. A cópia não prova login, e tentar de novo
+            // com os mesmos cookies só repete a tela de criar conta.
+            if (PageDetectors.PerCompanyAccount(domain))
+                return await Outcome(ApplyStates.NeedsLogin, PageDetectors.OwnAccountNotice(domain), ct, page.Url, domain: domain);
             return await Outcome(ApplyStates.NeedsLogin,
                 $"{domain} não aceitou a sessão copiada do seu navegador; use \"Entrar no navegador da automação\" e faça login uma vez, ele fica salvo", ct, page.Url, domain: domain, retryWithSession: true);
         }
         ApplyRuntime.Watch(domain);
         return await Outcome(ApplyStates.NeedsLogin,
-            $"entre em {domain} no seu navegador (a extensão manda a sessão e a candidatura recomeça sozinha) ou use \"Entrar no navegador da automação\"", ct, page.Url, domain: domain);
+            PageDetectors.PerCompanyAccount(domain)
+                ? $"cada empresa no Workday tem conta própria: entre ou crie a conta em {domain} pelo \"Entrar no navegador da automação\""
+                : $"entre em {domain} no seu navegador (a extensão manda a sessão e a candidatura recomeça sozinha) ou use \"Entrar no navegador da automação\"", ct, page.Url, domain: domain);
     }
 
     private static string AppliedKey(string domain) => $"applied:{domain}";

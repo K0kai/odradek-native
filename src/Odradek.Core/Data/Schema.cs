@@ -160,6 +160,7 @@ public static class Schema
         ("jobs", "ignored_at", "TEXT NOT NULL DEFAULT ''"),         // quando a vaga passou a ignorada (gatilho jobs_ignored_at): o resumo do dia conta por ela
         ("apply_runs", "priority", "INTEGER NOT NULL DEFAULT 0"),    // 1 = o usuário acabou de responder/aprovar/pedir: passa na frente
         ("apply_runs", "attempts_at_retry", "INTEGER NOT NULL DEFAULT 0"), // tentativas até a última que o usuário pediu: o limite conta a partir dela
+        ("apply_runs", "tailored_resume", "INTEGER NOT NULL DEFAULT 0"),   // 1 = pedida com o currículo sob medida
     ];
 
     public static void Apply(SqliteConnection db, SqliteTransaction tx)

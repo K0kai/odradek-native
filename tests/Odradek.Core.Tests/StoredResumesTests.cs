@@ -168,4 +168,165 @@ public class StoredResumesTests
         Assert.Null(ApplyRecipes.Observe(upload, field, LinkedInUrl, "form"));
         Assert.NotNull(ApplyRecipes.Observe(upload, field, "https://jobs.ashbyhq.com/acme/1", "form"));
     }
+
+    private const string IndeedResumeUrl = "https://smartapply.indeed.com/beta/indeedapply/form/resume-selection";
+
+    [Fact]
+    public void Indeed_list_mixes_the_file_and_the_site_resume()
+    {
+        var cards = new PageElement("f0e2", "radio", "Resume", Options: ["Indeed Resume", "ana-cv-pt.pdf"]);
+        Assert.NotNull(StoredResumes.Cards(new PageSnapshot(IndeedResumeUrl, "", "", [cards], [])));
+        Assert.Null(StoredResumes.Cards(new PageSnapshot(LinkedInUrl, "", "", [cards], [])));
+        Assert.True(StoredResumes.Applies("https://ca.indeed.com/viewjob?jk=1"));
+        Assert.Null(StoredResumes.Pick(cards, "C:/x/CV_Ana_EN.pdf"));
+    }
+
+    [Theory]
+    [InlineData("Resume ana-cv-pt.pdf Download Edit", "C:/x/CV_Ana_EN.pdf", "ana-cv-pt.pdf")]
+    [InlineData("Resume CV_Ana_EN.pdf Download Edit", "C:/x/CV_Ana_EN.pdf", "")]
+    [InlineData("Resume ana-cv-pt.pdf", "C:/x/CV_Ana_PT.pdf", "")]
+    [InlineData("Resume Indeed Resume Cover_Letter_Ana.pdf", "C:/x/CV_Ana_EN.pdf", "")]
+    public void Review_page_in_the_wrong_language_is_caught(string text, string prepared, string expected) =>
+        Assert.Equal(expected, StoredResumes.WrongLanguage(text, prepared));
+
+    [Fact]
+    public async Task Indeed_preselected_portuguese_file_is_replaced_before_continuing()
+    {
+        var session = new FakeSession
+        {
+            Custom = s => new PageSnapshot(IndeedResumeUrl, "Resume", "ana-cv-pt.pdf",
+                [new("f0e3", "file", "Upload a resume"), new("f0e5", "button", "Continue")], []),
+        };
+        await new ApplyAgent(session, Insisting, new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []), [], new JsonObject { ["profile"] = new JsonObject() },
+            new ApplyFiles("C:/x/CV_Ana_EN.pdf", null), new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero, MaxSteps = 1 },
+            _ => { }, (_, _) => { }).ForRun(1).RunAsync(new ApplyJob(1, 1, "Engineer", "Acme", "https://ca.indeed.com/viewjob?jk=1", "Build things."), default);
+        Assert.Contains(session.Log, l => l.StartsWith("upload f0e3 resume"));
+        Assert.DoesNotContain(session.Log, l => l.StartsWith("click f0e5"));
+    }
+
+    [Fact]
+    public void Tailored_resume_accepts_only_its_own_file()
+    {
+        var cards = new PageElement("f0e2", "radio", "PDF", Options: [En, Pt]);
+        Assert.Null(StoredResumes.Pick(cards, "C:/x/CV_Ana_7_EN.pdf", exactOnly: true));
+        Assert.Equal("CV_Ana_EN.pdf", StoredResumes.WrongLanguage("Resume CV_Ana_EN.pdf", "C:/x/CV_Ana_7_EN.pdf", exactOnly: true));
+        Assert.Equal("", StoredResumes.WrongLanguage("Resume CV_Ana_7_EN.pdf", "C:/x/CV_Ana_7_EN.pdf", exactOnly: true));
+    }
+
+    [Theory]
+    [InlineData("Substituiu processo manual de dois a três dias por execução automatizada", "en", true)]
+    [InlineData("Tratamento e processamento de dados em planilhas", "en", true)]
+    [InlineData("Technology degree, Centro Universitário Newton Paiva", "en", false)]
+    [InlineData("Built a desktop tool to automate the work of the team", "pt", true)]
+    [InlineData("Criou uma ferramenta em C# para automatizar o processo", "pt", false)]
+    public void Resume_lines_in_the_other_language_are_recognized(string text, string language, bool expected) =>
+        Assert.Equal(expected, Odradek.Core.Candidate.TailoredResume.Foreign(text, language));
+
+    [Fact]
+    public async Task Indeed_review_with_the_other_language_stops_before_approval()
+    {
+        var session = new FakeSession
+        {
+            Custom = s => new PageSnapshot("https://smartapply.indeed.com/beta/indeedapply/form/review-module", "Review", "Resume ana-cv-pt.pdf Download Edit",
+                [new("f0e5", "button", "Submit your application")], []),
+        };
+        Task<(JsonObject, string)> Submit(string prompt, JsonObject schema, CancellationToken ct) => Task.FromResult((new JsonObject
+        {
+            ["page_kind"] = "review", ["notes"] = "review",
+            ["actions"] = new JsonArray(new JsonObject { ["op"] = "submit", ["id"] = "f0e5", ["fact"] = "", ["option"] = "", ["value"] = "" }),
+        }, "gemini/test"));
+        var logs = new List<string>();
+        var outcome = await new ApplyAgent(session, Submit, new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []), [], new JsonObject { ["profile"] = new JsonObject() },
+            new ApplyFiles("C:/x/CV_Ana_EN.pdf", null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero, MaxSteps = 3, Settle = TimeSpan.Zero },
+            logs.Add, (_, _) => { }).ForRun(1).RunAsync(new ApplyJob(1, 1, "Engineer", "Acme", "https://ca.indeed.com/viewjob?jk=1", "Build things."), default);
+        Assert.DoesNotContain(session.Log, l => l.StartsWith("click f0e5"));
+        Assert.Contains("ana-cv-pt.pdf", outcome.ToString());
+    }
+
+    [Fact]
+    public void Tailored_resume_is_remembered_by_the_run_that_asked_for_it()
+    {
+        using var t = new TempDb();
+        long Job(string id)
+        {
+            using var connection = t.Db.Open();
+            return Dapper.SqlMapper.ExecuteScalar<long>(connection,
+                "INSERT INTO jobs(source,source_id,title,company,location,url,description,first_seen_at,status,fingerprint) VALUES('x',@id,'Dev','Acme','','https://a.test/'||@id,'d','2026-12-26','worth',@id) RETURNING id", new { id });
+        }
+        var store = new ApplyStore(t.Db);
+        Assert.True(store.Get(store.Enqueue(Job("1"), "", tailoredResume: true)!.Value)!.TailoredResume);
+        Assert.False(store.Get(store.Enqueue(Job("2"))!.Value)!.TailoredResume);
+    }
+
+    [Fact]
+    public void Apply_answers_follow_the_tailored_resume_when_there_is_one()
+    {
+        Assert.DoesNotContain("resume attached", ApplyRunner.FitToRole(null));
+        Assert.Contains("Coordinated daily operations", ApplyRunner.FitToRole("Coordinated daily operations"));
+    }
+
+    [Fact]
+    public async Task Security_clearance_is_yours_to_answer_and_a_placeholder_is_not_an_answer()
+    {
+        var level = new PageElement("f0e1", "select", "Security Clearance Level*", Required: true, Options: ["Please Select", "None", "Secret"]);
+        var country = new PageElement("f0e2", "select", "Office*", Required: true, Options: ["Please Select", "Remote"]);
+        var asked = 0;
+        var answers = new ApplyAnswers((_, _) => { asked++; return Task.FromResult(("Please Select", "gemini/test")); }, []);
+        var (answered, open) = await answers.ResolveAsync([level, country], "Job", default);
+        Assert.Empty(answered);
+        Assert.Equal(["f0e1", "f0e2"], open.Select(q => q.ElementId));
+        Assert.Equal(1, asked); // a credencial nem vai à IA
+        Assert.True(SensitiveFields.NeedsOwnAnswer(level));
+    }
+
+    [Fact]
+    public void Translation_replaces_lines_and_skill_names_but_never_numbers()
+    {
+        var profile = new JsonObject { ["skills"] = new JsonArray(new JsonObject { ["id"] = "S1", ["name"] = "Documentação técnica" }) };
+        JsonObject Line(string text) => new() { ["text"] = text };
+        var reply = new JsonObject { ["achievements"] = new JsonArray(Line("Processou picos de 20 unidades"), Line("Atendeu 3 equipes")), ["skill_ids"] = new JsonArray("S1") };
+        JsonObject To(int n, string text) => new() { ["n"] = n, ["text"] = text };
+        Odradek.Core.Candidate.TailoredResume.Translate(profile, reply,
+            new JsonObject { ["lines"] = new JsonArray(To(1, "Processed peaks of 20 units"), To(2, "Served 30 teams"), To(3, "Technical documentation")) });
+        Assert.Equal("Processed peaks of 20 units", (string?)reply["achievements"]![0]!["text"]);
+        Assert.Equal("Atendeu 3 equipes", (string?)reply["achievements"]![1]!["text"]);
+        Assert.Equal("Technical documentation", (string?)profile["skills"]![0]!["name"]);
+    }
+
+    [Theory]
+    [InlineData("Are you comfortable conducting cold calls and talking to the team?", "Linguagens de programação: C#. Dados e ferramentas: PostgreSQL", true)]
+    [InlineData("Are you comfortable conducting cold calls and talking to the team?", "Yes, with the team and for the clients", false)]
+    [InlineData("Você tem experiência com atendimento de clientes?", "Sim, com o time de suporte para a empresa", false)]
+    public void Portuguese_draft_under_an_english_question_is_answered_again(string label, string value, bool expected) =>
+        Assert.Equal(expected, ApplyAgent.StaleDraft(new PageElement("f0e1", "textarea", label, Value: value)));
+
+    [Fact]
+    public async Task Restored_draft_of_an_earlier_answer_becomes_your_question_when_there_is_no_new_one()
+    {
+        const string draft = "I have built strong experience in relationship-building and community engagement.";
+        var previous = ApplyAgent.AssistantAnswers([$"18:16:44 Resposta (Assistente): Please describe your outreach → {draft[..60]}\n18:16:45 Outra linha"]);
+        Assert.Equal([draft[..60].TrimEnd()], previous);
+        var session = new FakeSession
+        {
+            Custom = s => new PageSnapshot("https://smartapply.indeed.com/beta/indeedapply/form/questions-module/questions/1", "Questions", "",
+                [new("f0e1", "textarea", "Please describe your outreach experience", Value: draft), new("f0e5", "button", "Continue")], []),
+        };
+        Task<(JsonObject, string)> Continue(string prompt, JsonObject schema, CancellationToken ct) => Task.FromResult((new JsonObject
+        {
+            ["page_kind"] = "form", ["notes"] = "questions",
+            ["actions"] = new JsonArray(new JsonObject { ["op"] = "click", ["id"] = "f0e5", ["fact"] = "", ["option"] = "", ["value"] = "" }),
+        }, "gemini/test"));
+        var outcome = await new ApplyAgent(session, Continue, new ApplyAnswers((_, _) => Task.FromResult(("MISSING: outreach", "gemini/test")), []), [], new JsonObject { ["profile"] = new JsonObject() },
+            new ApplyFiles(null, null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero, MaxSteps = 3, QuestionWait = TimeSpan.Zero, PreviousAnswers = previous },
+            _ => { }, (_, _) => { }).ForRun(1).RunAsync(new ApplyJob(1, 1, "Assistant", "Acme", "https://ca.indeed.com/viewjob?jk=1", "Outreach."), default);
+        Assert.Equal(ApplyStates.Question, outcome.State);
+        Assert.DoesNotContain(session.Log, l => l.StartsWith("click f0e5"));
+    }
+
+    [Theory]
+    [InlineData("Buscamos un ingeniero con perfil técnico para liderar la implementación de la inteligencia artificial y la automatización de procesos en una empresa.", true)]
+    [InlineData("Nous recherchons un développeur pour une équipe avec des projets et vous travaillerez avec les clients.", true)]
+    [InlineData("Buscamos uma pessoa desenvolvedora com experiência em automação de processos para atuar no time de dados e você vai trabalhar com APIs.", false)]
+    [InlineData("We are looking for an engineer with experience in automation to join the team and work with our clients.", false)]
+    public void Job_in_another_language_is_recognized(string text, bool other) => Assert.Equal(other, Odradek.Core.Collector.LanguageDetector.IsOther(text));
 }

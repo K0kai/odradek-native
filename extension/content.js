@@ -22,11 +22,12 @@ const RULES = [
   { key: "firstName", re: /first.?name|given.?name|fname|primeiro.?nome|^nome$/i },
   { key: "lastName",  re: /last.?name|family.?name|surname|lname|sobrenome/i },
   { key: "fullName",  re: /full.?name|your.?name|nome.?completo|^name$/i },
-  { key: "city",      re: /\bcity\b|cidade|address-level2/i },
+  // In Portuguese, require no letter before the word: "velocidade", "prestado", "principais" and "concepção" are not address fields.
+  { key: "city",      re: /\bcity\b|(?<![a-zà-ÿ])cidade|address-level2/i },
   { key: "streetAddress", re: /street.?address|address.?line|logradouro|endereço|endereco/i },
-  { key: "state",     re: /\bstate\b|province|estado|address-level1/i },
-  { key: "country",   re: /country|pa[ií]s/i },
-  { key: "zip",       re: /zip|postal|cep/i },
+  { key: "state",     re: /\bstate\b|province|(?<![a-zà-ÿ])estado|address-level1/i },
+  { key: "country",   re: /country|(?<![a-zà-ÿ])pa[ií]s/i },
+  { key: "zip",       re: /zip|postal|(?<![a-zà-ÿ])cep/i },
   { key: "currentCompany", re: /current.?company|current.?employer|empresa.?atual/i },
   { key: "cpf",       re: /\bcpf\b|tax.?id|national.?id/i },
   { key: "salaryExpectation", re: /salary|compensation|pretensão|pretensao|remuneração|remuneracao/i },
@@ -184,6 +185,7 @@ function inEducationContext(el) {
 
 const NAME_KEYS = new Set(["firstName", "lastName", "fullName"]);
 const PRONUNCIATION_RE = /pronunc|phonetic|fonetic/;
+const PARENT_NAME_RE = /\b((d[ao]|de) (mae|pai)|dos pais|matern[ao]|maiden|mother(s|'s)?|father(s|'s)?)\b/;
 
 // "How did you hear about us? ... office location" mentions LinkedIn and a location, but asks for neither.
 const HEARD_FROM_RE = /\b(how did you (hear|find)|where did you (hear|find)|como (voce )?(soube|conheceu|ficou sabendo|encontrou)|onde (voce )?(viu|encontrou))\b/;
@@ -198,6 +200,8 @@ function allowsKey(key, el) {
   if (key === "currentCompany" && OTHER_COMPANY_RE.test(foldText(hints(el).join(" ")))) return false;
   // "Name pronunciation" asks how to say the name, not for the name.
   if (NAME_KEYS.has(key) && PRONUNCIATION_RE.test(foldText(hints(el).join(" ")))) return false;
+  // "Sobrenome da mãe", "Nome do pai", "mother's maiden name": never the applicant's own name (server aliases included).
+  if ((NAME_KEYS.has(key) || /(first|last|full)_name$/.test(key)) && PARENT_NAME_RE.test(foldText(hints(el).join(" ")))) return false;
   const education = Object.hasOwn(EDUCATION_PROPERTIES, key);
   if (key !== "birthDate" && !education) return true;
   if (["email", "url"].includes(el.type)) return false;
@@ -213,6 +217,27 @@ function allowsKey(key, el) {
 // may answer them. A loose rule would see "country" in "authorized to work in the country of this position?".
 const WORK_AUTHORIZATION_RE = /\b(sponsorship|visas?|immigration|work (authori[sz]ation|permit)|authori[sz]ed|right to work|autorizacao (de|para) trabalh|autorizad[oa] a trabalhar|visto de trabalho)\b/;
 
+// A field label asks for a datum ("LinkedIn", "Cidade atual"). A sentence that only mentions one ("Você possui curso superior
+// completo?", "did the LinkedIn posts influence you?") is a question to be answered, not a place to drop profile data: only an
+// exact name of the field may fill it, and the rest is left for the person (or the assistant).
+const YES_NO_RE = /^(\d+ )*(are|is|do|does|did|have|has|will|would|can|could|please (email|send)|voce (tem|possui|esta|ja|pode|aceita|gostaria|reside|mora|concorda|deseja)|tem|possui|esta|ja|aceita)\b/;
+const MAX_LABEL_WORDS = 10;
+// "Endereço de residência (País)": the parenthesis says which part of the address is asked.
+const QUALIFIER_RE = /\((pais|country|cidade|city|estado|state|cep)\)\W*(obrigatorio|required)?\W*$/;
+const ADDRESS_LABEL_RE = /\b(endereco|residencia|localizacao|address|residence|location)\b/;
+const QUALIFIER_KEYS = { pais: "country", country: "country", cidade: "city", city: "city", estado: "state", state: "state", cep: "zip" };
+
+function labelOfField(el) {
+  const linked = [...(el.labels || [])].map((label) => label.innerText).join(" ")
+    || (el.getAttribute("aria-labelledby") || "").split(/\s+/).map((id) => (id && byId(id)?.innerText) || "").join(" ");
+  return (linked.trim() || el.getAttribute("aria-label") || nearbyLabel(el)?.innerText || "").trim();
+}
+
+function asksSomethingElse(label) {
+  const text = foldText(label.replace(/\([^)]*\)/g, " "));
+  return YES_NO_RE.test(text) || text.split(" ").length > MAX_LABEL_WORDS;
+}
+
 function matchKey(el, fields = []) {
   if (HEARD_FROM_RE.test(foldText(hints(el).join(" ")))) return null;
   const parts = hints(el).map(normalizeHint).filter(Boolean);
@@ -224,12 +249,16 @@ function matchKey(el, fields = []) {
     .filter((item) => item.normalized && allowsKey(item.key, el))
     .sort((a, b) => b.normalized.length - a.normalized.length);
 
+  const label = labelOfField(el);
   // Prefer exact name/id/label matches before checking for aliases within longer hints.
   for (const item of aliases) {
     if (parts.includes(item.normalized)) return item.key;
   }
+  if (asksSomethingElse(label)) return null;
   if (SECOND_LINE_RE.test(foldText(hints(el).join(" ")))) return null; // only an exact field of the user's fills it
   if (WORK_AUTHORIZATION_RE.test(foldText(hints(el).join(" ")))) return null;
+  const qualified = QUALIFIER_RE.exec(label.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase());
+  if (qualified && ADDRESS_LABEL_RE.test(foldText(label))) return QUALIFIER_KEYS[qualified[1]];
   for (const item of aliases) {
     if (parts.some((part) => fitsKey(item.key, part) && ` ${part} `.includes(` ${item.normalized} `))) return item.key;
   }
@@ -640,6 +669,8 @@ async function fill(profile, fields = [], options = {}) {
   const eligible = (el) => {
     if (el.disabled || el.readOnly || el.getAttribute("aria-disabled") === "true" || !el.getClientRects().length
       || ["hidden", "password", "file", "submit", "button", "image"].includes((el.type || "").toLowerCase())) return false;
+    // Honeypot: out of the tab order and hidden from screen readers. No person can fill it, so writing there marks a bot.
+    if (el.matches("input, textarea") && el.getAttribute("tabindex") === "-1" && el.closest("[aria-hidden='true']")) return false;
     // Custom dropdown widgets (search boxes, hidden inputs) are handled by host adapters, not typed into.
     if (el.closest(".react-dropdown-select, [data-component-name='Dropdown'], [data-component-name='DropdownOptions']")) return false;
     const style = getComputedStyle(el);

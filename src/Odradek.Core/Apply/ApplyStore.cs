@@ -9,7 +9,7 @@ namespace Odradek.Core.Apply;
 public sealed record ApplyRun(
     long Id, long JobId, string State, string Detail, string Url, string Domain, long Steps, long Attempts, string QuestionJson, string FilledJson,
     string ScreenshotPath, string Model, bool SubmitApproved, string Log, string NextRunAt, string CreatedAt, string UpdatedAt, string? FinishedAt,
-    string Title = "", string Company = "", long Priority = 0, long AttemptsAtRetry = 0, string JobStatus = "")
+    string Title = "", string Company = "", long Priority = 0, long AttemptsAtRetry = 0, string JobStatus = "", bool TailoredResume = false)
 {
     public IReadOnlyList<OpenQuestion> Questions => ApplyStore.ParseQuestions(QuestionJson);
 }
@@ -63,7 +63,7 @@ public sealed class ApplyStore(Database db)
         r.question_json AS QuestionJson, r.filled_json AS FilledJson, r.screenshot_path AS ScreenshotPath, r.model AS Model,
         r.submit_approved AS SubmitApproved, r.log AS Log, r.next_run_at AS NextRunAt, r.created_at AS CreatedAt, r.updated_at AS UpdatedAt,
         r.finished_at AS FinishedAt, COALESCE(j.title,'') AS Title, COALESCE(j.company,'') AS Company, r.priority AS Priority, r.attempts_at_retry AS AttemptsAtRetry,
-        COALESCE(j.status,'') AS JobStatus
+        COALESCE(j.status,'') AS JobStatus, r.tailored_resume AS TailoredResume
         """;
 
     public const int MaxLogChars = 16_000;
@@ -96,9 +96,10 @@ public sealed class ApplyStore(Database db)
         public long Priority { get; set; }
         public long AttemptsAtRetry { get; set; }
         public string JobStatus { get; set; } = "";
+        public long TailoredResume { get; set; }
 
         public ApplyRun ToRun() => new(Id, JobId, State, Detail, Url, Domain, Steps, Attempts, QuestionJson, FilledJson, ScreenshotPath, Model,
-            SubmitApproved != 0, Log, NextRunAt, CreatedAt, UpdatedAt, FinishedAt, Title, Company, Priority, AttemptsAtRetry, JobStatus);
+            SubmitApproved != 0, Log, NextRunAt, CreatedAt, UpdatedAt, FinishedAt, Title, Company, Priority, AttemptsAtRetry, JobStatus, TailoredResume != 0);
     }
 
     private void Changed(long? id) => db.Bus.Publish(new ApplyRunsChanged(id));
@@ -106,7 +107,7 @@ public sealed class ApplyStore(Database db)
     // ------------------------------------------------------------ fila
 
     /// <summary>Cria a candidatura da vaga, ou devolve a ativa que já existe. <c>null</c> quando a vaga não existe ou já foi aplicada.</summary>
-    public long? Enqueue(long jobId, string reason = "")
+    public long? Enqueue(long jobId, string reason = "", bool tailoredResume = false)
     {
         long created;
         using (var connection = db.Open())
@@ -119,12 +120,19 @@ public sealed class ApplyStore(Database db)
             if (existing is { } id) return id;
             var now = Clock.NowIso();
             created = connection.ExecuteScalar<long>(
-                "INSERT INTO apply_runs(job_id,state,detail,next_run_at,created_at,updated_at) VALUES(@jobId,'pending',@reason,@now,@now,@now) RETURNING id",
-                new { jobId, reason = Text.Take(reason, 300), now }, tx);
+                "INSERT INTO apply_runs(job_id,state,detail,next_run_at,created_at,updated_at,tailored_resume) VALUES(@jobId,'pending',@reason,@now,@now,@now,@tailoredResume) RETURNING id",
+                new { jobId, reason = Text.Take(reason, 300), now, tailoredResume }, tx);
             tx.Commit();
         }
         Changed(created);
         return created;
+    }
+
+    /// <summary>Os registros de todas as candidaturas da vaga.</summary>
+    public List<string> Logs(long jobId)
+    {
+        using var connection = db.Open();
+        return connection.Query<string>("SELECT log FROM apply_runs WHERE job_id=@jobId", new { jobId }).ToList();
     }
 
     private static string InList(IEnumerable<string> states) => string.Join(",", states.Select(s => $"'{s}'"));

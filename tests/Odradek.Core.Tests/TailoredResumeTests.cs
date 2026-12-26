@@ -121,7 +121,7 @@ public sealed class TailoredResumeTests
     public void CommercialTermsNeedASource(string claim, bool kept)
     {
         var reply = new JsonObject { ["roles"] = new JsonArray(new JsonObject { ["id"] = "R1", ["bullets"] = new JsonArray(Line(claim, "R1.1")) }) };
-        var body = TailoredResume.Build(Profile(), reply, new Dictionary<string, string>(), "pt", "", "Vendas e atendimento ao cliente").Body;
+        var body = TailoredResume.Build(Profile(), reply, new Dictionary<string, string>(), claim.StartsWith("Built") ? "en" : "pt", "", "Vendas e atendimento ao cliente").Body;
         Assert.Equal(kept, body.Contains("- " + claim));
     }
 
