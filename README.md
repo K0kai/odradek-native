@@ -4,6 +4,16 @@ App de desktop do Odradek em **C# / .NET 10 + Avalonia 12**, só Windows: coleta
 
 Veio do repositório `job-scraper` (app Python + React em pywebview). Usa o **mesmo `jobs.db`** (`%LOCALAPPDATA%\Odradek`, ou `ODRADEK_DATA_DIR`) e a **mesma porta 127.0.0.1:8765** (`PORT` muda), então a extensão e o Qpid continuam como estão. O app migra o esquema do banco sozinho ao abrir.
 
+## Demonstração
+
+[**Vídeo de 1 minuto**](docs/media/demo.mp4). As telas do app usam dados fictícios; o trecho do formulário é uma gravação real, parada antes do envio, com a empresa e os dados pessoais ocultados.
+
+| Triagem com nota | O porquê da nota |
+| --- | --- |
+| ![Lista de vagas com a nota de cada uma](docs/media/triagem.png) | ![Exigências da vaga com o trecho do currículo](docs/media/explicacao.png) |
+| **Pergunta quando o perfil não responde** | **Aprovação antes do envio** |
+| ![O app pergunta a pretensão salarial](docs/media/pergunta.png) | ![Campos a enviar e a origem de cada resposta](docs/media/aprovacao.png) |
+
 ## Instalar
 
 Baixe o **[Odradek-Setup.exe](https://github.com/K0kai/odradek-native/releases/latest/download/Odradek-Setup.exe)** e execute. Precisa de Windows 10 (1809) ou 11 de 64 bits; o .NET vai junto, e não pede administrador. O app vai para `%LOCALAPPDATA%\Programs\Odradek` e daí em diante se atualiza sozinho. Desinstalar (em "Adicionar ou remover programas") mantém os seus dados.
