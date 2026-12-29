@@ -22,7 +22,8 @@ public sealed class ApplyAgentOptions
     /// <summary>Pausa entre ações, para a página reagir (e não parecer um robô apressado).</summary>
     public Func<TimeSpan> ActionPause { get; init; } = () => TimeSpan.FromMilliseconds(Random.Shared.Next(400, 1300));
     public bool ConfirmBeforeSubmit { get; init; } = true;
-    public bool SubmitApproved { get; init; }
+    /// <summary>Esperas com a página aberta quando nenhum modelo responde; a primeira passa da janela de um minuto das cotas.</summary>
+    public IReadOnlyList<TimeSpan> AiRetryDelays { get; init; } = [TimeSpan.FromSeconds(65), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(120)];
     public bool AllowConsent { get; init; }
     /// <summary>Empresas e domínios bloqueados (<see cref="ScamGuard"/>).</summary>
     public string Blocklist { get; init; } = "";
@@ -56,7 +57,6 @@ public sealed class ApplyAgent(
     Func<string, JsonObject, CancellationToken, Task<(JsonObject Reply, string Model)>> decide,
     ApplyAnswers answers,
     IReadOnlyList<CandidateFact> facts,
-    JsonObject prefillMessage,
     ApplyFiles files,
     ApplyAgentOptions options,
     Action<string> log,
@@ -172,6 +172,8 @@ public sealed class ApplyAgent(
     private string _submittedPrint = "";
     private string _requisition = "";
     private bool _dumpedStall;
+    private readonly HashSet<string> _reask = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _askedOnce = new(StringComparer.Ordinal);
 
     /// <summary>Todo travamento guarda a página e a lista de controles lidos: sem isso, cada falha nova exige outro build só para vê-la.</summary>
     private async Task DumpStalledAsync(CancellationToken ct)
@@ -346,6 +348,12 @@ public sealed class ApplyAgent(
 
     public const int MaxSendingPolls = 40;
 
+    private const int MaxUnchangedPolls = 5;
+
+    /// <summary>Nada para ler nem clicar, e não é um desafio: a página ainda está carregando.</summary>
+    private static bool BlankPage(PageSnapshot page) =>
+        page.Elements.Count == 0 && page.Text.Trim().Length < 40 && PageDetectors.Captcha(page).Length == 0;
+
     /// <summary>
     /// O captcha vai para você na própria janela da automação: ela aparece na tela, a candidatura espera (com a página aberta) até o desafio
     /// sumir e então a janela volta a se esconder e o passo continua. Sem janela para mostrar, ou sem resposta no prazo, devolve false.
@@ -385,6 +393,70 @@ public sealed class ApplyAgent(
         return true;
     }
 
+    private int _gateOpens;
+
+    /// <summary>Quantas leituras a verificação do Jobicy tem para passar sozinha antes de a janela ir para a tela.</summary>
+    private const int GatePolls = 5;
+
+    /// <summary>null = nada a fazer aqui; "" = deu um passo; texto = a candidatura para com esse motivo.</summary>
+    private async Task<string?> PassJobicyGateAsync(PageSnapshot page, ApplyFiles files, CancellationToken ct)
+    {
+        async Task ClickAsync(PageElement button)
+        {
+            log($"Jobicy: \"{button.Label}\"");
+            var clicked = await session.ExecuteAsync(new ApplyAction("click", button.Id), files, ct);
+            if (!clicked.Ok) log($"Falhou: click \"{button.Label}\": {clicked.Detail}");
+            await session.SettleAsync(options.Settle, ct);
+        }
+
+        if (JobicyGate.Guest(page) is { } guest) { await ClickAsync(guest); return ""; }
+        if (JobicyGate.Continue(page) is not { } next)
+        {
+            if (JobicyGate.Trigger(page) is not { } trigger || _gateOpens >= 3) return null;
+            _gateOpens++;
+            await ClickAsync(trigger);
+            return "";
+        }
+
+        var shown = false;
+        var waitStarted = options.UtcNow();
+        try
+        {
+            for (var poll = 0; next.Disabled; poll++)
+            {
+                if (poll == GatePolls)
+                {
+                    const string ask = "o Jobicy pede uma verificação: marque-a na janela (em \"Try again\", se falhou)";
+                    if (options.CaptchaWait > TimeSpan.Zero) shown = await session.ShowWindowAsync(true, ct);
+                    if (!shown) break;
+                    log($"Jobicy: {ask}; a candidatura continua sozinha quando o \"Continue\" liberar");
+                    setTransientState(ApplyStates.NeedsCaptcha, ask);
+                    waitStarted = options.UtcNow();
+                }
+                if (shown && options.UtcNow() - waitStarted >= options.CaptchaWait) break;
+                await Task.Delay(options.CaptchaPoll, ct);
+                page = await session.SnapshotAsync(ct);
+                if (JobicyGate.Continue(page) is not { } now) return ""; // a janela fechou: o próximo passo lê de novo
+                next = now;
+            }
+        }
+        finally
+        {
+            if (shown)
+            {
+                try { await session.ShowWindowAsync(false, CancellationToken.None); } catch (Exception ex) when (ex is not OperationCanceledException) { }
+                _started += options.UtcNow() - waitStarted;
+                setTransientState(ApplyStates.Running, "continuando");
+            }
+        }
+        if (next.Disabled) return "a verificação do Jobicy não passou na janela da automação: abra a vaga no seu navegador e siga de lá";
+
+        await ClickAsync(next);
+        // O site da empresa abre em outra aba: espera a troca antes de ler de novo.
+        for (var poll = 0; poll < GatePolls && JobicyGate.OnPosting(await session.SnapshotAsync(ct)); poll++) await Task.Delay(options.CaptchaPoll, ct);
+        return "";
+    }
+
     private readonly List<string> _history = [];
     private readonly List<(string Question, string Answer, string Source)> _filled = [];
     private string _model = "";
@@ -398,7 +470,6 @@ public sealed class ApplyAgent(
         _jobId = job.JobId;
         var jobBlock = $"Job being applied to: {job.Title} at {job.Company}.\nJob description (excerpt):\n{Text.Take(job.Description, 1500)}";
         var triedCookies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var prefilled = new HashSet<string>(StringComparer.Ordinal);
         var lastPrints = new List<string>();
         var idleSteps = 0;
         var submits = 0;
@@ -414,6 +485,16 @@ public sealed class ApplyAgent(
             await session.SettleAsync(options.Settle, ct);
             var page = await session.SnapshotAsync(ct);
 
+            // Aba nova (o "Apply" de um agregador) ainda em branco: lida cedo, a IA concluía que não há candidatura online (vaga 3489).
+            for (var poll = 0; poll < MaxUnchangedPolls && BlankPage(page); poll++)
+            {
+                await Task.Delay(options.SendingPoll, ct);
+                await session.SettleAsync(options.Settle, ct);
+                page = await session.SnapshotAsync(ct);
+            }
+
+            answers.Observe(page);
+
             // Depois do envio, nada é concluído (nem a janela fechada) enquanto a página disser que ainda está enviando.
             if (submits > 0 && PageDetectors.Sending(page))
             {
@@ -426,6 +507,14 @@ public sealed class ApplyAgent(
                 if (PageDetectors.Sending(page))
                     return await Outcome(ApplyStates.Manual, "o envio não terminou: confira no site se a candidatura chegou antes de repetir", ct);
             }
+
+            // O clique de envio pode demorar a trocar a tela, sem "Sending…": lida cedo, a IA "corrigia" o formulário já enviado.
+            if (submits > 0 && _submittedPrint.Length > 0 && !SolidesResume.OnResume(page.Url))
+                for (var poll = 0; poll < MaxUnchangedPolls && page.Fingerprint() == _submittedPrint && page.Elements.All(e => e.Error.Length == 0); poll++)
+                {
+                    await Task.Delay(options.SendingPoll, ct);
+                    page = await session.SnapshotAsync(ct);
+                }
 
             // Currículo da Sólides: depois de um envio, só se age de novo quando a tela mudar, senão o mesmo botão era clicado duas vezes.
             if (submits > 0 && SolidesResume.OnResume(page.Url) && _submittedPrint.Length > 0)
@@ -455,6 +544,13 @@ public sealed class ApplyAgent(
 
             if (PageDetectors.AffirmativeDeclaration(page))
                 return await Outcome(ApplyStates.Manual, "vaga afirmativa: continuar é declarar que você atende ao requisito; decida e conclua no seu navegador", ct);
+
+            // A porta do Jobicy tem passos conhecidos e uma verificação própria: antes do tratamento geral de captcha e de login.
+            if (JobicyGate.OnPosting(page) && await PassJobicyGateAsync(page, files, ct) is { } gate)
+            {
+                if (gate.Length == 0) continue;
+                return await Outcome(ApplyStates.Manual, gate, ct, page.Url);
+            }
 
             // 1. Desafios: nunca resolvidos pelo agente. A candidatura passa para você, no seu navegador (com a extensão e os seus logins).
             // Só o desafio que toma a página; a caixinha embutida num formulário é tratada na hora de enviar esse formulário.
@@ -486,25 +582,9 @@ public sealed class ApplyAgent(
                 continue;
             }
 
-            // 4. O motor da extensão preenche o que reconhece, uma vez por página, e só numa página que a IA já confirmou ser o formulário de
-            //    candidatura (ele preenche tudo o que reconhece: numa página de produto, cairia no formulário de vendas e na newsletter).
             var print = page.Fingerprint();
-            if (!SolidesResume.OnResume(page.Url) && _formPages.Contains(Path(page.Url)) && !prefilled.Contains(page.Url.Split('#')[0] + "|" + page.Elements.Count)
-                && page.Elements.Any(e => e.Kind is "text" or "textarea" or "select" && e.Value.Length == 0))
-            {
-                prefilled.Add(page.Url.Split('#')[0] + "|" + page.Elements.Count);
-                var count = await session.PrefillAsync(prefillMessage, ct);
-                if (count > 0)
-                {
-                    log($"Motor da extensão preencheu {count} campo(s)");
-                    _history.Add($"autofill engine filled {count} known field(s)");
-                    page = await session.SnapshotAsync(ct);
-                    if (await RefitPrefixesAsync(page, files, ct)) page = await session.SnapshotAsync(ct);
-                    print = page.Fingerprint();
-                }
-            }
 
-            // 5. Travou: a mesma página, igual, várias vezes.
+            // 4. Travou: a mesma página, igual, várias vezes.
             lastPrints.Add(print);
             if (lastPrints.Count >= options.StallRepeats && lastPrints.TakeLast(options.StallRepeats).Distinct().Count() == 1)
             {
@@ -552,6 +632,8 @@ public sealed class ApplyAgent(
             if (agentStep is null)
             {
                 var prompt = ApplyPrompt.Build(job.Title, job.Company, job.Url, page, facts, _history, options.AllowConsent, ApplyPrompt.SiteHint(page.Url));
+                // A resposta pode levar minutos (modelo lento, reserva): sem esta linha a candidatura parece parada.
+                log($"Passo {step}: consultando a IA");
                 var (reply, model) = await decide(prompt, ApplyPrompt.Schema(), ct);
                 _model = model;
                 agentStep = RemapStaleClicks(ApplyPrompt.Parse(reply), page);
@@ -609,23 +691,11 @@ public sealed class ApplyAgent(
                     return await Outcome(ApplyStates.Submitted, "a página confirmou a candidatura", ct, page.Url);
             }
 
-            // Formulário de candidatura: o motor da extensão preenche antes e a IA olha de novo. Uma "confirmação" que aparece antes de
-            // qualquer envio nosso é, na prática, a revisão do formulário (o site pede para conferir e enviar): vale como formulário.
+            // Uma "confirmação" que aparece antes de qualquer envio nosso é, na prática, a revisão do formulário (o site pede para conferir
+            // e enviar): vale como formulário. Nada é escrito sem passar pela validação: cada valor cita um fato e aparece no registro.
             var formPage = agentStep.PageKind is "form" or "review" || agentStep.PageKind is "confirmation" && submits == 0;
             if (formPage && await ResidenceBlockAsync(page, ct) is { } excluded) return await Outcome(ApplyStates.Cancelled, excluded, ct, ineligible: true);
-            if (formPage && _formPages.Add(Path(page.Url)) && !SolidesResume.OnResume(page.Url))
-            {
-                var count = await session.PrefillAsync(prefillMessage, ct);
-                prefilled.Add(page.Url.Split('#')[0] + "|" + page.Elements.Count);
-                if (count > 0)
-                {
-                    log($"Motor da extensão preencheu {count} campo(s)");
-                    _history.Add($"autofill engine filled {count} known field(s) of the application form");
-                    await RefitPrefixesAsync(await session.SnapshotAsync(ct), files, ct);
-                    lastPrints.Clear();
-                    continue;
-                }
-            }
+            if (formPage) _formPages.Add(Path(page.Url));
 
             CountRejectedWrites(page);
             PruneRejectedRecipes(page);
@@ -644,6 +714,14 @@ public sealed class ApplyAgent(
                 // senão o passo se repete até travar. Só o que a página marca como obrigatório e deixou vazio.
                 foreach (var element in page.Elements.Where(e => (e.Required || e.Error.Length > 0) && e.Value.Length == 0 && !e.Checked && !e.Disabled && e.Kind is "text" or "textarea" or "select" or "combobox" or "radio"
                     && !(e.Covered && page.Overlay.Length > 0) && !(e.Error.Length == 0 && _own.Contains(FieldKey(page, e.Id)))))
+                    if (!checkedStep.ToAnswer.Contains(element) && !checkedStep.Ready.Any(a => a.Id == element.Id)) checkedStep.ToAnswer.Add(element);
+                // Pergunta opcional que a IA deixou de lado: não é ignorada em silêncio.
+                foreach (var element in page.Elements.Where(e => !e.Required && e.Value.Length == 0 && !e.Checked && !e.Disabled && e.Label.Contains('?')
+                    && e.Kind is "text" or "textarea" or "select" or "combobox" or "radio" && !(e.Covered && page.Overlay.Length > 0)
+                    && !_own.Contains(FieldKey(page, e.Id)) && !_askedOnce.Contains(FieldKey(page, e.Id))))
+                    if (!checkedStep.ToAnswer.Contains(element) && !checkedStep.Ready.Any(a => a.Id == element.Id)) checkedStep.ToAnswer.Add(element);
+                // O que você acabou de responder volta, mesmo que a página não o marque como obrigatório: senão a resposta se perdia.
+                foreach (var element in page.Elements.Where(e => e.Value.Length == 0 && !e.Checked && !e.Disabled && _reask.Remove(FieldKey(page, e.Id))))
                     if (!checkedStep.ToAnswer.Contains(element) && !checkedStep.Ready.Any(a => a.Id == element.Id)) checkedStep.ToAnswer.Add(element);
                 // Cargo pretendido e resumo das qualificações, opcionais: a IA só os preenchia se por acaso os escolhesse. Uma tentativa por campo;
                 // sem resposta do perfil ele fica em branco, sem perguntar (só o obrigatório segura a candidatura).
@@ -802,12 +880,17 @@ public sealed class ApplyAgent(
                     ready.Insert(ready.FindIndex(a => a.Op is "click" or "submit") is var at && at >= 0 ? at : ready.Count, answer);
                 }
                 // Só o obrigatório para a candidatura; campo opcional sem resposta fica em branco.
-                foreach (var blank in open.Where(q => !q.Required)) log($"Opcional em branco (sem resposta): {Text.Take(blank.Question, 80)}");
-                var blocking = open.Where(q => q.Required).ToList();
+                // Pergunta opcional sem resposta também vai para você (em branco, se quiser), uma vez: sem como esperar com a página aberta,
+                // ela não segura a candidatura.
+                var live = onQuestions is not null && options.QuestionWait > TimeSpan.Zero;
+                var blocking = open.Where(q => q.Required || live && _askedOnce.Add(FieldKey(page, q.ElementId))).ToList();
+                foreach (var blank in open.Except(blocking)) log($"Opcional em branco (sem resposta): {Text.Take(blank.Question, 80)}");
                 if (blocking.Count > 0)
                 {
                     // Espera a resposta com a página aberta (a fila espera junto): respondida, a candidatura segue deste passo, sem recomeçar.
-                    var detail = $"{blocking.Count} pergunta(s) obrigatória(s) que o seu perfil não responde";
+                    var detail = blocking.All(q => q.Required)
+                        ? $"{blocking.Count} pergunta(s) obrigatória(s) que o seu perfil não responde"
+                        : $"{blocking.Count} pergunta(s) que o seu perfil não responde (as opcionais podem ficar em branco)";
                     // O que já tem resposta vai para a página antes: o passo seguinte parte dela, e nada do que foi resolvido se perde.
                     foreach (var action in ready.Where(a => a.Op is not ("click" or "submit"))) await ActAsync(action, page, files, ct);
                     // O que acabou de ser preenchido pode ter trocado o formulário (o país esconde o estado): pergunta só o que continua lá.
@@ -833,6 +916,7 @@ public sealed class ApplyAgent(
                         if (given is not null)
                         {
                             answers.AddUserAnswers(given);
+                            foreach (var q in blocking) _reask.Add(FieldKey(page, q.ElementId));
                             // A sua resposta ainda não foi tentada: sem isto o campo recusado seria perguntado de novo para sempre.
                             foreach (var key in _failures.Keys.ToList()) _failures[key] = Math.Min(_failures[key], 1);
                             log($"Suas respostas chegaram ({given.Count}); continuando deste passo");
@@ -872,6 +956,9 @@ public sealed class ApplyAgent(
                     // preenchido e nenhum erro à vista.
                     await session.SettleAsync(options.Settle, ct);
                     var current = await session.SnapshotAsync(ct);
+                    // O envio anterior pode ter sido confirmado enquanto a IA pensava: pedir aprovação de novo mandaria "não envie" tarde demais.
+                    if (submits > 0 && PageDetectors.Confirmation(current))
+                        return await Outcome(ApplyStates.Submitted, "mensagem de candidatura enviada na página", ct, current.Url);
                     var blockers = ActionValidator.Blockers(current);
                     if (blockers.Count > 0)
                     {
@@ -1078,24 +1165,6 @@ public sealed class ApplyAgent(
         _failures[FieldKey(page, action.Id)] = _failures.GetValueOrDefault(FieldKey(page, action.Id)) + 1;
     }
 
-    /// <summary>
-    /// O motor da extensão escreve o valor por inteiro; num campo que mostra um texto fixo antes do que se digita ("www.linkedin.com/in/")
-    /// o prefixo ficaria duas vezes. Reescreve só com o que falta, do jeito que o campo espera.
-    /// </summary>
-    private async Task<bool> RefitPrefixesAsync(PageSnapshot page, ApplyFiles attachments, CancellationToken ct)
-    {
-        var changed = false;
-        foreach (var element in page.Elements.Where(e => e.Kind == "text" && e.Prefix.Length > 0 && e.Value.Length > 0 && !e.Disabled))
-        {
-            var fitted = ActionValidator.FitPrefix(element, element.Value);
-            if (fitted == element.Value) continue;
-            log($"\"{Text.Take(element.Label, 60)}\" já mostra \"{Text.Take(element.Prefix, 40)}\": escrevendo só \"{Text.Take(fitted, 40)}\"");
-            await ActAsync(new ApplyAction("fill", element.Id, fitted, "page"), page, attachments, ct);
-            changed = true;
-        }
-        return changed;
-    }
-
     private readonly Dictionary<string, int> _listTries = new(StringComparer.Ordinal);
     private const int MaxFieldFailures = 3;
     // Os ids recomeçam a cada documento: o campo é o mesmo só na mesma página e com o mesmo rótulo.
@@ -1231,14 +1300,14 @@ public sealed class ApplyAgent(
     /// <summary><c>null</c> = pode enviar; senão o resultado (recusado ou esperando aprovação).</summary>
     private async Task<AgentOutcome?> ApproveAsync(CancellationToken ct)
     {
-        if (!options.ConfirmBeforeSubmit || options.SubmitApproved) return null;
+        if (!options.ConfirmBeforeSubmit) return null;
         ConfirmRecipes(); // o formulário está completo e sem bloqueios: o que funcionou até aqui conta
         setTransientState(ApplyStates.ConfirmSubmit, "pronta para enviar: confira e aprove");
         if (onApprovalNeeded is not null) await onApprovalNeeded(await PageValuesAsync(ct));
         var decision = await ApplyRuntime.WaitApprovalAsync(currentRunId, options.ApprovalWait, ct);
         if (decision is true) { log("Envio aprovado por você"); setTransientState(ApplyStates.Running, "enviando"); return null; }
         if (decision is false) return await Outcome(ApplyStates.Manual, "você recusou o envio automático", ct);
-        return await Outcome(ApplyStates.AwaitingApproval, "pronta para enviar; aprove na aba Candidaturas e ela será preenchida e enviada de novo", ct);
+        return await Outcome(ApplyStates.AwaitingApproval, "pronta para enviar; o prazo acabou: aprove na aba Candidaturas para ela ser preenchida de novo e pedir sua confirmação", ct);
     }
 
     /// <summary>Tudo o que a página mostra preenchido agora (inclusive o que o motor da extensão escreveu), para a aprovação do envio.</summary>

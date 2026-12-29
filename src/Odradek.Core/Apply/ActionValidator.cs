@@ -118,13 +118,15 @@ public static partial class ActionValidator
                     break;
 
                 case "fill" when TextKinds.Contains(element.Kind):
-                    if (!byId.TryGetValue(action.Source, out var fact)) // sem fato citado = pergunta
+                    if (!byId.TryGetValue(action.Source, out var fact) || (fact = FitAddress(element, fact, facts)) is null) // sem fato citado = pergunta
                     {
                         if (!Answered(element)) toAnswer.Add(element);
                         else rejected.Add($"fill {action.Id}: \"{Text.Take(element.Label, 40)}\" já está preenchido");
                         break;
                     }
-                    var written = FitPrefix(element, FitPhone(element, SameData(action.Value, fact.Value) ? action.Value : fact.Value, facts));
+                    var written = FitPrefix(element, FitPhone(element, FitDate(element, SameData(action.Value, fact.Value) ? action.Value : fact.Value), facts));
+                    if (FitMaxLength(element, written) is not { } fits) { toAnswer.Add(element); break; }
+                    written = fits;
                     // Regravar um campo certo pode desfazer o formato que já tinha passado (o celular com o código do país, vaga 1090).
                     if (element.Error.Length == 0 && Holds(element.Value, written)) { rejected.Add($"fill {action.Id}: \"{Text.Take(element.Label, 40)}\" já está preenchido"); break; }
                     ready.Add(action with { Value = written, Source = $"fact:{fact.Id}", Reason = element.Label });
@@ -133,7 +135,7 @@ public static partial class ActionValidator
                 // Campo de busca com lista (cargo, instituição): a IA manda "fill", mas o valor só vale quando a sugestão é escolhida na lista.
                 // Sem fato citado é pergunta; com fato, escolhe digitando e clicando na sugestão.
                 case "fill" when element.Kind == "combobox":
-                    if (!byId.TryGetValue(action.Source, out var comboFact)) { if (!Answered(element)) toAnswer.Add(element); else rejected.Add($"fill {action.Id}: \"{Text.Take(element.Label, 40)}\" já está preenchido"); break; }
+                    if (!byId.TryGetValue(action.Source, out var comboFact) || (comboFact = FitAddress(element, comboFact, facts)) is null) { if (!Answered(element)) toAnswer.Add(element); else rejected.Add($"fill {action.Id}: \"{Text.Take(element.Label, 40)}\" já está preenchido"); break; }
                     var comboValue = MatchOption(element, action.Value) ?? MatchOption(element, comboFact.Value) ?? (element.OptionList.Count == 0 ? comboFact.Value : null);
                     if (comboValue is null) { toAnswer.Add(element); break; }
                     if (AlreadyChosen(element, comboValue)) { rejected.Add($"fill {action.Id}: \"{Text.Take(comboValue, 40)}\" já está escolhido"); break; }
@@ -141,7 +143,7 @@ public static partial class ActionValidator
                     break;
 
                 case "choose" when ChoiceKinds.Contains(element.Kind):
-                    if (!byId.TryGetValue(action.Source, out var chosenFact)) { if (!Answered(element)) toAnswer.Add(element); break; }
+                    if (!byId.TryGetValue(action.Source, out var chosenFact) || (chosenFact = FitAddress(element, chosenFact, facts)) is null) { if (!Answered(element)) toAnswer.Add(element); break; }
                     var option = MatchOption(element, action.Value) ?? MatchOption(element, chosenFact.Value);
                     if (option is null && element.Kind == "combobox" && element.OptionList.Count == 0)
                         option = SameData(action.Value, chosenFact.Value) && action.Value.Length > 0 ? action.Value : chosenFact.Value; // lista só aparece ao digitar
@@ -263,6 +265,32 @@ public static partial class ActionValidator
         return null;
     }
 
+    [GeneratedRegex(@"\d{1,3}(?:[.,]\d{3})+|\d+")]
+    private static partial Regex AmountPart();
+
+    [GeneratedRegex(@"\b(BRL|USD|EUR|GBP|CAD|MXN|ARS|CLP|COP|AUD|CHF|INR)\b|R\$")]
+    private static partial Regex CurrencyMark();
+
+    private static string Currency(string text) => CurrencyMark().Match(text.ToUpperInvariant()) is { Success: true } m ? m.Value == "R$" ? "BRL" : m.Value : "";
+
+    /// <summary>
+    /// Lista de faixas ("BRL $35,000 - $40,000") para um valor digitado ("36000", "BRL 36000", "R$ 36.000"): a faixa que o contém. Só de mil
+    /// para cima e só sobre a lista inteira: num pedaço filtrado pelo site podia sobrar uma moeda só, a errada.
+    /// </summary>
+    public static string? RangeHolding(IReadOnlyList<string> options, string wanted)
+    {
+        static long Number(string text) => long.TryParse(text.Replace(".", "").Replace(",", ""), out var n) ? n : -1;
+        var currency = Currency(wanted);
+        var typed = CurrencyMark().Replace(wanted.ToUpperInvariant(), "").Trim().TrimStart('$').Trim();
+        if (currency.Length > 0) options = options.Where(o => Currency(o) == currency).ToList();
+        if (AmountPart().Match(typed) is not { Success: true } only || only.Length != typed.Length || Number(typed) is var value && value < 1000) return null;
+        // Lista com faixas em mais de uma moeda: o número não diz qual (saiu "USD" para um salário em reais).
+        if (options.Where(o => AmountPart().Matches(o).Count == 2).Select(o => o[..AmountPart().Match(o).Index].Trim()).Distinct().Count() > 1) return null;
+        var holding = options.Where(o => AmountPart().Matches(o) is { Count: 2 } ends && Number(ends[0].Value) <= value && value < Number(ends[1].Value)).ToList();
+        // A mesma faixa em várias moedas ("USD …", "BRL …"): o número não diz qual, e a moeda não é chutada.
+        return holding.Count == 1 ? holding[0] : null;
+    }
+
     private static bool IsWithDialCode(string option, string name) =>
         option.StartsWith(name + " +", StringComparison.Ordinal) && option[(name.Length + 2)..].All(char.IsAsciiDigit);
 
@@ -270,6 +298,7 @@ public static partial class ActionValidator
     public static string? MatchOption(PageElement element, string wanted)
     {
         if (PickOption(element.OptionList, wanted) is { } picked) return picked;
+        if (RangeHolding(element.OptionList, wanted) is { } range) return range;
         var target = Fold(wanted);
         if (target.Length == 0 || element.OptionList.Count == 0) return null;
         var exact = element.OptionList.FirstOrDefault(o => Fold(o) == target);
@@ -297,6 +326,40 @@ public static partial class ActionValidator
         "choose" => element.Error.Length == 0 && AlreadyChosen(element, action.Value),
         _ => false,
     };
+
+    // As partes de um endereço: o rótulo que nomeia uma só delas não aceita o fato de outra.
+    private static readonly (string Part, Regex Label, string[] Facts)[] AddressParts =
+    [
+        ("district", new(@"\b(bairro|neighbou?rhood|district)\b"), []),
+        ("street", new(@"\b(logradouro|rua|street|endereco|address)\b"), ["cfg:candidate_street", "ext:streetAddress"]),
+        ("city", new(@"\b(cidade|city)\b"), ["cfg:candidate_city", "ext:city"]),
+        ("state", new(@"\b(estado|state|uf|province)\b"), ["cfg:candidate_state", "ext:state"]),
+        ("country", new(@"\b(pais|country)\b"), ["cfg:candidate_country", "ext:country"]),
+        ("zip", new(@"\b(cep|zip|postal)\b"), ["cfg:candidate_postal_code", "ext:zip"]),
+    ];
+
+    /// <summary>
+    /// O fato citado, se ele serve ao campo de endereço; o fato certo quando a IA citou o de outra parte (a cidade em "Endereço"); ou
+    /// <c>null</c> quando não há o certo (a rua em "Bairro"). Rótulo que nomeia duas partes ou nenhuma fica como a IA propôs.
+    /// </summary>
+    private static CandidateFact? FitAddress(PageElement element, CandidateFact fact, IReadOnlyList<CandidateFact> facts)
+    {
+        var label = Fold(element.Label);
+        if (AddressParts.All(p => !p.Facts.Contains(fact.Id)) || Regex.IsMatch(label, @"\b(e ?mail|web|url)\b")) return fact;
+        var named = AddressParts.Where(p => p.Label.IsMatch(label)).ToList();
+        if (named.Count != 1 || named[0].Facts.Contains(fact.Id)) return fact;
+        return named[0].Facts.Select(id => facts.FirstOrDefault(f => f.Id == id)).FirstOrDefault(f => f is not null);
+    }
+
+    /// <summary>A data do perfil ("2003-01-18") no formato que o campo de texto pede; sem pedido, como veio.</summary>
+    public static string FitDate(PageElement element, string value)
+    {
+        if (element.Kind != "text" || element.Type == "date"
+            || !DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)) return value;
+        var hint = Fold(element.Label + " " + element.Placeholder);
+        var format = Regex.IsMatch(hint, @"\bdd (mm) (yyyy|aaaa)\b") ? "dd/MM/yyyy" : Regex.IsMatch(hint, @"\bmm dd yyyy\b") ? "MM/dd/yyyy" : null;
+        return format is null ? value : date.ToString(format, CultureInfo.InvariantCulture);
+    }
 
     /// <summary>O campo já tem um valor e nenhum erro.</summary>
     private static bool Answered(PageElement element) => (element.Value.Trim().Length > 0 || element.Checked) && element.Error.Length == 0;
@@ -433,10 +496,29 @@ public static partial class ActionValidator
     {
         if (text.Length <= limit) return text;
         var cut = text[..limit];
+        // Só pontuação seguida de espaço fecha frase: o ponto de "ASP.NET", "Node.js" ou de um endereço não.
         var sentence = cut.LastIndexOfAny(['.', '!', '?']);
+        while (sentence >= 0 && !char.IsWhiteSpace(text[sentence + 1])) sentence = sentence == 0 ? -1 : cut.LastIndexOfAny(['.', '!', '?'], sentence - 1);
         if (sentence >= limit / 2) return cut[..(sentence + 1)].TrimEnd();
         var space = cut.LastIndexOf(' ');
         return (space > 0 ? cut[..space] : cut).TrimEnd(',', ';', ':', ' ');
+    }
+
+    /// <summary>
+    /// O valor para um campo com tamanho máximo: o navegador cortaria o excesso no meio da frase e sem erro nenhum. Encurta no fim de uma
+    /// frase inteira; <c>null</c> quando não há frase que caiba (aí o campo vai para quem sabe reescrever).
+    /// </summary>
+    public static string? FitMaxLength(PageElement element, string value)
+    {
+        if (element.MaxLength <= 0 || value.Length <= element.MaxLength) return value;
+        // CPF, telefone ou CEP com máscara: só os dígitos cabem; número nunca é cortado.
+        if (value.All(c => char.IsDigit(c) || " .-/()+".Contains(c)))
+        {
+            var digits = string.Concat(value.Where(char.IsDigit));
+            return digits.Length <= element.MaxLength ? digits : null;
+        }
+        var fitted = FitLength(value, element.MaxLength);
+        return fitted.Length > 0 && fitted[^1] is '.' or '!' or '?' ? fitted : null;
     }
 
     /// <summary>

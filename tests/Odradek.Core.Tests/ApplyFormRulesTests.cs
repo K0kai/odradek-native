@@ -200,7 +200,7 @@ public class ApplyFormRulesTests
 
     private static ApplyAgent Agent(FakeSession session, Func<string, JsonObject> reply, ApplyAgentOptions? options = null, Action<string>? log = null) =>
         new ApplyAgent(session, (prompt, _, _) => Task.FromResult((reply(prompt), "x/y")), new ApplyAnswers((_, _) => Task.FromResult(("MISSING: x", "x/y")), []), Facts,
-            new JsonObject { ["profile"] = new JsonObject { ["firstName"] = "Ana" } }, new ApplyFiles(null, null),
+            new ApplyFiles(null, null),
             options ?? new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, log ?? (_ => { }), (_, _) => { }).ForRun(1);
 
     private static JsonObject Reply(string kind, params (string Op, string Id, string Fact, string Option)[] actions) => new()
@@ -221,7 +221,7 @@ public class ApplyFormRulesTests
         var approvals = 0;
         var log = new List<string>();
         var agent = new ApplyAgent(session, (_, _, _) => Task.FromResult((Reply("form", ("choose", "f0e8", "cfg:first_name", "Ana"), ("submit", "f0e7", "", "")), "x/y")),
-            new ApplyAnswers((_, _) => Task.FromResult(("MISSING: x", "x/y")), []), Facts, new JsonObject { ["profile"] = new JsonObject { ["firstName"] = "Ana" } },
+            new ApplyAnswers((_, _) => Task.FromResult(("MISSING: x", "x/y")), []), Facts, 
             new ApplyFiles(null, null), new ApplyAgentOptions { ConfirmBeforeSubmit = true, ActionPause = () => TimeSpan.Zero, ApprovalWait = TimeSpan.Zero },
             log.Add, (_, _) => { }, _ => { approvals++; return Task.CompletedTask; }).ForRun(1);
 

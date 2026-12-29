@@ -199,10 +199,11 @@ public partial class MainWindow
     {
         if (_applyDetail is not { } run || ApplyStoreOrNull is not { } store) return;
         if (ApplyRuntime.Decide(run.Id, approve)) { Notify(approve ? "Envio aprovado." : "Envio recusado: a vaga volta para você.", false); return; }
-        // A execução já não estava esperando (prazo acabou): a aprovação vale para a próxima tentativa, que preenche e envia sozinha.
+        // A execução já não estava esperando (prazo acabou): ela é preenchida de novo e pede a confirmação outra vez, com a página aberta.
+        // Uma aprovação guardada enviava sozinha um formulário que ninguém tinha visto.
         _ = RunAsync(() =>
         {
-            if (approve) return store.Retry(run.Id, approveSubmit: true) ? "Aprovada: ela será preenchida de novo e enviada." : "Esta candidatura não pode recomeçar agora.";
+            if (approve) return store.Retry(run.Id) ? "Ela será preenchida de novo e vai pedir sua confirmação antes de enviar." : "Esta candidatura não pode recomeçar agora.";
             store.SetState(run.Id, ApplyStates.Manual, "você recusou o envio automático");
             store.MarkManual(run.JobId, "você recusou o envio automático");
             return "Envio recusado: a vaga volta para “Para revisar”.";
@@ -473,7 +474,7 @@ public partial class MainWindow
             }
             else
             {
-                var box = new TextBox { AcceptsReturn = true, TextWrapping = Avalonia.Media.TextWrapping.Wrap, MinHeight = 34 };
+                var box = new TextBox { AcceptsReturn = true, TextWrapping = Avalonia.Media.TextWrapping.Wrap, MinHeight = 34, MaxLength = question.MaxLength };
                 ApplyQuestionsHost.Children.Add(box);
                 inputs.Add((question, () => box.Text ?? "", AddSaveChoice(question)));
             }

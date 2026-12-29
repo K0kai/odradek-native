@@ -229,7 +229,6 @@ public class ApplyRescueTests
         Task.FromResult((new JsonObject { ["page_kind"] = "other", ["notes"] = "", ["actions"] = new JsonArray() }, "m"));
 
     private static readonly ApplyJob Job = new(1, 1, "Engineer", "Acme", "https://jobs.acme.test/1", "Build things.");
-    private static readonly JsonObject Prefill = new() { ["profile"] = new JsonObject { ["firstName"] = "Ana" } };
 
     private sealed class ScriptedEyes(params JsonObject[] replies)
     {
@@ -248,7 +247,7 @@ public class ApplyRescueTests
         var log = new List<string>();
         var rescue = eyes is null ? null : new ApplyRescue(eyes.See, log.Add, maxActions: 6, pause: () => TimeSpan.Zero);
         var agent = new ApplyAgent(session, Idle, new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []),
-            [new("cfg:city", "Cidade", "Manaus")], Prefill, new ApplyFiles(null, null),
+            [new("cfg:city", "Cidade", "Manaus")], new ApplyFiles(null, null),
             new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { }, rescue: rescue).ForRun(1);
         return (agent, log);
     }
@@ -290,7 +289,7 @@ public class ApplyRescueTests
         var log = new List<string>();
         var rescue = new ApplyRescue(eyes.See, log.Add, maxActions: 6, pause: () => TimeSpan.Zero);
         await new ApplyAgent(session, Idle, new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []),
-            [new("cfg:city", "Cidade", "Manaus"), new("cover_letter", "Carta", "texto secreto da carta")], Prefill, new ApplyFiles(null, null),
+            [new("cfg:city", "Cidade", "Manaus"), new("cover_letter", "Carta", "texto secreto da carta")], new ApplyFiles(null, null),
             new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { }, rescue: rescue).ForRun(1)
             .RunAsync(Job, default);
 
@@ -347,7 +346,7 @@ public class ApplyRescueTests
         {
             ["page_kind"] = "form", ["notes"] = "",
             ["actions"] = new JsonArray(new JsonObject { ["op"] = "click", ["id"] = "f0e7", ["fact"] = "", ["option"] = "", ["value"] = "" }),
-        }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [], Prefill, new ApplyFiles(null, null),
+        }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [], new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }, saveDiagnostic: (name, _) => saved.Add(name)).ForRun(1);
 
         await agent.RunAsync(Job, default);
@@ -367,7 +366,7 @@ public class ApplyRescueTests
         {
             ["page_kind"] = "form", ["notes"] = "",
             ["actions"] = new JsonArray(new JsonObject { ["op"] = "submit", ["id"] = "f0e7", ["fact"] = "", ["option"] = "", ["value"] = "" }),
-        }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [], Prefill, new ApplyFiles(null, null),
+        }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [], new ApplyFiles(null, null),
             new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }, rescue: rescue).ForRun(1);
 
         var outcome = await agent.RunAsync(Job, default); // sem exceção: a fila não recomeça
@@ -378,7 +377,7 @@ public class ApplyRescueTests
     }
 
     private static ApplyAgent Agent(FakeSession session, ApplyRescue rescue, List<string> log) =>
-        new ApplyAgent(session, Idle, new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [new("cfg:city", "Cidade", "Manaus")], Prefill,
+        new ApplyAgent(session, Idle, new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [new("cfg:city", "Cidade", "Manaus")], 
             new ApplyFiles(null, null), new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { }, rescue: rescue).ForRun(1);
 
     // Vaga 2764 (Sólides): o app enviou o currículo na importação opcional e o arquivo substituiria as formações cadastradas.
@@ -433,7 +432,7 @@ public class ApplyRescueTests
         {
             ["page_kind"] = "form", ["notes"] = "",
             ["actions"] = new JsonArray(new JsonObject { ["op"] = step == 1 ? "click" : stale, ["id"] = step == 1 || stale == "click" ? "a1" : "f1", ["fact"] = "", ["option"] = "", ["value"] = "" }),
-        }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [], Prefill, new ApplyFiles(null, null),
+        }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), []), [], new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { }).ForRun(1);
 
         await agent.RunAsync(Job, default);
@@ -458,7 +457,7 @@ public class ApplyRescueTests
                 new JsonObject { ["op"] = "fill", ["id"] = "f1", ["fact"] = "cover_letter", ["option"] = "", ["value"] = "" },
                 new JsonObject { ["op"] = "fill", ["id"] = "f2", ["fact"] = "cfg:role", ["option"] = "", ["value"] = "" }),
         }, "m")), new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []),
-            [new("cover_letter", "Carta", "Prezados, segue minha carta."), new("cfg:role", "Cargo", "Desenvolvedor")], Prefill, new ApplyFiles(null, null),
+            [new("cover_letter", "Carta", "Prezados, segue minha carta."), new("cfg:role", "Cargo", "Desenvolvedor")], new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { }).ForRun(1);
 
         await agent.RunAsync(Job, default);
@@ -479,7 +478,7 @@ public class ApplyRescueTests
         };
         var asked = 0;
         var agent = new ApplyAgent(session, (_, _, _) => { asked++; throw new InvalidOperationException("sem IA nesta etapa"); },
-            new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []), [], Prefill, new ApplyFiles(null, null),
+            new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []), [], new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).ForRun(1);
 
         var outcome = await agent.RunAsync(Job, default);

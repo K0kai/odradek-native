@@ -33,14 +33,28 @@ public static partial class LanguageDetector
     ];
     private static readonly string[] OnlyPortuguese = ["uma", "não", "você", "com", "em", "experiência", "ou", "ao", "dos", "das", "são", "mais", "benefícios", "conhecimento"];
 
+    // Sem a lista de cada idioma (holandês saía como "pt" pelo "de"): um texto longo quase sem palavra que só o português ou só o inglês
+    // usa é de outro idioma. "de", "para" e "team" ficam de fora por serem de vários. Anúncio em tópicos quase não tem essas palavras:
+    // as com "ã"/"õ" (manutenção, informações) também contam para o português.
+    private static readonly string[] EnglishEvidence = ["the", "and", "with", "for", "you", "experience", "responsibilities", "requirements", "benefits", "work"];
+    private const int EnoughWords = 60;
+    private const double MinEvidence = 0.03;
+
+    [GeneratedRegex(@"\S*(://|@|\.com\b)\S*")] private static partial Regex Addresses();
+    [GeneratedRegex(@"\p{L}+")] private static partial Regex Words();
+    [GeneratedRegex(@"\p{L}*[ãõ]\p{L}*")] private static partial Regex Nasal();
+
     /// <summary>A vaga está num idioma que não é português nem inglês: o currículo que vai é o em inglês.</summary>
     public static bool IsOther(string? text)
     {
         var sample = Text.Take(Spaces().Replace(Tags().Replace(text ?? "", " "), " ").Trim(), 12000);
-        var normalized = " " + Regex.Replace(sample.ToLowerInvariant(), @"[^\p{L}]+", "  ") + " ";
+        sample = Addresses().Replace(sample.ToLowerInvariant(), " ");
+        var normalized = " " + Regex.Replace(sample, @"[^\p{L}]+", "  ") + " ";
         int Total(string[] words) => words.Sum(word => Count(normalized, $" {word} "));
         var other = Total(OtherWords);
-        return other >= 5 && other > Total(OnlyPortuguese) && other > Total(English);
+        if (other >= 5 && other > Total(OnlyPortuguese) && other > Total(English)) return true;
+        var words = Words().Count(sample);
+        return words >= EnoughWords && Total(OnlyPortuguese) + Total(EnglishEvidence) + Nasal().Count(sample) < words * MinEvidence;
     }
 
     public static (string Language, double Confidence) Detect(string? text)

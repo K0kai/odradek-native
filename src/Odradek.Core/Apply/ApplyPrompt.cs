@@ -11,6 +11,14 @@ public static class ApplyPrompt
 
     public const int MaxElements = 120;
     public const int MaxTextChars = 3500;
+    /// <summary>
+    /// Acima disto o pedido (com a reserva da resposta e o esquema) passa de ~7500 tokens e o Groq, de 8000, é pulado. Aí o que menos
+    /// pesa encolhe: botões e links atrás da janela aberta, depois o texto visível e o histórico. Campo, opção, botão alcançável e fato
+    /// ficam. Se nem assim couber no Groq, vai o pedido inteiro: cortar só tiraria contexto dos modelos grandes.
+    /// </summary>
+    public const int MaxPromptChars = 17_000;
+    private const int GroqPromptChars = 18_500;
+    private const int ShortTextChars = 1200, ShortHistory = 6;
 
     public static JsonObject Schema() => new()
     {
@@ -42,6 +50,20 @@ public static class ApplyPrompt
 
     public static string Build(string jobTitle, string company, string jobUrl, PageSnapshot page, IReadOnlyList<CandidateFact> facts, IReadOnlyList<string> history,
         bool allowConsent, string siteHint = "")
+    {
+        string Fit(bool dropCovered, int textChars, int historyLines) =>
+            Compose(jobTitle, company, jobUrl, page, facts, history, allowConsent, siteHint, dropCovered, textChars, historyLines);
+        var full = Fit(false, MaxTextChars, 12);
+        var prompt = full;
+        var covered = page.Overlay.Length > 0;
+        if (prompt.Length > MaxPromptChars && covered) prompt = Fit(true, MaxTextChars, 12);
+        if (prompt.Length > MaxPromptChars) prompt = Fit(covered, ShortTextChars, 12);
+        if (prompt.Length > MaxPromptChars) prompt = Fit(covered, ShortTextChars, ShortHistory);
+        return prompt.Length > GroqPromptChars ? full : prompt;
+    }
+
+    private static string Compose(string jobTitle, string company, string jobUrl, PageSnapshot page, IReadOnlyList<CandidateFact> facts, IReadOnlyList<string> history,
+        bool allowConsent, string siteHint, bool dropCovered, int textChars, int historyLines)
     {
         var builder = new StringBuilder();
         builder.Append($"""
@@ -75,18 +97,20 @@ Candidate facts (id | label | value):
         if (history.Count > 0)
         {
             builder.Append("\nWhat you already did (oldest first):\n");
-            foreach (var line in history.TakeLast(12)) builder.Append("- ").Append(line).Append('\n');
+            foreach (var line in history.TakeLast(historyLines)) builder.Append("- ").Append(line).Append('\n');
         }
-        builder.Append($"\nCurrent page: {page.Url}\nTitle: {page.Title}\nVisible text (excerpt):\n{Text.Take(page.Text, MaxTextChars)}\n");
+        builder.Append($"\nCurrent page: {page.Url}\nTitle: {page.Title}\nVisible text (excerpt):\n{Text.Take(page.Text, textChars)}\n");
         if (page.Overlay.Length > 0)
             builder.Append($"A window is open over the page: \"{Text.Take(page.Overlay, 80)}\". The rest of the page is behind it: act on the controls that are not covered.\n");
         builder.Append("\nInteractive elements (id | kind | type | label | required | current value | options | error | covered):\n");
-        foreach (var element in page.Elements.Take(MaxElements))
+        var listed = dropCovered ? page.Elements.Where(e => !(e.Covered && e.Kind is "button" or "link")).ToList() : page.Elements;
+        if (listed.Count < page.Elements.Count) builder.Append($"({page.Elements.Count - listed.Count} buttons and links behind the open window are not listed)\n");
+        foreach (var element in listed.Take(MaxElements))
         {
             var options = element.OptionList.Count > 0 ? string.Join(" / ", element.OptionList.Take(40).Select(o => Text.Take(o, 60))) : "";
             builder.Append($"{element.Id} | {element.Kind} | {element.Type} | {Text.Take(element.Label.Replace('\n', ' '), 200)} | {(element.Required ? "required" : "")} | {Text.Take(element.Checked ? "[checked]" : element.Value, 80)} | {options} | {Text.Take(element.Error, 120)}{(element.Disabled ? " | disabled" : "")}{(element.Covered ? " | covered" : "")}\n");
         }
-        if (page.Elements.Count > MaxElements) builder.Append($"(+{page.Elements.Count - MaxElements} more elements below; scroll is automatic after you act on these)\n");
+        if (listed.Count > MaxElements) builder.Append($"(+{listed.Count - MaxElements} more elements below; scroll is automatic after you act on these)\n");
         return builder.ToString();
     }
 

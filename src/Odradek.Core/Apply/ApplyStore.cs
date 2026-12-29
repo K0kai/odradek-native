@@ -115,6 +115,7 @@ public sealed class ApplyStore(Database db)
         {
             var status = connection.ExecuteScalar<string?>("SELECT status FROM jobs WHERE id=@jobId", new { jobId }, tx);
             if (status is null or "applied") return null;
+            if (Collector.PostImport.IsPostUrl(connection.ExecuteScalar<string?>("SELECT url FROM jobs WHERE id=@jobId", new { jobId }, tx))) return null; // sem página para preencher
             var existing = connection.ExecuteScalar<long?>(
                 $"SELECT id FROM apply_runs WHERE job_id=@jobId AND state IN ({InList(ApplyStates.Active)}) ORDER BY id DESC LIMIT 1", new { jobId }, tx);
             if (existing is { } id) return id;
@@ -250,6 +251,13 @@ public sealed class ApplyStore(Database db)
             connection.Execute("UPDATE apply_runs SET log=@log, updated_at=@now WHERE id=@id", new { log, id, now = Clock.NowIso() });
         }
         Changed(id);
+    }
+
+    /// <summary>A tentativa não conta no limite de falhas (o que parou não foi um erro da candidatura).</summary>
+    public void ForgiveAttempt(long id)
+    {
+        using var connection = db.Open();
+        connection.Execute("UPDATE apply_runs SET attempts_at_retry=attempts_at_retry+1 WHERE id=@id", new { id });
     }
 
     // ------------------------------------------------------------ ações do usuário
@@ -486,7 +494,7 @@ public sealed class ApplyStore(Database db)
     public static string QuestionsJson(IEnumerable<OpenQuestion> questions) =>
         new JsonArray(questions.Select(q => (JsonNode?)new JsonObject
         {
-            ["id"] = q.ElementId, ["question"] = q.Question, ["options"] = new JsonArray(q.Options.Select(o => (JsonNode?)o).ToArray()), ["required"] = q.Required, ["multiple"] = q.Multiple,
+            ["id"] = q.ElementId, ["question"] = q.Question, ["options"] = new JsonArray(q.Options.Select(o => (JsonNode?)o).ToArray()), ["required"] = q.Required, ["multiple"] = q.Multiple, ["max_length"] = q.MaxLength,
         }).ToArray()).ToJsonString();
 
     public static IReadOnlyList<OpenQuestion> ParseQuestions(string json)
@@ -498,7 +506,8 @@ public sealed class ApplyStore(Database db)
                 Text.PyStr(q["id"]), Text.PyStr(q["question"]),
                 (q["options"] as JsonArray ?? []).Select(o => Text.PyStr(o)).Where(o => o.Length > 0).ToList(),
                 q["required"] is JsonValue r && r.TryGetValue<bool>(out var required) && required,
-                q["multiple"] is JsonValue m && m.TryGetValue<bool>(out var multiple) && multiple)).ToList();
+                q["multiple"] is JsonValue m && m.TryGetValue<bool>(out var multiple) && multiple,
+                q["max_length"] is JsonValue l && l.TryGetValue<int>(out var max) ? max : 0)).ToList();
         }
         catch (JsonException) { return []; }
     }

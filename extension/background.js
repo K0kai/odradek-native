@@ -169,3 +169,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 chrome.runtime.onInstalled.addListener(scheduleAutoApply);
 chrome.runtime.onStartup.addListener(scheduleAutoApply);
+// The alarm can be gone without either event above (extension turned off and on, browser data cleared): without it the app
+// asks for a session and nobody answers. Checked every time the worker wakes up.
+chrome.alarms.get(APPLY_ALARM).then((alarm) => { if (!alarm) scheduleAutoApply(); });

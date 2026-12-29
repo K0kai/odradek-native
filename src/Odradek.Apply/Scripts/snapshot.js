@@ -68,7 +68,7 @@
       for (let i = unique.length - 1; i >= 0; i--) if (folded.includes(unique[i].toLowerCase())) unique.splice(i, 1);
       unique.push(part);
     }
-    return unique.join(" ").slice(0, 400);
+    return unique.join(" ").slice(0, 600);
   }
 
   // Frases de recusa de um campo. Estreitas de propósito: um texto de ajuda ("Informe seu nome") não é erro.
@@ -115,6 +115,29 @@
   // "aria-invalid:border-red") só descrevem como o campo ficaria se tivesse erro, e estão em todos os campos do formulário.
   const errorClass = (el) => [...el.classList].some((name) => /error|invalid/i.test(name) && !/[:\[\]]/.test(name));
 
+  const isSummary = (node) => node.matches("a, button") || Boolean(node.querySelector("li, a, button"));
+  const MISSING = /required|missing|obrigat|preench|obligatori|erforderlich/i;
+
+  // O que o resumo de recusa nomeia é obrigatório, mesmo sem marca no campo: há sites que só dizem quais são depois do envio.
+  function requireNamed(elements) {
+    const named = all("[class], [role='alert']")
+      .filter((node) => (node.matches("[role='alert']") || errorClass(node)) && isSummary(node) && !node.querySelector(CONTROLS) && visible(node))
+      .flatMap((node) => String(node.innerText || "").split("\n"))
+      .map((line) => fold(clean(line)).replace(/[.!\s]+$/, ""))
+      .filter(Boolean);
+    if (!named.some((line) => MISSING.test(line))) return;
+    const bare = (text) => fold(text).replace(/\([^()]*\.\.\.\)/g, "").replace(/\[[^\]]*\]/g, "").replace(/[*\s]+$/, "").trim();
+    const names = (question) => question.length > 1 && named.some((line) => line === question || line.endsWith(`: ${question}`)
+      || line.startsWith(`${question}:`) || (line.startsWith(`${question} `) && MISSING.test(line.slice(question.length))));
+    for (const element of elements) {
+      if (element.kind === "button" || element.kind === "link") continue;
+      const cut = element.kind === "checkbox" ? element.label.lastIndexOf(" — ") : -1;
+      if (cut < 0) { if (names(bare(element.label))) element.required = true; continue; }
+      const question = element.label.slice(0, cut);
+      if (!/\*\s*$/.test(question) && names(bare(question))) element.label = `${question} *${element.label.slice(cut)}`;
+    }
+  }
+
   function errorOf(el) {
     const ids = [el.getAttribute("aria-errormessage"), el.getAttribute("aria-invalid") === "true" ? el.getAttribute("aria-describedby") : ""].filter(Boolean).join(" ");
     const texts = ids.split(/\s+/).filter(Boolean).map((id) => clean(byDomId(el, id)?.innerText)).filter(Boolean);
@@ -125,6 +148,8 @@
         // Uma mensagem de erro não tem campos dentro: o bloco de outro campo não é o erro deste.
         // O rótulo do campo costuma ganhar a classe de erro quando ele é recusado ("error--text"), mas a mensagem é outro elemento.
         if (candidate.contains(el) || candidate.matches("label, legend") || candidate.querySelector(CONTROLS) || !visible(candidate)) continue;
+        // O resumo do formulário ("corrija: campo X, campo Y") fica acima de vários campos e não é o erro de nenhum deles.
+        if (isSummary(candidate) && fields(node) > 1) continue;
         const text = clean(candidate.innerText);
         if (text && text.length < 200) { texts.push(text); break; }
       }
@@ -158,7 +183,21 @@
 
   const markedRequired = (label) => /(^|[\s_-])required([\s_-]|$)/i.test(label?.getAttribute("class") || "");
   const required = (el, label) => Boolean(el.required || el.getAttribute("aria-required") === "true" || /\*\s*$|\*\s*\(|\*\s*(obrigat[óo]rio|required)\s*$/i.test(label)
-    || [...(el.labels || [])].some((label) => markedRequired(label) || [...label.querySelectorAll("[class*='required' i]")].some(markedRequired)));
+    || [...(el.labels?.length ? el.labels : headingLabels([el]))].some(requiredLabel));
+  // O enunciado marcado: pela classe, por um filho com ela, ou pelo asterisco desenhado só no CSS.
+  const requiredLabel = (label) => markedRequired(label) || [...label.querySelectorAll("[class*='required' i]")].some(markedRequired)
+    || ["::before", "::after"].some((side) => getComputedStyle(label, side).content.includes("*"));
+  // O enunciado que não está ligado ao campo (Ashby: "for" sem id igual; grupo de rádios sob um <label>): o único label ou legend do menor
+  // bloco que só tem estes campos.
+  function headingLabels(controls) {
+    for (let node = controls[0].parentElement, depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+      if ([...node.querySelectorAll(CONTROLS)].some((other) => !controls.includes(other))) break;
+      if (!controls.every((control) => node.contains(control))) continue;
+      const heads = [...node.querySelectorAll("label, legend")].filter((head) => !controls.some((control) => head.control === control || head.contains(control)));
+      if (heads.length) return heads.length === 1 ? heads : [];
+    }
+    return [];
+  }
 
   // The question of a radio group: legend, radiogroup name, or the text of the smallest box around all its radios.
   function groupQuestion(radios) {
@@ -269,7 +308,10 @@
     if (!box) return label;
     if (!blockQuestions.has(box)) {
       const boxes = [...box.querySelectorAll(BOXES)];
-      blockQuestions.set(box, boxes.length < 2 || boxes.length > (declared ? MAX_OPTIONS : 12) ? "" : groupQuestion(boxes));
+      let question = boxes.length < 2 || boxes.length > (declared ? MAX_OPTIONS : 12) ? "" : groupQuestion(boxes);
+      // Obrigatória só pela classe ou pelo CSS do enunciado (Ashby): o asterisco vai no texto, que é onde o grupo de caixas é lido.
+      if (question && !/\*\s*$/.test(question) && headingLabels(boxes).some(requiredLabel)) question += " *";
+      blockQuestions.set(box, question);
     }
     const question = blockQuestions.get(box);
     if (!question || question.length > 300 || fold(question) === fold(label)) return label;
@@ -477,6 +519,8 @@
     let section = "";
     for (let depth = 0; depth < 8 && node && !node.matches("body, form"); depth++, node = node.parentElement) {
       if (node.querySelectorAll("input[type='file']").length > 1 || clean(node.innerText).length > 300) break;
+      // Um bloco que já tem outro campo à vista é a seção inteira: o asterisco solto do "First name" tornava a foto opcional obrigatória (Workable).
+      if ([...node.querySelectorAll(CONTROLS)].some((other) => other !== el && other.type !== "file" && visible(other))) break;
       section = (node.innerText || "").split("\n").map(clean).filter(Boolean)[0] || section;
     }
     const own = labelOf(el) || clean(el.closest("div")?.innerText).slice(0, 200);
@@ -528,7 +572,7 @@
       } else {
         const multiline = el.matches("textarea") || el.isContentEditable;
         const value = isPromptInput(el) ? promptPicked(el) : el.matches("input, textarea") ? el.value : el.innerText;
-        push(el, { kind: multiline ? "textarea" : "text", type: type || (multiline ? "textarea" : "text"), label, required: required(el, label), value: clean(value).slice(0, 300), error: errorOf(el), disabled, placeholder: el.getAttribute("placeholder") || "", prefix: prefixOf(el) });
+        push(el, { kind: multiline ? "textarea" : "text", type: type || (multiline ? "textarea" : "text"), label, required: required(el, label), value: clean(value).slice(0, 300), error: errorOf(el), disabled, placeholder: el.getAttribute("placeholder") || "", prefix: prefixOf(el), maxLength: el.maxLength > 0 ? el.maxLength : 0 });
       }
     }
 
@@ -548,7 +592,7 @@
       const checked = radios.find(isChecked);
       push(radios[0], {
         kind: "radio", type: "radio", label: question, // Nível das "Habilidades para a vaga" da Sólides: eliminatório, mas sem asterisco nem atributo até o "Avançar" recusar.
-        required: radios.some((radio) => radio.required || radio.getAttribute("aria-required") === "true" || /^skills\.\d+\.level$/.test(radio.name || "")) || /\*\s*$/.test(question),
+        required: radios.some((radio) => radio.required || radio.getAttribute("aria-required") === "true" || /^skills\.\d+\.level$/.test(radio.name || "")) || /\*\s*$/.test(question) || headingLabels(radios).some(requiredLabel),
         value: checked ? optionLabel(checked) : "", options: radios.map(optionLabel).filter(Boolean), error: groupError(radios),
       });
       for (const radio of radios) { idFor(radio, frame); seen.add(radio); }
@@ -582,7 +626,7 @@
       group.host.dataset.odrGroup = "boxes";
       push(group.host, {
         kind: "radio", type: "radio", label: question,
-        required: group.boxes.some((box) => box.required || box.getAttribute("aria-required") === "true") || /\*\s*$/.test(question),
+        required: group.boxes.some((box) => box.required || box.getAttribute("aria-required") === "true") || /\*\s*$/.test(question) || headingLabels(group.boxes).some(requiredLabel),
         value: chosen ? optionLabel(chosen) : "", options: group.boxes.map(optionLabel).filter(Boolean), error: errorOf(group.boxes[0]),
       });
       for (const box of group.boxes) { idFor(box, frame); seen.add(box); }
@@ -626,6 +670,7 @@
     if (dialog) for (const el of pointerItems(dialog)) push(el, { kind: "button", type: "", label: clean(el.innerText), disabled: false });
 
     const text = clean(document.body?.innerText || "").slice(0, 6000);
+    requireNamed(elements);
     return { url: location.href, title: document.title || "", text, elements: elements.slice(0, 260), hasPassword, overlay };
   }
 

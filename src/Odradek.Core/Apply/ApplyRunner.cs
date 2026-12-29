@@ -336,21 +336,26 @@ public sealed class ApplyRunner : IDisposable
             var files = PrepareFiles(job, folder, cfg, tailored);
             var userAnswers = _store.UserAnswers();
             var facts = ApplyProfile.Facts(cfg, userAnswers, ApplyProfile.CoverLetter(_db, job.Id));
-            var answers = new ApplyAnswers((question, token) => AskAssistantAsync(question, cfg, call, tailored, token), userAnswers, settings.AllowConsent)
+            var retryDelays = new ApplyAgentOptions().AiRetryDelays;
+            var answers = new ApplyAnswers((question, token) => AiRetry.RunAsync(t => AskAssistantAsync(question, cfg, call, tailored, t),
+                retryDelays, line => _store.AppendLog(run.Id, line), token), userAnswers, settings.AllowConsent)
             {
                 Mentions = (question, skills) => ApplyAnswers.MentionsAny(AssistantContext(question, cfg), skills),
                 HomeCountry = JobAssessment.InferCandidateCountry(cfg),
                 HomeCities = JobAssessment.AcceptedCities(cfg),
+                Residence = string.Join(", ", new[] { "candidate_city", "candidate_state", "candidate_country" }
+                    .Select(key => cfg.GetValueOrDefault(key, "").Trim()).Where(part => part.Length > 0)),
             };
             answers.AddUserAnswers(ApplyRuntime.UnsavedFor(run.Id)); // as que você deu sem salvar (valem só para esta execução)
             var options = new ApplyAgentOptions
             {
-                ConfirmBeforeSubmit = settings.ConfirmSubmit, SubmitApproved = run.SubmitApproved, AllowConsent = settings.AllowConsent,
+                ConfirmBeforeSubmit = settings.ConfirmSubmit, AllowConsent = settings.AllowConsent,
                 DiscardIneligible = DiscardsIneligible(job.Id, cfg),
                 Blocklist = blocklist, RequestsReviewed = reviewed,
                 PreviousAnswers = ApplyAgent.AssistantAnswers(_store.Logs(job.Id)),
             };
             if (_tuneOptions is not null) options = _tuneOptions(options);
+            retryDelays = options.AiRetryDelays;
 
             await _browserLock.WaitAsync(ct);
             using var release = new LockRelease(_browserLock);
@@ -383,11 +388,12 @@ public sealed class ApplyRunner : IDisposable
                 async (prompt, schema, token) =>
                 {
                     var used = model;
-                    var reply = await _ai.JsonAsync(prompt, schema, call, maxOutputTokens: 3000, temperature: 0.0, timeoutSeconds: 90, onModel: label => used = label, ct: token);
+                    var reply = await AiRetry.RunAsync(t => _ai.JsonAsync(prompt, schema, call, maxOutputTokens: 3000, temperature: 0.0, timeoutSeconds: 90, onModel: label => used = label, ct: t),
+                        options.AiRetryDelays, line => _store.AppendLog(run.Id, line), token);
                     var (usedProvider, usedModel) = AiClient.SplitModelLabel(provider, used);
                     return (reply, $"{usedProvider}/{usedModel}");
                 },
-                answers, facts, ApplyProfile.PrefillMessage(cfg, job.Url), files, options,
+                answers, facts, files, options,
                 line => _store.AppendLog(run.Id, line),
                 (state, detail) =>
                 {
@@ -435,6 +441,8 @@ public sealed class ApplyRunner : IDisposable
         }
         catch (AiUnavailableException ex)
         {
+            _store.AppendLog(run.Id, $"IA indisponível: recomeça do início às {DateTime.Now.AddMinutes(20):HH:mm}. {ex.Message}");
+            _store.ForgiveAttempt(run.Id); // queda da IA não gasta o limite de tentativas por erro
             _store.SetState(run.Id, ApplyStates.Pending, $"IA indisponível ({ex.Message}); nova tentativa em 20 min", nextRunAt: DateTime.UtcNow.AddMinutes(20));
         }
         catch (Exception ex)
@@ -614,6 +622,12 @@ public sealed class ApplyRunner : IDisposable
         return string.IsNullOrWhiteSpace(body) ? throw new InvalidOperationException("o texto veio vazio") : body;
     }
 
+    public static string TailoredFileName(string first, long jobId, string language, string body)
+    {
+        var version = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)))[..4].ToLowerInvariant();
+        return $"{string.Join('_', new[] { "CV", first, $"{jobId}-{version}", language.ToUpperInvariant() }.Where(s => s.Length > 0))}.pdf";
+    }
+
     private ApplyFiles PrepareFiles(JobInfo job, string folder, IReadOnlyDictionary<string, string> cfg, string? tailored)
     {
         using var connection = _db.Open();
@@ -626,10 +640,10 @@ public sealed class ApplyRunner : IDisposable
         string? resumePath = null;
         if (tailored is not null)
         {
-            // Nome único por vaga: um cartão guardado no site com o mesmo nome seria escolhido no lugar deste arquivo.
+            // Nome único por vaga e por texto: o site guarda o arquivo pelo nome, e um refeito com o mesmo nome não era enviado.
             // O currículo sob medida sai no idioma da vaga.
             var lang = !other && job.Language is "en" or "pt" ? job.Language : language;
-            resumePath = Path.Combine(folder, $"{string.Join('_', new[] { "CV", first, job.Id.ToString(), lang.ToUpperInvariant() }.Where(s => s.Length > 0))}.pdf");
+            resumePath = Path.Combine(folder, TailoredFileName(first, job.Id, lang, tailored));
             File.WriteAllBytes(resumePath, LetterExport.ResumePdf(tailored));
         }
         else foreach (var lang in new[] { language, language == "pt" ? "en" : "pt" })

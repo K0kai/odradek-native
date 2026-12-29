@@ -489,13 +489,6 @@ internal sealed class FakeSession : IApplySession
         });
     }
 
-    public Task<int> PrefillAsync(JsonObject message, CancellationToken ct)
-    {
-        Log.Add($"prefill {Page}");
-        if (Page != "form" || V("f0e2").Length > 0) return Task.FromResult(0);
-        Values["f0e2"] = message["profile"]!["firstName"]!.GetValue<string>(); // o motor da extensão reconhece o nome
-        return Task.FromResult(1);
-    }
 
     /// <summary>Campos em que a escrita "dá certo" mas nada fica na página (o site recusou em silêncio).</summary>
     public HashSet<string> Ignores = [];
@@ -561,7 +554,6 @@ internal sealed class FakeSession : IApplySession
 public class ApplyAgentTests
 {
     private static readonly List<CandidateFact> Facts = [new("cfg:first_name", "First name", "Ana"), new("cfg:candidate_email", "Email", "ana@example.com")];
-    private static readonly JsonObject Prefill = new() { ["profile"] = new JsonObject { ["firstName"] = "Ana" } };
 
     /// <summary>A IA de mentira: na vaga clica em Apply; no formulário preenche, pede respostas, anexa e envia.</summary>
     private static Task<(JsonObject, string)> Script(string prompt, JsonObject schema, CancellationToken ct)
@@ -573,7 +565,7 @@ public class ApplyAgentTests
             reply = new JsonObject
             {
                 ["page_kind"] = "form", ["notes"] = "fill",
-                ["actions"] = new JsonArray(Action("fill", "f0e3", "cfg:candidate_email"), Action("answer", "f0e4"), Action("answer", "f0e5"), Action("upload", "f0e6", value: "resume"), Action("submit", "f0e7")),
+                ["actions"] = new JsonArray(Action("fill", "f0e2", "cfg:first_name"), Action("fill", "f0e3", "cfg:candidate_email"), Action("answer", "f0e4"), Action("answer", "f0e5"), Action("upload", "f0e6", value: "resume"), Action("submit", "f0e7")),
             };
         else reply = new JsonObject { ["page_kind"] = "other", ["notes"] = "", ["actions"] = new JsonArray() };
         return Task.FromResult((reply, "gemini/test"));
@@ -584,7 +576,7 @@ public class ApplyAgentTests
         Task.FromResult(question.Contains("license") ? ("Yes", "gemini/test") : ("MISSING: earliest start date", "gemini/test"));
 
     private static ApplyAgent Agent(FakeSession session, IReadOnlyList<(long, string, string)> answers, ApplyAgentOptions? options = null, long runId = 1) =>
-        new ApplyAgent(session, Script, new ApplyAnswers(Assistant, answers), Facts, Prefill, new ApplyFiles("C:/x/CV_Ana_PT.pdf", null),
+        new ApplyAgent(session, Script, new ApplyAnswers(Assistant, answers), Facts, new ApplyFiles("C:/x/CV_Ana_PT.pdf", null),
             options ?? new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero },
             _ => { }, (_, _) => { }).ForRun(runId);
 
@@ -603,7 +595,7 @@ public class ApplyAgentTests
         var again = new FakeSession();
         var second = await Agent(again, [(7, "Earliest start date *", "Imediato")]).RunAsync(Job, default);
         Assert.Equal(ApplyStates.Submitted, second.State);
-        Assert.Equal("Ana", again.Values["f0e2"]);            // motor da extensão
+        Assert.Equal("Ana", again.Values["f0e2"]);            // do perfil, citado pela IA
         Assert.Equal("ana@example.com", again.Values["f0e3"]); // fato citado
         Assert.Equal("Yes", again.Values["f0e4"]);             // Assistente
         Assert.Equal("Imediato", again.Values["f0e5"]);        // resposta salva do usuário
@@ -617,7 +609,7 @@ public class ApplyAgentTests
     {
         var session = new FakeSession();
         IReadOnlyList<OpenQuestion>? asked = null;
-        var agent = new ApplyAgent(session, Script, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null),
+        var agent = new ApplyAgent(session, Script, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero, QuestionWait = TimeSpan.FromSeconds(10) },
             _ => { }, (_, _) => { }, null, null, questions => asked = questions).ForRun(903);
         var run = agent.RunAsync(Job, default);
@@ -637,7 +629,7 @@ public class ApplyAgentTests
     [Fact]
     public async Task An_unanswered_question_parks_the_run_after_the_wait()
     {
-        var agent = new ApplyAgent(new FakeSession(), Script, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null),
+        var agent = new ApplyAgent(new FakeSession(), Script, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero, QuestionWait = TimeSpan.FromMilliseconds(50) },
             _ => { }, (_, _) => { }, null, null, _ => { }).ForRun(904);
         Assert.Equal(ApplyStates.Question, (await agent.RunAsync(Job, default)).State);
@@ -668,7 +660,7 @@ public class ApplyAgentTests
     }, "gemini/test"));
 
     private static ApplyAgent YearsAgent(FakeSession session, Func<string, string> assistant, List<string> log) =>
-        new ApplyAgent(session, FillAndReview, new ApplyAnswers((question, _) => Task.FromResult((assistant(question), "gemini/test")), []), Facts, Prefill, new ApplyFiles(null, null),
+        new ApplyAgent(session, FillAndReview, new ApplyAnswers((question, _) => Task.FromResult((assistant(question), "gemini/test")), []), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { }).ForRun(1);
 
     [Fact]
@@ -750,7 +742,7 @@ public class ApplyAgentTests
             Refuse = action => action.Op == "choose" ? new ActionOutcome(false, "opção não está na lista", ["Estágio", "Pleno"], "<html></html>") : null,
         };
         var saved = new List<string>();
-        var outcome = await new ApplyAgent(session, OnlyNext, new ApplyAnswers((_, _) => Task.FromResult(("Júnior", "gemini/test")), []), Facts, Prefill,
+        var outcome = await new ApplyAgent(session, OnlyNext, new ApplyAnswers((_, _) => Task.FromResult(("Júnior", "gemini/test")), []), Facts, 
             new ApplyFiles(null, null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }, saveDiagnostic: (name, _) => saved.Add(name))
             .ForRun(1).RunAsync(Job, default);
 
@@ -783,7 +775,7 @@ public class ApplyAgentTests
                 new("f0e7", "button", "Continuar"),
             ], []),
         };
-        var agent = new ApplyAgent(session, OnlyNext, new ApplyAnswers((_, _) => Task.FromResult(("MISSING: segmento", "gemini/test")), []), Facts, Prefill,
+        var agent = new ApplyAgent(session, OnlyNext, new ApplyAnswers((_, _) => Task.FromResult(("MISSING: segmento", "gemini/test")), []), Facts, 
             new ApplyFiles(null, null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).ForRun(1);
         var outcome = await agent.RunAsync(Job, default);
         Assert.Equal(ApplyStates.Question, outcome.State);
@@ -798,7 +790,7 @@ public class ApplyAgentTests
         var session = PrefilledForm();
         var asked = new List<string>();
         var outcome = await new ApplyAgent(session, OnlyNext, new ApplyAnswers((question, _) => { asked.Add(question); return Task.FromResult(("0", "gemini/test")); }, []),
-            Facts, Prefill, new ApplyFiles(null, null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).RunAsync(PhpJob, default);
+            Facts, new ApplyFiles(null, null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).RunAsync(PhpJob, default);
 
         Assert.Equal(ApplyStates.Question, outcome.State);
         var question = Assert.Single(outcome.Questions);
@@ -812,10 +804,10 @@ public class ApplyAgentTests
         // A resposta vale para esta vaga; na seguinte a pergunta volta.
         var answers = new[] { (1L, question.Question, "4500") };
         var again = PrefilledForm();
-        await new ApplyAgent(again, OnlyNext, new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), answers), Facts, Prefill, new ApplyFiles(null, null),
+        await new ApplyAgent(again, OnlyNext, new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), answers), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).RunAsync(PhpJob, default);
         Assert.Equal("4500", again.Values["f0e3"]);
-        var other = await new ApplyAgent(PrefilledForm(), OnlyNext, new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), answers), Facts, Prefill, new ApplyFiles(null, null),
+        var other = await new ApplyAgent(PrefilledForm(), OnlyNext, new ApplyAnswers((_, _) => Task.FromResult(("0", "gemini/test")), answers), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).RunAsync(PhpJob with { JobId = 9 }, default);
         Assert.Equal(ApplyStates.Question, other.State);
     }
@@ -830,7 +822,6 @@ public class ApplyAgentTests
         };
         var facts = ApplyProfile.Facts(cfg, [(1, "Pretensão salarial", "3000")]);
         Assert.DoesNotContain(facts, f => f.Value is "3000" or "1000");
-        Assert.Null(ApplyProfile.PrefillMessage(cfg, "https://jobs.acme.test/1")["profile"]!["salaryExpectation"]);
         Assert.False(SensitiveFields.IsSalaryQuestion("A qual tipo de contrato essa remuneração se refere?"));
     }
 
@@ -856,10 +847,12 @@ public class ApplyAgentTests
     }
 
     [Fact]
-    public async Task Approved_runs_skip_the_confirmation()
+    public async Task Without_an_answer_to_the_approval_nothing_is_sent()
     {
-        var options = new ApplyAgentOptions { ConfirmBeforeSubmit = true, SubmitApproved = true, ActionPause = () => TimeSpan.Zero };
-        Assert.Equal(ApplyStates.Submitted, (await Agent(new FakeSession(), [(7, "Earliest start date", "Imediato")], options).RunAsync(Job, default)).State);
+        var options = new ApplyAgentOptions { ConfirmBeforeSubmit = true, ApprovalWait = TimeSpan.Zero, ActionPause = () => TimeSpan.Zero };
+        var session = new FakeSession();
+        Assert.Equal(ApplyStates.AwaitingApproval, (await Agent(session, [(7, "Earliest start date", "Imediato")], options).RunAsync(Job, default)).State);
+        Assert.DoesNotContain(session.Log, l => l.StartsWith("submit"));
     }
 
     // Depois do envio a página diz "Sending…" por <paramref name="sendingReads"/> leituras antes da confirmação.
@@ -884,6 +877,27 @@ public class ApplyAgentTests
     private static ApplyAgentOptions Sent => new() { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero, SendingPoll = TimeSpan.Zero };
 
     [Fact]
+    public async Task A_new_tab_still_blank_is_read_again_before_asking_the_ai()
+    {
+        var session = new FakeSession();
+        var reads = 0;
+        Func<FakeSession, PageSnapshot> custom = null!;
+        custom = s =>
+        {
+            if (++reads <= 2) return new("about:blank", "", "", [], []);
+            s.Custom = null;
+            var page = s.SnapshotAsync(default).Result;
+            s.Custom = custom;
+            return page;
+        };
+        session.Custom = custom;
+
+        await Agent(session, [(7, "Earliest start date", "Imediato")], Sent).RunAsync(Job, default);
+
+        Assert.True(reads >= 3);
+    }
+
+    [Fact]
     public async Task The_application_is_not_done_while_the_page_is_still_sending()
     {
         var (session, reads) = SlowSend(3);
@@ -901,6 +915,33 @@ public class ApplyAgentTests
         Assert.Single(session.Log, l => l.StartsWith("submit"));
     }
 
+    // Depois do clique o formulário fica igual por um tempo, sem "Sending…": o envio não é repetido (nem pedida outra aprovação).
+    [Theory]
+    [InlineData(3)]
+    [InlineData(5)]
+    public async Task A_form_that_is_slow_to_leave_is_not_submitted_twice(int unchangedReads)
+    {
+        var reads = 0;
+        var session = new FakeSession();
+        Func<FakeSession, PageSnapshot> custom = null!;
+        custom = s =>
+        {
+            var real = s.Page;
+            if (real == "done" && reads++ < unchangedReads) s.Page = "form";
+            s.Custom = null;
+            var page = s.SnapshotAsync(default).Result;
+            s.Custom = custom;
+            s.Page = real;
+            return page;
+        };
+        session.Custom = custom;
+
+        var outcome = await Agent(session, [(7, "Earliest start date", "Imediato")], Sent).RunAsync(Job, default);
+
+        Assert.Equal(ApplyStates.Submitted, outcome.State);
+        Assert.Single(session.Log, l => l.StartsWith("submit"));
+    }
+
     [Fact]
     public async Task Captcha_hands_the_application_to_the_user_without_waiting()
     {
@@ -912,7 +953,7 @@ public class ApplyAgentTests
     }
 
     private static ApplyAgent AgentWithSolver(FakeSession session, Func<string, byte[], JsonObject, CancellationToken, Task<(JsonObject, string)>> see) =>
-        new ApplyAgent(session, Script, new ApplyAnswers(Assistant, [(7, "Earliest start date", "Imediato")]), Facts, Prefill, new ApplyFiles(null, null),
+        new ApplyAgent(session, Script, new ApplyAnswers(Assistant, [(7, "Earliest start date", "Imediato")]), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }, null,
             new CaptchaSolver(see, _ => { }, maxRounds: 3, pause: () => TimeSpan.Zero));
 
@@ -975,8 +1016,7 @@ public class ApplyAgentTests
     {
         var session = new FakeSession();
         await Agent(session, [(7, "Earliest start date", "Imediato")]).RunAsync(Job, default);
-        Assert.DoesNotContain("prefill posting", session.Log); // a newsletter da página da vaga fica em paz
-        Assert.Contains("prefill form", session.Log);
+        Assert.DoesNotContain(session.Log, l => l.StartsWith("prefill"));
     }
 
     [Fact]
@@ -1043,7 +1083,7 @@ public class ApplyAgentTests
     {
         var session = new FakeSession { LoginFirst = true, LoginUrl = "https://www.linkedin.com/login" };
         var options = new ApplyAgentOptions { CookieWait = TimeSpan.FromSeconds(5), ActionPause = () => TimeSpan.Zero };
-        var run = new ApplyAgent(session, Script, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null), options, _ => { }, (_, _) => { })
+        var run = new ApplyAgent(session, Script, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null), options, _ => { }, (_, _) => { })
             .ForRun(6).RunAsync(Job, default);
         // A extensão manda a sessão do LinkedIn: nem o pedido nem o cookie podem existir (era o li_at copiado que derrubava o login).
         for (var i = 0; i < 200 && !ApplyRuntime.PendingDomains().Contains("linkedin.com"); i++) await Task.Delay(10);
@@ -1068,7 +1108,7 @@ public class ApplyAgentTests
         var session = new FakeSession { LoginFirst = true };
         var options = new ApplyAgentOptions { CookieWait = TimeSpan.FromMilliseconds(30), ActionPause = () => TimeSpan.Zero };
         var job = Job with { Url = "https://jobs.nologin.test/1" };
-        var outcome = await new ApplyAgent(session, Script, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null), options, _ => { }, (_, _) => { })
+        var outcome = await new ApplyAgent(session, Script, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null), options, _ => { }, (_, _) => { })
             .ForRun(5).RunAsync(job, default);
         Assert.Equal(ApplyStates.NeedsLogin, outcome.State);
         Assert.Equal("acme.test", outcome.Domain); // o domínio da página de login, não o da vaga
@@ -1108,7 +1148,7 @@ public class ApplyAgentTests
             ["page_kind"] = prompt.Contains("| Sign In |") ? "login" : "closed", ["notes"] = "", ["actions"] = new JsonArray(),
         }, "gemini/test"));
         var logs = new List<string>();
-        await new ApplyAgent(session, Decide, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null),
+        await new ApplyAgent(session, Decide, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, logs.Add, (_, _) => { }).ForRun(9).RunAsync(Job with { Url = url }, default);
         Assert.Contains(logs, l => l.Contains("não pede senha"));
         Assert.DoesNotContain(session.Log, l => l.StartsWith("cookies", StringComparison.Ordinal));
@@ -1122,7 +1162,7 @@ public class ApplyAgentTests
         var session = new FakeSession { LoginFirst = true, SiteDrops = ["any"] };
         var logs = new List<string>();
         var options = new ApplyAgentOptions { CookieWait = TimeSpan.FromSeconds(10), ActionPause = () => TimeSpan.Zero };
-        var run = new ApplyAgent(session, Script, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null), options, logs.Add, (_, _) => { })
+        var run = new ApplyAgent(session, Script, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null), options, logs.Add, (_, _) => { })
             .ForRun(8).RunAsync(Job, default);
         for (var i = 0; i < 300 && !ApplyRuntime.PendingDomains().Contains("acme.test"); i++) await Task.Delay(10);
         ApplyRuntime.Deliver("acme.test",
@@ -1226,7 +1266,7 @@ public class ApplyAgentTests
             var click = new JsonObject { ["op"] = "click", ["id"] = "f0e2", ["fact"] = "", ["option"] = "", ["value"] = "" };
             return Task.FromResult((new JsonObject { ["page_kind"] = "form", ["notes"] = "filling address", ["actions"] = new JsonArray(click) }, "m"));
         }
-        var outcome = await new ApplyAgent(session, Insisting, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null),
+        var outcome = await new ApplyAgent(session, Insisting, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).RunAsync(Job, default);
         Assert.Equal(ApplyStates.Stalled, outcome.State);
         Assert.Contains("parou de avançar", outcome.Detail);
@@ -1240,7 +1280,7 @@ public class ApplyAgentTests
         var session = new FakeSession();
         Task<(JsonObject, string)> Idle(string p, JsonObject s, CancellationToken c) =>
             Task.FromResult((new JsonObject { ["page_kind"] = "other", ["notes"] = "", ["actions"] = new JsonArray() }, "m"));
-        var outcome = await new ApplyAgent(session, Idle, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null),
+        var outcome = await new ApplyAgent(session, Idle, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).RunAsync(Job, default);
         Assert.Equal(ApplyStates.Stalled, outcome.State);
     }
@@ -1254,7 +1294,7 @@ public class ApplyAgentTests
         Task<(JsonObject, string)> Idle(string p, JsonObject s, CancellationToken c) =>
             Task.FromResult((new JsonObject { ["page_kind"] = "other", ["notes"] = "", ["actions"] = new JsonArray() }, "m"));
         var session = new FakeSession { Page = "review" };
-        var outcome = await new ApplyAgent(session, Idle, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null),
+        var outcome = await new ApplyAgent(session, Idle, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).RunAsync(Job, default);
         Assert.NotEqual(ApplyStates.Submitted, outcome.State);
         Assert.DoesNotContain(session.Log, l => l.StartsWith("submit", StringComparison.Ordinal));
@@ -1277,7 +1317,7 @@ public class ApplyAgentTests
             return Task.FromResult((reply, "m"));
         }
         var session = new FakeSession { Page = "review" };
-        var outcome = await new ApplyAgent(session, Ai, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null),
+        var outcome = await new ApplyAgent(session, Ai, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).RunAsync(Job, default);
         Assert.Equal(ApplyStates.Submitted, outcome.State);
         Assert.Contains(session.Log, l => l.StartsWith("submit", StringComparison.Ordinal));
@@ -1292,7 +1332,7 @@ public class ApplyAgentTests
         Task<(JsonObject, string)> Confused(string prompt, JsonObject schema, CancellationToken ct) =>
             ++calls == 1 ? Task.FromResult((new JsonObject { ["page_kind"] = "no_online_apply", ["notes"] = "external", ["actions"] = new JsonArray() }, "m")) : Script(prompt, schema, ct);
         var session = new FakeSession();
-        var outcome = await new ApplyAgent(session, Confused, new ApplyAnswers(Assistant, [(7, "Earliest start date", "Imediato")]), Facts, Prefill, new ApplyFiles(null, null),
+        var outcome = await new ApplyAgent(session, Confused, new ApplyAnswers(Assistant, [(7, "Earliest start date", "Imediato")]), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).RunAsync(Job, default);
         Assert.True(outcome.State == ApplyStates.Submitted, $"{outcome.State}: {outcome.Detail} | {string.Join(" / ", session.Log)}");
         Assert.Contains("click f0e1 ", session.Log);
@@ -1303,7 +1343,7 @@ public class ApplyAgentTests
     {
         Task<(JsonObject, string)> Closed(string p, JsonObject s, CancellationToken c) =>
             Task.FromResult((new JsonObject { ["page_kind"] = "closed", ["notes"] = "expired", ["actions"] = new JsonArray() }, "m"));
-        var outcome = await new ApplyAgent(new FakeSession(), Closed, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null),
+        var outcome = await new ApplyAgent(new FakeSession(), Closed, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions(), _ => { }, (_, _) => { }).RunAsync(Job, default);
         Assert.Equal(ApplyStates.Manual, outcome.State);
     }
@@ -1431,19 +1471,6 @@ public class ApplyProfileTests
         Assert.Contains(facts, f => f.Id == "cover_letter");
     }
 
-    [Fact]
-    public void Prefill_uses_the_synced_extension_profile_and_its_phone_notation()
-    {
-        var cfg = new Dictionary<string, string>
-        {
-            [ApplyProfile.SettingKey] = """{"profile":{"firstName":"Ana"},"phoneFormats":{"https://*.inhire.app":"international","https://jobs.x.com":"national"}}""",
-        };
-        Assert.Equal("international", ApplyProfile.PrefillMessage(cfg, "https://acme.inhire.app/vagas/1")["phoneFormat"]!.GetValue<string>());
-        Assert.Equal("national", ApplyProfile.PrefillMessage(cfg, "https://jobs.x.com/a")["phoneFormat"]!.GetValue<string>());
-        Assert.Equal("auto", ApplyProfile.PrefillMessage(cfg, "https://other.com/")["phoneFormat"]!.GetValue<string>());
-        var panelOnly = ApplyProfile.PrefillMessage(new Dictionary<string, string> { ["candidate_name"] = "Ana Silva" }, "https://a.com");
-        Assert.Equal("Silva", panelOnly["profile"]!["lastName"]!.GetValue<string>());
-    }
 }
 
 public class AutoApplyRoutesTests
@@ -1832,7 +1859,7 @@ public class CheckboxGroupsTests
                 ["actions"] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject { ["op"] = "answer", ["id"] = "f0e30", ["fact"] = "", ["option"] = "", ["value"] = "" }),
             }, "gemini/test"));
         var log = new List<string>();
-        var agent = new ApplyAgent(session, Decide, new ApplyAnswers((_, _) => Task.FromResult(("Não", "gemini/test")), []), [], new System.Text.Json.Nodes.JsonObject(),
+        var agent = new ApplyAgent(session, Decide, new ApplyAnswers((_, _) => Task.FromResult(("Não", "gemini/test")), []), [], 
             new ApplyFiles(null, null), new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero, MaxSteps = 3 }, log.Add, (_, _) => { });
         await agent.RunAsync(new ApplyJob(1951, 83, "Analista", "Hitss", "https://br.indeed.com/viewjob?jk=1", ""), default);
         Assert.Contains("check f0e31 ", session.Log);
@@ -1921,7 +1948,7 @@ public class CaptchaHandoffTests
         var states = new List<string>();
         Task<(System.Text.Json.Nodes.JsonObject, string)> Decide(string prompt, System.Text.Json.Nodes.JsonObject schema, CancellationToken ct) =>
             Task.FromResult((new System.Text.Json.Nodes.JsonObject { ["page_kind"] = "other", ["notes"] = "", ["actions"] = new System.Text.Json.Nodes.JsonArray() }, "gemini/test"));
-        var agent = new ApplyAgent(session, Decide, new ApplyAnswers((_, _) => Task.FromResult(("", "gemini/test")), []), [], new System.Text.Json.Nodes.JsonObject(),
+        var agent = new ApplyAgent(session, Decide, new ApplyAnswers((_, _) => Task.FromResult(("", "gemini/test")), []), [], 
             new ApplyFiles(null, null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero, MaxSteps = 3, CaptchaPoll = TimeSpan.Zero, Settle = TimeSpan.Zero },
             log.Add, (state, _) => states.Add(state));
         return (agent, session, log, states);

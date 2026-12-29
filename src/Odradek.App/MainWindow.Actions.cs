@@ -81,7 +81,7 @@ public partial class MainWindow
         SavedButton.IsVisible = job.Status != "saved";
         IgnoredButton.IsVisible = job.Status != "ignored";
         WorthButton.IsVisible = job.Status != "worth";
-        AutoApplyButton.IsVisible = TailoredApplyButton.IsVisible = job.Status == "worth";
+        AutoApplyButton.IsVisible = TailoredApplyButton.IsVisible = job.Status == "worth" && job.Source != Odradek.Core.Collector.PostImport.Source;
         LetterTxtButton.IsVisible = LetterPdfButton.IsVisible = job.HasCoverLetter;
         LetterGenerateButton.IsVisible = !job.HasCoverLetter;
         var nl = Environment.NewLine;
@@ -189,6 +189,21 @@ public partial class MainWindow
         finally { LetterGenerateButton.IsEnabled = true; LetterGenerateButton.Content = "Gerar carta"; }
     }
 
+    /// <summary>Abre a vaga recém-importada de um post e gera a carta; o envio por e-mail fica no detalhe, com confirmação.</summary>
+    private async Task ShowImportedPostAsync(long id, bool existing)
+    {
+        await OpenImportedJobAsync(id);
+        if (existing) { Notify("Esta vaga já estava no banco.", false); return; }
+        Notify("Vaga importada. Gerando a carta…", false);
+        try
+        {
+            await Task.Run(() => Program.Engines.Triage.CreateCoverLetterAsync(id));
+            if (_detailJob?.Id == id) await OpenImportedJobAsync(id); // se você já foi para outra vaga, a tela não muda
+            Notify("Carta pronta. Revise e use “Enviar por e-mail”.", false);
+        }
+        catch (Exception ex) { Notify($"Vaga importada, mas a carta falhou: {ex.Message} Use “Gerar carta” no detalhe.", true); }
+    }
+
     private async Task SaveLetterAsync(string format)
     {
         if (_detailJob is not { } job) return;
@@ -277,8 +292,9 @@ public partial class MainWindow
             if (status == "open")
             {
                 // Candidatar só abre a vaga: o status muda quando o usuário confirma que enviou (um clique em "Marcar como candidatada" no detalhe, que já abre aqui).
-                Format.OpenInBrowser(job.Url);
                 JobsList.SelectedItem = _jobs.FirstOrDefault(j => j.Id == job.Id);
+                if (job.Url.Length == 0) { Notify("Esta vaga não tem página: a candidatura é pelo contato mostrado no detalhe.", false); return; }
+                Format.OpenInBrowser(job.Url);
                 Notify("Vaga aberta no navegador. Depois de enviar, use “Marcar como candidatada”.", false);
                 return;
             }
@@ -297,6 +313,8 @@ public partial class MainWindow
         LetterTxtButton.Click += async (_, _) => await SaveLetterAsync("txt");
         LetterPdfButton.Click += async (_, _) => await SaveLetterAsync("pdf");
         TailoredResumeButton.Click += (_, _) => { if (_detailJob is { } job) new TailoredResumeWindow(job.Id, job.Title, Notify).Show(this); };
+
+        ImportPostButton.Click += (_, _) => new ImportPostWindow(_database, (id, existing) => _ = ShowImportedPostAsync(id, existing)).Show(this);
 
         // e-mail de candidatura: dois cliques (enviar → confirmar)
         EmailSendButton.Click += async (_, _) =>

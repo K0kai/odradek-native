@@ -127,7 +127,7 @@ public class EmailActionsTests
         Assert.DoesNotContain(server.Commands, c => c.Contains("evil.com"));
         Assert.Equal("applied", t.Scalar<string>("SELECT status FROM jobs WHERE id=@job", new { job }));
         Assert.Equal("sent", t.Scalar<string>("SELECT status FROM applications WHERE job_id=@job", new { job }));
-        Assert.Contains("resume_pt_", server.Data);
+        Assert.Contains("filename=\"Curriculo", server.Data);
     }
 
     [Fact]

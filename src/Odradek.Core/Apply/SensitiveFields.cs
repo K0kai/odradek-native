@@ -42,6 +42,13 @@ public static partial class SensitiveFields
     [GeneratedRegex(@"\b(ra[çc]a|cor/ra[çc]a|etnia|ethnic\w*|race)\b", RegexOptions.IgnoreCase)]
     private static partial Regex RaceLabel();
 
+    // "América Latina" é região, não a declaração de quem o candidato é.
+    [GeneratedRegex(@"\b(hispanic|hisp[âa]nic[oa]|latinx)\b|(?<!am[ée]rica )\blatin[oa]\b", RegexOptions.IgnoreCase)]
+    private static partial Regex HispanicText();
+
+    [GeneratedRegex(@"\b(are you|voc[êe] [ée]|se (considera|identifica como))\b.{0,20}\b(hispanic|hisp[âa]nic[oa]|latin[oax])", RegexOptions.IgnoreCase)]
+    private static partial Regex HispanicQuestion();
+
     [GeneratedRegex(@"\b(religi[ãa]o|religion|religious)\b", RegexOptions.IgnoreCase)]
     private static partial Regex ReligionLabel();
 
@@ -78,6 +85,8 @@ public static partial class SensitiveFields
     {
         var value = ActionValidator.Fold(declared);
         if (value.Length == 0 || options.Count == 0) return null;
+        // Lista que separa hispânico/latino: "white" não diz se o candidato é, e "White (Not Hispanic or Latino)" declara que não é.
+        if (UndeclaredHispanic(options, declared)) return null;
         if (options.FirstOrDefault(o => ActionValidator.Fold(o) == value) is { } exact) return exact;
         var folded = options.Select(o => (Option: o, Fold: ActionValidator.Fold(o))).ToList();
         foreach (var (keys, aliases) in Declarations)
@@ -96,6 +105,10 @@ public static partial class SensitiveFields
         return same.Count == 1 ? same[0] : null;
     }
 
+    /// <summary>A lista trata de hispânico/latino e a declaração não diz nada sobre isso.</summary>
+    public static bool UndeclaredHispanic(IReadOnlyList<string> options, string declared) =>
+        options.Any(o => HispanicText().IsMatch(o)) && !HispanicText().IsMatch(declared);
+
     /// <summary>O campo do perfil com a declaração de cada categoria pessoal.</summary>
     public static string? ProfileFact(string category) => category switch
     {
@@ -108,7 +121,7 @@ public static partial class SensitiveFields
     [GeneratedRegex(@"\r?\nVaga #\d+:.*$", RegexOptions.Singleline)]
     private static partial Regex JobContext();
 
-    /// <summary><c>sexual_orientation</c>, <c>sex</c>, <c>gender</c>, <c>race</c>, <c>religion</c>, <c>disability</c> ou <c>null</c>: a pergunta pessoal que o rótulo faz.</summary>
+    /// <summary><c>sexual_orientation</c>, <c>sex</c>, <c>gender</c>, <c>race</c>, <c>hispanic</c>, <c>religion</c>, <c>disability</c> ou <c>null</c>: a pergunta pessoal que o rótulo faz.</summary>
     public static string? PersonalCategory(string label)
     {
         // A pergunta de salário leva a vaga no texto ("Vaga #2503: ... COM DEFICIÊNCIA"): o título da vaga não é a pergunta (candidatura 160).
@@ -116,7 +129,9 @@ public static partial class SensitiveFields
         if (OrientationLabel().IsMatch(head)) return "sexual_orientation";
         if (SexLabel().IsMatch(head)) return "sex";
         if (GenderLabel().IsMatch(head) && !NotGenderLabel().IsMatch(head)) return "gender";
+        if (HispanicQuestion().IsMatch(head)) return "hispanic";
         if (RaceLabel().IsMatch(head)) return "race";
+        if (HispanicText().IsMatch(head)) return "hispanic";
         if (ReligionLabel().IsMatch(head)) return "religion";
         if (DisabilityLabel().IsMatch(head)) return "disability";
         return null;
@@ -274,8 +289,17 @@ public static partial class SensitiveFields
     }
 
     public static bool IsYears(PageElement element) => Fillable(element) && YearsLabel().IsMatch(element.Label) && !AgeLabel().IsMatch(element.Label);
+    // "Declaro que as respostas são minhas, sem IA": só o candidato pode afirmar isso; o Assistente marcava "Yes" no que ele mesmo escreveu.
+    [GeneratedRegex(@"\b(only (my|your) own words|(my|your) own words only)\b|\b(agree|confirm|declare|certify|attest)\b.{0,80}\b(my|your) own words\b|\bplagiari|\b(without|no) (the )?((use|help|assistance) of )?(ai\b|artificial intelligence|generative ai)|\buse of (ai\b|artificial intelligence|generative ai).{0,80}(disqualif|not (be )?(allowed|permitted|accepted)|prohibited)|\b(concordo|confirmo|declaro|atesto)\b.{0,80}(minhas|suas) pr[óo]prias palavras|\bpl[áa]gio\b|\bsem (o )?((uso|aux[íi]lio|ajuda) de )?(ia\b|intelig[êe]ncia artificial)",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex AuthorshipLabel();
+
+    public static bool IsAuthorshipDeclaration(string label) => AuthorshipLabel().IsMatch(Text.Take(label, 600));
+
     public static bool NeedsOwnAnswer(PageElement element) => IsSalary(element) || IsYears(element) || IsSkillLevel(element)
-        || Fillable(element) && (IsParentName(element.Label) || IsSecurityClearance(element.Label));
+        || (Fillable(element) || element.Kind == "checkbox") && IsAuthorshipDeclaration(element.Label)
+        || Fillable(element) && (IsParentName(element.Label) || IsSecurityClearance(element.Label))
+        || (Fillable(element) || element.Kind == "checkbox") && IsPersonalLife(element.Label);
 
     // Filiação ("Sobrenome da mãe", "Nome do pai", "mother's maiden name"): o nome do candidato nunca é a resposta, nem em parte.
     [GeneratedRegex(@"\b(sobrenome|nome)( completo)? (d[ao]|de) (m[ãa]e|pai)\b|\b(sobrenome|nome) materno\b|\b(mother|father)('?s)? ((maiden|full|first|last|family) )?(name|surname)\b|\bmaiden name\b",
@@ -286,6 +310,13 @@ public static partial class SensitiveFields
     private static partial Regex ClearanceLabel();
 
     public static bool IsSecurityClearance(string label) => ClearanceLabel().IsMatch(Text.Take(label, 300));
+
+    // Vida pessoal (saúde, estado civil, filhos, onde nasceu, com quem mora): o perfil não traz, e o Assistente respondeu
+    // "não possuo nenhuma enfermidade" sem perguntar; a cidade e o estado atuais entravam em "cidade natal" e "estado civil".
+    [GeneratedRegex(@"\b(estado civil|marital status|(tem|possui|quantos) filhos|filhos\?|(have|any|many) children|number of children|enfermidade|doen[çc]as?|medica[çc][ãa]o|(problema|condi[çc][ãa]o) de sa[úu]de|health (condition|issue|problem)s?|medication|gr[áa]vida|gravidez|pregnan(t|cy)|fumante|do you smoke|voc[êe] fuma|religi[ãa]o|religion|antecedentes criminais|criminal record|naturalidade|natural de|cidade natal|hometown|onde (voc[êe] )?nasceu|(cidade|estado|pa[íi]s|local) (onde |em que |que )?(voc[êe] )?(nasceu|de nascimento|de origem)|(place|city|country|state) of (birth|origin)|birth ?(place|city|country|state)|com quem (voc[êe] )?(mora|reside)|who do you live with)", RegexOptions.IgnoreCase)]
+    private static partial Regex PersonalLifeLabel();
+
+    public static bool IsPersonalLife(string label) => PersonalLifeLabel().IsMatch(Text.Take(label, 300));
 
     public static bool IsParentName(string label) => ParentNameLabel().IsMatch(Text.Take(label, 200));
 

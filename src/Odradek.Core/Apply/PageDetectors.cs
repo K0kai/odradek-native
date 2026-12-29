@@ -104,7 +104,8 @@ public static partial class PageDetectors
     /// Importação de currículo opcional na Sólides: o arquivo enviado substitui experiências e formações já cadastradas (vaga 2764:
     /// as formações ficaram sem o ano e a página abriu "Deseja importar um novo arquivo?"). Não se envia.
     /// </summary>
-    public static bool OptionalImport(string url, string label) => RegistrableDomain(url) == "solides.com.br"
+    public static bool OptionalImport(string url, string label) => RegistrableDomain(url) == "jobicy.com" // o envio lá monta um perfil no Jobicy
+        || RegistrableDomain(url) == "solides.com.br"
         && ActionValidator.Fold(label) is var text && text.Contains("importe", StringComparison.Ordinal) && text.Contains("opcional", StringComparison.Ordinal);
 
     /// <summary>

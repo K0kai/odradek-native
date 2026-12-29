@@ -56,9 +56,6 @@ internal sealed class PlaywrightApplySession : IApplySession
     private const int MinFrameWidth = 200, MinFrameHeight = 100, MinChallengeSize = 30;
 
     private static readonly string SnapshotScript = Resource("snapshot.js");
-    // O content.js da extensão chama chrome.runtime só no seletor de elementos; aqui ele roda com um "chrome" local de mentira.
-    private static readonly string ContentScript =
-        "(() => { const chrome = { runtime: { onMessage: { addListener() {} }, sendMessage() { return Promise.resolve(); } } };\n" + Resource("content.js") + "\n})();";
 
     private readonly IPlaywright _playwright;
     private readonly IBrowserContext _context;
@@ -327,7 +324,7 @@ internal sealed class PlaywrightApplySession : IApplySession
                 elements.Add(new PageElement(
                     Str(e["id"]), Str(e["kind"]), Str(e["label"]), Str(e["type"]), Bool(e["required"]), ActionValidator.WithoutPlaceholder(Str(e["kind"]), Str(e["value"])),
                     (e["options"] as JsonArray)?.Select(o => Str(o)).Where(o => o.Length > 0).ToList(), ActionValidator.RealError(Str(e["error"]), Str(e["value"])), Bool(e["checked"]), Bool(e["disabled"]),
-                    Bool(e["covered"]), Str(e["placeholder"]), Str(e["prefix"])));
+                    Bool(e["covered"]), Str(e["placeholder"]), Str(e["prefix"]), Int(e["maxLength"])));
             }
         }
         var challengeFrames = (await FramesAsync(MinChallengeSize, MinChallengeSize)).Select(f => f.Frame.Url).ToList();
@@ -337,24 +334,7 @@ internal sealed class PlaywrightApplySession : IApplySession
 
     private static string Str(JsonNode? node) => node is JsonValue v && v.TryGetValue<string>(out var s) ? s : node?.ToString() ?? "";
     private static bool Bool(JsonNode? node) => node is JsonValue v && v.TryGetValue<bool>(out var b) && b;
-
-    public async Task<int> PrefillAsync(JsonObject message, CancellationToken ct)
-    {
-        var total = 0;
-        var payload = message.ToJsonString();
-        foreach (var (_, frame) in await FramesAsync(MinFrameWidth, MinFrameHeight))
-        {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                await frame.EvaluateAsync(ContentScript);
-                var json = await frame.EvaluateAsync<string>("async (m) => JSON.stringify(await globalThis.__odradekFill(JSON.parse(m)) || {})", payload);
-                if (JsonNode.Parse(json) is JsonObject result && result["filled"] is JsonArray filled) total += filled.Count;
-            }
-            catch (PlaywrightException) { }
-        }
-        return total;
-    }
+    private static int Int(JsonNode? node) => node is JsonValue v && v.TryGetValue<int>(out var n) ? n : 0;
 
     /// <summary>Os campos da última leitura de cada quadro, para <see cref="RebindAsync"/>.</summary>
     private readonly Dictionary<int, (string Url, string Fields)> _read = [];
@@ -467,7 +447,9 @@ internal sealed class PlaywrightApplySession : IApplySession
     private static ListChoiceException NotListed(string value, IReadOnlyList<string> shown, bool complete, string html)
     {
         var list = shown.Count == 0 ? "nenhuma opção lida" : "opções lidas: " + Odradek.Core.Text.Take(string.Join(" | ", shown), 300);
-        return new ListChoiceException($"opção \"{value}\" não está na lista ({list})", complete && shown.Count > 0 ? shown : null, html);
+        // Faixas de valor vão sempre para a pergunta: sem vê-las, você não tem como responder numa que exista.
+        var ranges = shown.Count(o => o.Contains(" - ", StringComparison.Ordinal) && o.Any(char.IsAsciiDigit)) > shown.Count / 2;
+        return new ListChoiceException($"opção \"{value}\" não está na lista ({list})", (complete || ranges) && shown.Count > 0 ? shown : null, html);
     }
 
     private async Task ChooseAsync(IFrame frame, ILocator locator, ApplyAction action, CancellationToken ct)
@@ -594,6 +576,7 @@ internal sealed class PlaywrightApplySession : IApplySession
         var all = await OpenOptionsAsync(frame, action.Id);
         offered |= all.Count > 0;
         if (await ClickOptionAsync(frame, locator, all, action.Value)) return;
+        if (ActionValidator.RangeHolding(all.Select(o => o.Label).ToList(), action.Value) is { } range && await ClickOptionAsync(frame, locator, all, range)) return;
         // A lista não abriu para o clique, mas o campo declara qual é a sua e as opções estão lá.
         var owned = all.Count == 0 ? await OwnedOptionsAsync(frame, action.Id) : [];
         if (owned.Count > 0)
@@ -672,8 +655,12 @@ internal sealed class PlaywrightApplySession : IApplySession
         catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
         {
             var box = locator.Locator("xpath=ancestor::*[contains(@class,'select__control') or contains(@class,'-control')][1]");
-            if (await box.CountAsync() == 0) throw;
-            await box.ClickAsync(new LocatorClickOptions { Timeout = 6000 });
+            // Sem caixa em volta, ou com um aviso de cookies por cima (o clique não chega): o teclado abre a lista.
+            if (await box.CountAsync() > 0)
+                try { await box.ClickAsync(new LocatorClickOptions { Timeout = 3000 }); return; }
+                catch (Exception covered) when (covered is PlaywrightException or TimeoutException) { }
+            await locator.FocusAsync(new LocatorFocusOptions { Timeout = 3000 });
+            await locator.PressAsync("ArrowDown", new LocatorPressOptions { Timeout = 3000 });
         }
     }
 
@@ -720,7 +707,13 @@ internal sealed class PlaywrightApplySession : IApplySession
     private static async Task<bool> ClickOptionAsync(IFrame frame, ILocator locator, List<(string Id, string Label)> options, string wanted)
     {
         if (ActionValidator.PickOption(options.Select(o => o.Label).ToList(), wanted) is not { } label) return false;
-        await frame.Locator($"[data-odr-id=\"{options.First(o => o.Label == label).Id}\"]").First.ClickAsync(new LocatorClickOptions { Timeout = 6000 });
+        var option = frame.Locator($"[data-odr-id=\"{options.First(o => o.Label == label).Id}\"]").First;
+        try { await option.ClickAsync(new LocatorClickOptions { Timeout = 6000 }); }
+        // Opção à vista mas coberta por um aviso na página: o clique vai direto nela.
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+            await option.EvaluateAsync("(el) => el.click()", null, new LocatorEvaluateOptions { Timeout = 4000 });
+        }
         // O site pode mostrar só um pedaço da opção ("+55"): a opção inteira fica anotada no campo para a próxima leitura.
         try { await locator.EvaluateAsync("(el, label) => { el.dataset.odrChosen = label; }", label, new LocatorEvaluateOptions { Timeout = 2000 }); }
         catch (Exception ex) when (ex is PlaywrightException or TimeoutException) { /* o campo foi trocado depois da escolha */ }

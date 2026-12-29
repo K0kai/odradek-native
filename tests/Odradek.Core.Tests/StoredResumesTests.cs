@@ -85,7 +85,7 @@ public class StoredResumesTests
         var asked = new List<string>();
         var logs = new List<string>();
         var assistant = new ApplyAnswers((question, _) => { asked.Add(question); return Task.FromResult(("MISSING", "gemini/test")); }, []);
-        await new ApplyAgent(session, Insisting, assistant, [], new JsonObject { ["profile"] = new JsonObject() }, new ApplyFiles(resume, null),
+        await new ApplyAgent(session, Insisting, assistant, [], new ApplyFiles(resume, null),
             new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero, MaxSteps = 4, QuestionWait = TimeSpan.Zero },
             logs.Add, (_, _) => { }).ForRun(1).RunAsync(new ApplyJob(1, 1, "Engineer", "Acme", LinkedInUrl, "Build things."), default);
         return (session, asked, logs);
@@ -197,7 +197,7 @@ public class StoredResumesTests
             Custom = s => new PageSnapshot(IndeedResumeUrl, "Resume", "ana-cv-pt.pdf",
                 [new("f0e3", "file", "Upload a resume"), new("f0e5", "button", "Continue")], []),
         };
-        await new ApplyAgent(session, Insisting, new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []), [], new JsonObject { ["profile"] = new JsonObject() },
+        await new ApplyAgent(session, Insisting, new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []), [], 
             new ApplyFiles("C:/x/CV_Ana_EN.pdf", null), new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero, MaxSteps = 1 },
             _ => { }, (_, _) => { }).ForRun(1).RunAsync(new ApplyJob(1, 1, "Engineer", "Acme", "https://ca.indeed.com/viewjob?jk=1", "Build things."), default);
         Assert.Contains(session.Log, l => l.StartsWith("upload f0e3 resume"));
@@ -236,7 +236,7 @@ public class StoredResumesTests
             ["actions"] = new JsonArray(new JsonObject { ["op"] = "submit", ["id"] = "f0e5", ["fact"] = "", ["option"] = "", ["value"] = "" }),
         }, "gemini/test"));
         var logs = new List<string>();
-        var outcome = await new ApplyAgent(session, Submit, new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []), [], new JsonObject { ["profile"] = new JsonObject() },
+        var outcome = await new ApplyAgent(session, Submit, new ApplyAnswers((_, _) => Task.FromResult(("MISSING", "gemini/test")), []), [], 
             new ApplyFiles("C:/x/CV_Ana_EN.pdf", null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero, MaxSteps = 3, Settle = TimeSpan.Zero },
             logs.Add, (_, _) => { }).ForRun(1).RunAsync(new ApplyJob(1, 1, "Engineer", "Acme", "https://ca.indeed.com/viewjob?jk=1", "Build things."), default);
         Assert.DoesNotContain(session.Log, l => l.StartsWith("click f0e5"));
@@ -316,7 +316,7 @@ public class StoredResumesTests
             ["page_kind"] = "form", ["notes"] = "questions",
             ["actions"] = new JsonArray(new JsonObject { ["op"] = "click", ["id"] = "f0e5", ["fact"] = "", ["option"] = "", ["value"] = "" }),
         }, "gemini/test"));
-        var outcome = await new ApplyAgent(session, Continue, new ApplyAnswers((_, _) => Task.FromResult(("MISSING: outreach", "gemini/test")), []), [], new JsonObject { ["profile"] = new JsonObject() },
+        var outcome = await new ApplyAgent(session, Continue, new ApplyAnswers((_, _) => Task.FromResult(("MISSING: outreach", "gemini/test")), []), [], 
             new ApplyFiles(null, null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero, MaxSteps = 3, QuestionWait = TimeSpan.Zero, PreviousAnswers = previous },
             _ => { }, (_, _) => { }).ForRun(1).RunAsync(new ApplyJob(1, 1, "Assistant", "Acme", "https://ca.indeed.com/viewjob?jk=1", "Outreach."), default);
         Assert.Equal(ApplyStates.Question, outcome.State);
@@ -329,4 +329,21 @@ public class StoredResumesTests
     [InlineData("Buscamos uma pessoa desenvolvedora com experiência em automação de processos para atuar no time de dados e você vai trabalhar com APIs.", false)]
     [InlineData("We are looking for an engineer with experience in automation to join the team and work with our clients.", false)]
     public void Job_in_another_language_is_recognized(string text, bool other) => Assert.Equal(other, Odradek.Core.Collector.LanguageDetector.IsOther(text));
+
+    [Theory] // holandês e croata não têm lista própria; português de Portugal continua sendo português
+    [InlineData("Voor een ambitieus bedrijf in de regio Brugge zoeken we een ontwikkelaar met focus op slimme processen en data.", true)]
+    [InlineData("Tražimo inženjera strojnog učenja koji će razvijati modele, pripremati podatke i surađivati s timom na novim proizvodima.", true)]
+    [InlineData("A empresa está a recrutar um programador para integrar um projeto internacional em Lisboa, com foco no desenvolvimento de aplicações.", false)]
+    public void Unlisted_languages_are_recognized_in_long_texts(string paragraph, bool other) =>
+        Assert.Equal(other, Odradek.Core.Collector.LanguageDetector.IsOther("Software Engineer .NET\n" + string.Join(' ', Enumerable.Repeat(paragraph, 5))));
+
+    [Fact]
+    public void A_rewritten_tailored_resume_gets_a_new_file_name()
+    {
+        var old = ApplyRunner.TailoredFileName("Ana", 7, "en", "old text");
+        var rewritten = ApplyRunner.TailoredFileName("Ana", 7, "en", "new text");
+        Assert.NotEqual(old, rewritten);
+        Assert.Equal("en", StoredResumes.Language(rewritten));
+        Assert.Null(StoredResumes.Pick(new PageElement("f0e2", "radio", "Resume", Options: [old]), rewritten, exactOnly: true));
+    }
 }

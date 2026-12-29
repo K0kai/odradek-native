@@ -89,56 +89,6 @@ public static class ApplyProfile
         return facts;
     }
 
-    /// <summary>
-    /// Mensagem para o <c>__odradekFill</c> do <c>content.js</c>: o perfil da extensão quando sincronizado; senão, o do painel com os
-    /// nomes de campo da extensão (as regras embutidas dela reconhecem os rótulos sem a lista de apelidos).
-    /// </summary>
-    public static JsonObject PrefillMessage(IReadOnlyDictionary<string, string> cfg, string pageUrl)
-    {
-        var extension = ExtensionProfile(cfg);
-        if (extension["profile"] is JsonObject synced && synced.Count > 0)
-        {
-            var profile = (JsonObject)synced.DeepClone();
-            profile.Remove(SalaryKey); // o motor da extensão não preenche salário: essa pergunta é sempre do usuário
-            return new JsonObject
-            {
-                ["profile"] = profile,
-                ["educations"] = extension["educations"]?.DeepClone() ?? new JsonArray(),
-                ["fields"] = extension["fields"]?.DeepClone() ?? new JsonArray(),
-                ["phoneFormat"] = PhoneFormatFor(pageUrl, extension),
-            };
-        }
-        string Get(string key) => (cfg.GetValueOrDefault(key) ?? "").Trim();
-        var name = Get("candidate_name").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        var profileFromPanel = new JsonObject
-        {
-            ["fullName"] = Get("candidate_name"), ["firstName"] = name.FirstOrDefault() ?? "", ["lastName"] = name.Length > 1 ? string.Join(' ', name[1..]) : "",
-            ["email"] = Get("candidate_email"), ["phone"] = Get("candidate_phone"), ["phoneCountryCode"] = Get("candidate_phone_country_code"),
-            ["linkedin"] = Get("candidate_linkedin"), ["city"] = Get("candidate_city"), ["state"] = Get("candidate_state"), ["country"] = Get("candidate_country"),
-            ["zip"] = Get("candidate_postal_code"), ["streetAddress"] = Get("candidate_street"), ["currentCompany"] = Get("candidate_current_company"),
-            ["cpf"] = Get("candidate_cpf"), ["website"] = Get("portfolio_profile_url"),
-        };
-        return new JsonObject { ["profile"] = profileFromPanel, ["educations"] = new JsonArray(), ["fields"] = new JsonArray(), ["phoneFormat"] = "auto" };
-    }
-
-    /// <summary>A notação de telefone escolhida na extensão para o site (entrada exata ou regra <c>https://*.dominio</c>), como <c>phoneFormatFor</c>.</summary>
-    public static string PhoneFormatFor(string pageUrl, JsonObject extension)
-    {
-        if (!Uri.TryCreate(pageUrl, UriKind.Absolute, out var uri) || extension["phoneFormats"] is not JsonObject formats) return "auto";
-        var origin = $"{uri.Scheme}://{uri.Host}{(uri.IsDefaultPort ? "" : $":{uri.Port}")}";
-        string Format(string entry) => Text.PyStr(formats[entry]) is var f && f is "international" or "national" ? f : "";
-        if (Format(origin) is { Length: > 0 } exact) return exact;
-        foreach (var (entry, _) in formats)
-        {
-            var marker = entry.IndexOf("//*.", StringComparison.Ordinal);
-            if (marker < 0 || !entry.StartsWith(uri.Scheme + ":", StringComparison.OrdinalIgnoreCase)) continue;
-            var domain = entry[(marker + 4)..].ToLowerInvariant();
-            if ((uri.Host.Equals(domain, StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase)) && Format(entry) is { Length: > 0 } covering)
-                return covering;
-        }
-        return "auto";
-    }
-
     /// <summary>Carta de apresentação já gerada para a vaga (vazio se não houver).</summary>
     public static string CoverLetter(Database db, long jobId)
     {

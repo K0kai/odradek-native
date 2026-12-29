@@ -18,7 +18,6 @@
 
   <ItemGroup>
     <!-- O mesmo motor de preenchimento da extensão: os campos conhecidos são preenchidos por ele antes da IA. -->
-    <EmbeddedResource Include="..\..\extension\content.js" LogicalName="content.js" />
     <EmbeddedResource Include="Scripts\snapshot.js" LogicalName="snapshot.js" />
     <EmbeddedResource Include="Scripts\challenge.js" LogicalName="challenge.js" />
   </ItemGroup>

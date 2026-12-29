@@ -55,10 +55,10 @@ public class AiClientTests
     [Fact]
     public async Task Text_returns_the_reply_skips_thought_parts_and_reports_the_model()
     {
-        var handler = new FakeAiHandler().Reply(200, """{"candidates":[{"content":{"parts":[{"text":"pensando","thought":true},{"text":"Olá"},{"text":"mundo"}]}}]}""");
+        var handler = new FakeAiHandler().Reply(200, """{"candidates":[{"content":{"parts":[{"text":"pensando","thought":true},{"text":"Administrat"},{"text":"ivo"}]}}]}""");
         var (client, _) = Build(handler);
         string? model = null;
-        Assert.Equal("Olá\nmundo", await client.TextAsync("oi", Call, onModel: m => model = m));
+        Assert.Equal("Administrativo", await client.TextAsync("oi", Call, onModel: m => model = m));
         Assert.Equal("gemini-main", model);
         Assert.Equal("oi", handler.Requests[0].Body["contents"]![0]!["parts"]![0]!["text"]!.ToString());
         Assert.Equal(0.2, handler.Requests[0].Body["generationConfig"]!["temperature"]!.GetValue<double>());

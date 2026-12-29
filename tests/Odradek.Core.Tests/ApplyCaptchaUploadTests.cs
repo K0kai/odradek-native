@@ -35,7 +35,7 @@ public class ApplyCaptchaUploadTests
             ["actions"] = new JsonArray(new JsonObject { ["op"] = "submit", ["id"] = "f0e17", ["value"] = "", ["source"] = "" }),
         }, $"gemini/test{++calls}"));
         var log = new List<string>();
-        var agent = new ApplyAgent(session, Submit, new ApplyAnswers((_, _) => Task.FromResult(("", "gemini/test")), []), [], new JsonObject(),
+        var agent = new ApplyAgent(session, Submit, new ApplyAnswers((_, _) => Task.FromResult(("", "gemini/test")), []), [], 
             new ApplyFiles(null, null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { }).ForRun(1);
 
         var outcome = await agent.RunAsync(new ApplyJob(1, 1, "Assistente", "Acme", "https://br.indeed.test/1", ""), default);
@@ -59,7 +59,7 @@ public class ApplyCaptchaUploadTests
             ["page_kind"] = "form", ["notes"] = "next",
             ["actions"] = new JsonArray(new JsonObject { ["op"] = "click", ["id"] = "f0e2", ["value"] = "", ["source"] = "" }),
         }, "gemini/test"));
-        var agent = new ApplyAgent(session, Next, new ApplyAnswers((_, _) => Task.FromResult(("", "gemini/test")), []), [], new JsonObject(),
+        var agent = new ApplyAgent(session, Next, new ApplyAnswers((_, _) => Task.FromResult(("", "gemini/test")), []), [], 
             new ApplyFiles("C:/x/cv.pdf", null), new ApplyAgentOptions { ActionPause = () => TimeSpan.Zero }, _ => { }, (_, _) => { }).ForRun(1);
 
         var outcome = await agent.RunAsync(new ApplyJob(1, 1, "Assistente", "Acme", "https://jobs.acme.test/1", ""), default);

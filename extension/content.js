@@ -238,6 +238,24 @@ function asksSomethingElse(label) {
   return YES_NO_RE.test(text) || text.split(" ").length > MAX_LABEL_WORDS;
 }
 
+// A partial match only counts when the label is just the name of the datum: every word left after taking the matched term out has to
+// be filler. "Estado civil", "Cidade natal" or "Where was your mother born? City" keep an unexplained word and are left alone.
+const FILLER_WORDS = new Set(("a o as os um uma de da do das dos e ou em no na para por qual quais que se voce seu sua onde aqui atual atualmente " +
+  "residencia residencial reside mora informe digite insira selecione opcional obrigatorio campo numero endereco perfil pessoal contato " +
+  "celular telefone principal completo pais estado cidade codigo postal cep uf rua logradouro localizacao houver url link pagina " +
+  "salarial expectativa the an of in on for if any is what your you are current currently home residence live lives please enter type " +
+  "select optional required field number address profile personal contact mobile phone primary full country state city code zip " +
+  "legal provide or most recent região regiao " +
+  "province region street location page salary expected expectation desired here").split(" "));
+
+function plainLabel(label, pattern) {
+  if (!label) return true; // only name/id hints exist: the rule that matched them decides
+  const rest = String(label).toLocaleLowerCase().replace(pattern, " ").replace(/\([^)]*\)/g, " ");
+  return foldText(rest).split(" ").every((word) => !word || FILLER_WORDS.has(word));
+}
+
+const aliasPattern = (alias) => new RegExp(alias.split(" ").map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^\\p{L}\\p{N}]+"), "giu");
+
 function matchKey(el, fields = []) {
   if (HEARD_FROM_RE.test(foldText(hints(el).join(" ")))) return null;
   const parts = hints(el).map(normalizeHint).filter(Boolean);
@@ -260,11 +278,13 @@ function matchKey(el, fields = []) {
   const qualified = QUALIFIER_RE.exec(label.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase());
   if (qualified && ADDRESS_LABEL_RE.test(foldText(label))) return QUALIFIER_KEYS[qualified[1]];
   for (const item of aliases) {
-    if (parts.some((part) => fitsKey(item.key, part) && ` ${part} `.includes(` ${item.normalized} `))) return item.key;
+    if (parts.some((part) => fitsKey(item.key, part) && ` ${part} `.includes(` ${item.normalized} `))
+      && plainLabel(label, aliasPattern(item.normalized))) return item.key;
   }
 
   for (const rule of RULES) {
-    if (hints(el).some((part) => fitsKey(rule.key, part) && rule.re.test(part)) && allowsKey(rule.key, el)) return rule.key;
+    if (hints(el).some((part) => fitsKey(rule.key, part) && rule.re.test(part)) && allowsKey(rule.key, el)
+      && plainLabel(label, new RegExp(rule.re.source, "gi"))) return rule.key;
   }
   return null;
 }

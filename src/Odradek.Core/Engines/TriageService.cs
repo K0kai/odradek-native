@@ -201,7 +201,8 @@ Job description:
         }
         if (job is null) throw new TriageValidationException("Vaga não encontrada.");
         var language = !string.IsNullOrEmpty(resumeLanguage) ? resumeLanguage
-            : Collector.LanguageDetector.IsOther(job.Title + "\n" + job.Description) ? "en" : job.Language ?? "";
+            : job.Source != Collector.PostImport.Source && Collector.LanguageDetector.IsOther(job.Title + "\n" + job.Description) ? "en" // no post, o idioma foi confirmado por você
+            : job.Language ?? "";
         if (language is not ("pt" or "en")) throw new TriageValidationException("Idioma da vaga incerto. Corrija o idioma antes de gerar a carta.");
         cfg["resume_summary_pt"] = summaries.GetValueOrDefault("pt", "");
         cfg["resume_summary_en"] = summaries.GetValueOrDefault("en", "");

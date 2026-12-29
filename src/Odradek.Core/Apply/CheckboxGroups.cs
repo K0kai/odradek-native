@@ -19,9 +19,18 @@ public static partial class CheckboxGroups
     private static partial Regex Parts();
 
     /// <summary>As opções de uma resposta de múltipla escolha ("Remota; Híbrida"), como estão na lista; vazio se nenhuma bate.</summary>
-    public static List<string> Picked(IReadOnlyList<string> options, string answer) =>
-        Parts().Split(answer).Select(p => p.Trim()).Where(p => p.Length > 0)
-            .Select(p => ActionValidator.PickOption(options, p)).OfType<string>().Distinct().ToList();
+    public static List<string> Picked(IReadOnlyList<string> options, string answer)
+    {
+        // A opção pode ter os próprios separadores ("EU | Milan", "US | SF, NYC and Boston"): a escrita igual vale antes de partir o texto.
+        string? Same(string text) => options.FirstOrDefault(o => ActionValidator.Fold(o) == ActionValidator.Fold(text));
+        if (Same(answer) is { } whole) return [whole];
+        return answer.Split([';', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .SelectMany(piece => Same(piece) is { } exact
+                ? [exact]
+                : Parts().Split(piece).Select(p => p.Trim()).Where(p => p.Length > 0)
+                    .Select(p => ActionValidator.PickOption(options, p)).OfType<string>())
+            .Distinct().ToList();
+    }
 
     [GeneratedRegex(@"\*\s*$")]
     private static partial Regex Starred();

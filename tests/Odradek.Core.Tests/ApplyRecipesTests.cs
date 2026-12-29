@@ -7,7 +7,6 @@ namespace Odradek.Core.Tests;
 public class ApplyRecipesTests
 {
     private static readonly List<CandidateFact> Facts = [new("cfg:first_name", "First name", "Ana"), new("cfg:candidate_email", "Email", "ana@example.com")];
-    private static readonly JsonObject Prefill = new() { ["profile"] = new JsonObject { ["firstName"] = "Ana" } };
 
     private static RecipeObservation Obs(string label = "email", string op = "fill", string source = "fact:cfg:candidate_email", string kind = "text") =>
         new("acme.test", kind, label, op, source, "form");
@@ -160,7 +159,7 @@ public class ApplyRecipesTests
             reply = new JsonObject
             {
                 ["page_kind"] = "form", ["notes"] = "fill",
-                ["actions"] = new JsonArray(Action("fill", "f0e3", "cfg:candidate_email"), Action("answer", "f0e4"), Action("answer", "f0e5"), Action("upload", "f0e6", value: "resume"), Action("submit", "f0e7")),
+                ["actions"] = new JsonArray(Action("fill", "f0e2", "cfg:first_name"), Action("fill", "f0e3", "cfg:candidate_email"), Action("answer", "f0e4"), Action("answer", "f0e5"), Action("upload", "f0e6", value: "resume"), Action("submit", "f0e7")),
             };
         else reply = new JsonObject { ["page_kind"] = "other", ["notes"] = "", ["actions"] = new JsonArray() };
         return Task.FromResult((reply, "gemini/test"));
@@ -173,7 +172,7 @@ public class ApplyRecipesTests
     {
         var session = new FakeSession();
         var log = new List<string>();
-        var agent = new ApplyAgent(session, Script, new ApplyAnswers(Assistant, withStartDate ? [(7, "Earliest start date *", "Imediato")] : []), Facts, Prefill,
+        var agent = new ApplyAgent(session, Script, new ApplyAnswers(Assistant, withStartDate ? [(7, "Earliest start date *", "Imediato")] : []), Facts, 
             new ApplyFiles("C:/x/CV_Ana_PT.pdf", null), new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero }, log.Add, (_, _) => { },
             recipes: book).ForRun(jobId);
         var outcome = await agent.RunAsync(new ApplyJob(jobId, jobId, "Engineer", "Acme", "https://jobs.acme.test/1", "Build things."), default);
@@ -247,7 +246,7 @@ public class ApplyRecipesTests
         var stuckPage = new PageSnapshot("https://jobs.acme.test/1", "Engineer", "Engineer at Acme", [new("f0e1", "link", "Apply for this job")], []);
         session.Custom = _ => stuckPage;
         var log = new List<string>();
-        var agent = new ApplyAgent(session, Script, new ApplyAnswers(Assistant, []), Facts, Prefill, new ApplyFiles(null, null),
+        var agent = new ApplyAgent(session, Script, new ApplyAnswers(Assistant, []), Facts, new ApplyFiles(null, null),
             new ApplyAgentOptions { ConfirmBeforeSubmit = false, ActionPause = () => TimeSpan.Zero, MaxSteps = 4 }, log.Add, (_, _) => { }, recipes: book).ForRun(14);
         await agent.RunAsync(new ApplyJob(14, 14, "Engineer", "Acme", "https://jobs.acme.test/1", ""), default);
 

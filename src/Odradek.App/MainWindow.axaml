@@ -76,6 +76,7 @@
           <TextBlock x:Name="JobsSubtitle" Classes="muted" IsVisible="False" Margin="0,2,0,0" />
         </StackPanel>
         <StackPanel Grid.Column="1" x:Name="JobsControls" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <Button x:Name="ImportPostButton" Content="Importar post" ToolTip.Tip="Cole o texto de um anúncio para enviar currículo e carta por e-mail." />
           <Border Classes="field">
             <StackPanel Orientation="Horizontal" Spacing="8">
               <TextBlock Classes="glyph muted" Text="&#xE8CB;" FontSize="14" />

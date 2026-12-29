@@ -11,6 +11,9 @@ namespace Odradek.Core.Apply;
 public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(string Text, string Model)>> ask, IReadOnlyList<(long Id, string Question, string Answer)> userAnswers,
     bool allowConsent = false)
 {
+    [GeneratedRegex(@"\btime ?zone\b|fuso hor[áa]rio|\bwhere are you (currently )?(based|located)\b|onde voc[êe] (mora|reside)|\bcountry of residence\b|pa[íi]s (de|onde) resid", RegexOptions.IgnoreCase)]
+    private static partial Regex ResidenceQuestion();
+
     public sealed record Answered(ApplyAction Action, string Question, string Answer, string Source);
 
     [GeneratedRegex(@"^\s*(FALTA|MISSING)\s*(:|[.!]|$)", RegexOptions.IgnoreCase)]
@@ -31,10 +34,17 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
         foreach (var (question, answer) in answers)
         {
             if (answer.Trim().Length == 0) continue;
+            _givenNow.Add(ApplyStore.NormalizeQuestion(question));
+            if (SensitiveFields.PersonalCategory(question) is { } given) _givenNow.Add(ApplyStore.NormalizeQuestion(ApplyStore.PersonalKey(given)));
             _cache[ApplyStore.NormalizeQuestion(question)] = answer.Trim();
             if (SensitiveFields.PersonalCategory(question) is { } category) _cache[ApplyStore.NormalizeQuestion(ApplyStore.PersonalKey(category))] = answer.Trim();
         }
     }
+
+    private readonly HashSet<string> _givenNow = new(StringComparer.Ordinal);
+
+    private bool Reusable(PageElement element, string question, string saved) =>
+        _givenNow.Contains(ApplyStore.NormalizeQuestion(question)) || !SensitiveFields.UndeclaredHispanic(element.OptionList, saved);
 
     /// <summary>As declarações do perfil (gênero, raça, deficiência), pelo id do fato (<c>cfg:candidate_gender</c>).</summary>
     public IReadOnlyDictionary<string, string> Declared { get; set; } = new Dictionary<string, string>();
@@ -61,7 +71,14 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
     /// <summary>A vaga da candidatura em curso: acompanha a pergunta de salário.</summary>
     public ApplyJob? Job { get; set; }
 
+    /// <summary>Onde o candidato mora (cidade, estado, país). <see cref="HomeCities"/> não serve: inclui as cidades de busca.</summary>
+    public string Residence { get; set; } = "";
+
     private IReadOnlyList<string>? _formContracts;
+    private bool _ownWords;
+
+    /// <summary>A página tem a declaração de texto próprio (mesmo que ela já esteja respondida): redações vão para você.</summary>
+    public void Observe(PageSnapshot page) => _ownWords |= page.Elements.Any(e => SensitiveFields.IsAuthorshipDeclaration(e.Label));
 
     /// <summary>País e cidades do candidato, para saber se a vaga é no exterior. Sem país, nenhuma é.</summary>
     public string HomeCountry { get; set; } = "";
@@ -80,7 +97,8 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
         // "Autorizado a trabalhar no país da vaga?" tem resposta diferente em cada país: no exterior a resposta salva vale só para a vaga.
         if (ActionValidator.IsWorkAuthorization(label) && Abroad(job))
             return $"{label}\nVaga #{job.JobId}: {Text.Take(job.Title, 120)} — {Text.Take(job.Company, 80)} ({Text.Take(job.Location, 80)})";
-        if (SensitiveFields.IsContractChoice(element)) return $"{label}\nVaga #{job.JobId}: {Text.Take(job.Title, 120)} — {Text.Take(job.Company, 80)}";
+        // Afirmar que o texto é seu vale para o que foi escrito nesta vaga: o "Yes" salvo não vai para a próxima.
+        if (SensitiveFields.IsContractChoice(element) || SensitiveFields.IsAuthorshipDeclaration(label)) return $"{label}\nVaga #{job.JobId}: {Text.Take(job.Title, 120)} — {Text.Take(job.Company, 80)}";
         return SensitiveFields.IsSalary(element) ? $"{label}\n{SensitiveFields.SalaryContext(job, label, _formContracts)}" : label;
     }
 
@@ -88,6 +106,7 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
     {
         var answered = new List<Answered>();
         var open = new List<OpenQuestion>();
+        _ownWords |= elements.Any(e => SensitiveFields.IsAuthorshipDeclaration(e.Label));
         _formContracts = elements.FirstOrDefault(SensitiveFields.IsContractChoice)?.OptionList;
         foreach (var element in elements)
         {
@@ -103,9 +122,15 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 if (needed) open.Add(new OpenQuestion(element.Id, "(campo obrigatório sem rótulo)", element.OptionList, true));
                 continue;
             }
-            if (_cache.TryGetValue(ApplyStore.NormalizeQuestion(question), out var saved) && ToAction(element, saved) is { } fromUser)
+            if (_cache.TryGetValue(ApplyStore.NormalizeQuestion(question), out var saved) && Reusable(element, question, saved) && ToAction(element, saved) is { } fromUser)
             {
-                answered.Add(new Answered(fromUser, question, saved, "user"));
+                answered.Add(new Answered(fromUser, question, Shown(element, fromUser, saved), "user"));
+                continue;
+            }
+            // A sua resposta não cabe no campo: volta para você encurtar, em vez de a IA escrever outra no lugar.
+            if (saved is not null && element.Kind is "text" or "textarea" && element.MaxLength > 0 && saved.Length > element.MaxLength)
+            {
+                open.Add(new OpenQuestion(element.Id, question, element.OptionList, needed));
                 continue;
             }
             if (sameLabel)
@@ -128,7 +153,7 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 // Ordem: a sua resposta salva (só se ela está entre as opções daqui: "Masculino" não vira "Homem"); depois a declaração do
                 // perfil ("male", "white", "no"), só com opção única; senão a pergunta é sua.
                 if (_cache.TryGetValue(ApplyStore.NormalizeQuestion(ApplyStore.PersonalKey(category)), out var general)
-                    && ToAction(element, general) is { } fromSaved)
+                    && Reusable(element, ApplyStore.PersonalKey(category), general) && ToAction(element, general) is { } fromSaved)
                     answered.Add(new Answered(fromSaved, question, general, "user"));
                 else if (SensitiveFields.ProfileFact(category) is { } factId && Declared.TryGetValue(factId, out var declared)
                     && DeclaredAction(element, declared) is { } fromProfile)
@@ -168,9 +193,14 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
                 continue;
             }
-            if (SensitiveFields.IsPersonalTies(question) || SensitiveFields.IsParentName(question))
+            if (SensitiveFields.IsPersonalTies(question) || SensitiveFields.IsParentName(question) || SensitiveFields.IsPersonalLife(question))
             {
                 // Parentes ou conhecidos na empresa, indicação, nome dos pais: só a sua resposta, que fica salva.
+                open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
+                continue;
+            }
+            if (SensitiveFields.IsAuthorshipDeclaration(question))
+            {
                 open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
                 continue;
             }
@@ -194,7 +224,16 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
                 continue;
             }
+            // Formulário que exige texto do próprio candidato: redação não é do Assistente, senão a declaração fica falsa.
+            if (_ownWords && element.Kind == "textarea")
+            {
+                open.Add(new OpenQuestion(element.Id, question, element.OptionList, needed));
+                continue;
+            }
             var prompt = BuildQuestion(element, question, jobBlock);
+            // Fuso e onde o candidato está: a vaga de "Europa, Oriente Médio e África" puxava a resposta para a região dela.
+            if (Residence.Length > 0 && ResidenceQuestion().IsMatch(element.Label))
+                prompt += $"\n\nThis is about where the candidate lives and works from ({Residence}), never where the job is.";
             (string Text, string Model) reply;
             try { reply = await ask(prompt, ct); }
             catch (Exception ex) when (ex is not OperationCanceledException and not Odradek.Core.Ai.AiUnavailableException)
@@ -203,6 +242,16 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 continue;
             }
             var text = (reply.Text ?? "").Trim().Trim('"');
+            // Passou do tamanho do campo: uma segunda redação, já sabendo por quanto, antes de cortar ou perguntar.
+            if (element.MaxLength > 0 && element.Kind is "text" or "textarea" && text.Length > element.MaxLength && !Missing().IsMatch(text))
+            {
+                try
+                {
+                    reply = await ask($"{prompt}\n\nYour previous answer had {text.Length} characters and would be cut off. Rewrite it in at most {element.MaxLength * 8 / 10} characters.", ct);
+                    text = (reply.Text ?? "").Trim().Trim('"');
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not Odradek.Core.Ai.AiUnavailableException) { }
+            }
             // Anos de uma tecnologia que o perfil nem cita: o modelo pequeno inventava "2 anos" (Ionic, Cordova e Capacitor, vaga 2159).
             // Número de anos só vale quando alguma das tecnologias da pergunta aparece nos dados do candidato; senão a pergunta é sua.
             if (text.Length > 0 && !Missing().IsMatch(text) && SensitiveFields.IsYears(element) && Mentions is not null
@@ -218,7 +267,7 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
             if (ActionValidator.LengthLimit(element.Error) is { } cap) text = ActionValidator.FitLength(text, cap);
             if (text.Length == 0 || Missing().IsMatch(text) || ToAction(element, text) is not { } action)
             {
-                if (required || element.Kind is "textarea" || element.OptionList.Count > 0) open.Add(new OpenQuestion(element.Id, question, element.OptionList, required));
+                open.Add(new OpenQuestion(element.Id, question, element.OptionList, required)); // opcional também: quem decide deixar em branco é você
                 continue;
             }
             // "Não" a conhecimento ou experiência nunca é preenchido sozinho: o modelo negava React e Docker que o currículo cita (HST, vaga 2957).
@@ -227,13 +276,20 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 open.Add(new OpenQuestion(element.Id, question, element.Kind == "checkbox" ? ["Sim", "Não"] : element.OptionList, needed));
                 continue;
             }
-            answered.Add(new Answered(action, question, text, $"assistant:{reply.Model}"));
+            answered.Add(new Answered(action, question, Shown(element, action, text), $"assistant:{reply.Model}"));
         }
         // Caixas de uma pergunta de múltipla escolha: quem responde pode marcar várias.
         var multiple = elements.Where(e => e.Kind == CheckboxGroups.Multi).Select(e => e.Id).ToHashSet(StringComparer.Ordinal);
         if (multiple.Count > 0) open = open.Select(q => multiple.Contains(q.ElementId) ? q with { Multiple = true } : q).ToList();
+        // A caixa da resposta aceita o mesmo tanto que o campo do site.
+        var limits = elements.Where(e => e.Kind is "text" or "textarea" && e.MaxLength > 0).ToDictionary(e => e.Id, e => e.MaxLength, StringComparer.Ordinal);
+        if (limits.Count > 0) open = open.Select(q => limits.TryGetValue(q.ElementId, out var max) ? q with { MaxLength = max } : q).ToList();
         return (answered, open);
     }
+
+    /// <summary>O que a lista de aprovação mostra: num campo com tamanho máximo, o texto que entra nele, não o anterior ao corte.</summary>
+    private static string Shown(PageElement element, ApplyAction action, string answer) =>
+        element.MaxLength > 0 && action.Op == "fill" ? action.Value : answer;
 
     private static bool IsYesNo(PageElement element)
     {
@@ -276,6 +332,8 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
         // Limite de tamanho recusado: a mesma resposta, mais curta, com folga sob o limite.
         if (ActionValidator.LengthLimit(element.Error) is { } limit)
             options += $"\n\nThe answer was too long: the field accepts at most {limit} characters. Write a shorter answer of at most {limit * 9 / 10} characters, keeping the most relevant points, and end it on a complete sentence.";
+        if (choices.Count == 0 && element.MaxLength > 0 && element.Kind is "text" or "textarea")
+            options += $"\n\nThe field holds at most {element.MaxLength} characters and cuts off the rest. Keep the answer under {element.MaxLength * 9 / 10} characters, in complete sentences.";
         return $"{jobBlock}\n\n{question}{options}";
     }
 
@@ -311,6 +369,20 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
 
     private static bool AsksNumber(PageElement element) => element.Kind == "text" && (element.Type == "number" || SensitiveFields.IsYears(element));
 
+    /// <summary>
+    /// A resposta num campo de uma linha. Frase quebrada em várias linhas ou texto em parágrafos entra inteiro ("A great virtual
+    /// assistant\ncombines..." chegava só até a quebra); depois de um valor curto, o resto é explicação do modelo e fica de fora.
+    /// </summary>
+    private static string SingleLine(string answer)
+    {
+        var lines = answer.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (lines.Length < 2) return lines.FirstOrDefault() ?? "";
+        var first = lines[0];
+        var prose = char.IsLower(lines[1][0]) && !".!?:".Contains(first[^1])
+            || ".!?".Contains(first[^1]) && first.Split(' ').Length >= 6;
+        return prose ? string.Join(' ', lines) : first;
+    }
+
     /// <summary>Transforma a resposta em ação para o campo; <c>null</c> se ela não cabe (opção que não existe).</summary>
     public static ApplyAction? ToAction(PageElement element, string answer)
     {
@@ -332,9 +404,11 @@ public sealed partial class ApplyAnswers(Func<string, CancellationToken, Task<(s
                 var match = element.OptionList.Count > 0 ? ActionValidator.MatchOption(element, answer) : answer.Trim();
                 return match is { Length: > 0 } ? new ApplyAction("choose", element.Id, match, "answer", element.Label) : null;
             case "text" or "textarea":
-                var value = element.Kind == "text" ? answer.Split('\n')[0].Trim() : answer.Trim();
+                var value = element.Kind == "text" ? SingleLine(answer) : answer.Trim();
                 if (element.Kind == "text" && SensitiveFields.IsYears(element)) value = WholeYears(value);
                 if (AsksNumber(element) && NumberWithUnit().Match(value) is { Success: true } number) value = number.Groups[1].Value;
+                if (ActionValidator.FitMaxLength(element, value) is not { } fits) return null;
+                value = fits;
                 return value.Length > 0 ? new ApplyAction("fill", element.Id, value, "answer", element.Label) : null;
             default:
                 return null;

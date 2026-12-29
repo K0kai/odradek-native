@@ -1,3 +1,5 @@
+using System.Text;
+using System.Text.RegularExpressions;
 using Dapper;
 using Odradek.Core.Data;
 
@@ -42,7 +44,7 @@ public sealed class EmailActions(Database db)
     {
         if (recipients.Count > 10) throw new ActionException("Destinatários inválidos");
         var cfg = new SettingsStore(db).All();
-        JobRow job; long letterId; string letterBody; long resumeId; string resumeLanguage, resumeSha;
+        JobRow job; long letterId; string letterBody; long resumeId; string resumeLanguage;
         byte[] resumePdf;
         List<string> chosen;
         using (var connection = db.Open())
@@ -63,7 +65,7 @@ public sealed class EmailActions(Database db)
             if (letter is null || letter.Value.Body.Trim().Length == 0) throw new ActionException("A vaga não tem carta de apresentação; gere a carta antes de enviar.");
             if (resume is null || resume.Value.Summary.Trim().Length == 0) throw new ActionException("Nenhum currículo analisado para anexar.");
             letterId = letter.Value.Id; letterBody = letter.Value.Body;
-            resumeId = resume.Value.Id; resumeLanguage = resume.Value.Language; resumeSha = resume.Value.Sha;
+            resumeId = resume.Value.Id; resumeLanguage = resume.Value.Language;
             resumePdf = ResumeActions.ReadPdf(connection, resumeLanguage)
                         ?? throw new ActionException("Arquivo de currículo indisponível. Reenvie o PDF neste idioma para armazená-lo no banco.");
         }
@@ -73,7 +75,7 @@ public sealed class EmailActions(Database db)
         var subject = $"Candidatura: {job.Title} — {(string.IsNullOrEmpty(candidate) ? "candidato" : candidate)}";
         try
         {
-            await Smtp.SendAsync(Smtp.ConfigFrom(cfg, SecretStore.Get("smtp_password")), chosen, subject, letterBody, resumePdf, $"resume_{resumeLanguage}_{resumeSha}.pdf");
+            await Smtp.SendAsync(Smtp.ConfigFrom(cfg, SecretStore.Get("smtp_password")), chosen, subject, letterBody, resumePdf, AttachmentName(candidate, resumeLanguage));
         }
         catch (Exception ex)
         {
@@ -92,6 +94,15 @@ public sealed class EmailActions(Database db)
         db.Bus.Publish(new JobsChanged([jobId]));
         _log.Add("success", "email", $"Vaga #{jobId} aplicada via e-mail (confirmado no painel): {detail}");
         return detail;
+    }
+
+    /// <summary>O nome que o recrutador vê: "Curriculo_Ana_Souza.pdf" (sem acentos, porque vai no cabeçalho MIME).</summary>
+    public static string AttachmentName(string? candidate, string language)
+    {
+        var name = string.Join('_', Regex.Split((candidate ?? "").Normalize(NormalizationForm.FormD), @"[^A-Za-z0-9\p{Mn}]+")
+            .Select(part => Regex.Replace(part, @"\p{Mn}", "")).Where(part => part.Length > 0));
+        var prefix = language == "en" ? "Resume" : "Curriculo";
+        return name.Length == 0 ? $"{prefix}.pdf" : $"{prefix}_{name}.pdf";
     }
 
     private void RecordApplication(long jobId, string recipient, long resumeId, long letterId, string status, string detail)

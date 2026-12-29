@@ -12,10 +12,13 @@ public sealed partial class TriageService
 {
     public sealed record SavedResume(string Body, IReadOnlyList<string> Notes);
 
+    /// <summary>Os gravados antes disto saíram do gerador antigo (idiomas misturados, conteúdo fraco): não valem mais e são refeitos.</summary>
+    private const string GeneratorSince = "2026-12-26T22:15:00";
+
     public SavedResume? LoadTailoredResume(long jobId)
     {
         using var connection = db.Open();
-        var row = connection.QueryFirstOrDefault<(string Body, string Notes)?>("SELECT body, notes FROM tailored_resumes WHERE job_id=@jobId", new { jobId });
+        var row = connection.QueryFirstOrDefault<(string Body, string Notes)?>("SELECT body, notes FROM tailored_resumes WHERE job_id=@jobId AND updated_at>=@since", new { jobId, since = GeneratorSince });
         return row is { } r ? new SavedResume(r.Body, JsonSerializer.Deserialize<string[]>(r.Notes) ?? []) : null;
     }
 
@@ -102,7 +105,7 @@ public sealed partial class TriageService
                 @"INSERT INTO tailored_resumes(job_id,language,provider,model,body,notes,created_at,updated_at)
                   VALUES(@jobId,@language,@finalProvider,@finalModel,@body,@notes,@stamp,@stamp)
                   ON CONFLICT(job_id) DO UPDATE SET language=excluded.language,provider=excluded.provider,model=excluded.model,body=excluded.body,
-                    notes=excluded.notes,updated_at=excluded.updated_at",
+                    notes=excluded.notes,created_at=excluded.created_at,updated_at=excluded.updated_at",
                 new { jobId, language, finalProvider, finalModel, body = document.Body, notes = JsonSerializer.Serialize(document.Notes), stamp });
         return new SavedResume(document.Body, document.Notes);
     }

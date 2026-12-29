@@ -881,7 +881,8 @@ public sealed partial class AiClient
             foreach (var part in ((item as JsonObject)?["content"] as JsonArray) ?? [])
                 if (part is JsonObject p && p["type"]?.ToString() == "output_text") parts.Add(p["text"]?.ToString() ?? "");
         var incomplete = result["status"]?.ToString() == "incomplete" && (result["incomplete_details"] as JsonObject)?["reason"]?.ToString() == "max_output_tokens";
-        return new Reply(string.Join("\n", parts).Trim(), incomplete);
+        // As partes são pedaços do mesmo texto: juntadas com quebra de linha, a palavra partia no meio ("Administrat ivo").
+        return new Reply(string.Concat(parts).Trim(), incomplete);
     }
 
     private static Reply GeminiReply(JsonObject result)
@@ -892,7 +893,8 @@ public sealed partial class AiClient
             foreach (var part in (((item as JsonObject)?["content"] as JsonObject)?["parts"] as JsonArray) ?? [])
                 if (part is JsonObject p && !Odradek.Core.Text.Truthy(p["thought"])) parts.Add(p["text"]?.ToString() ?? "");
         var truncated = candidates.Any(c => (c as JsonObject)?["finishReason"]?.ToString() == "MAX_TOKENS");
-        return new Reply(string.Join("\n", parts).Trim(), truncated);
+        // As partes são pedaços do mesmo texto: juntadas com quebra de linha, a palavra partia no meio ("Administrat ivo").
+        return new Reply(string.Concat(parts).Trim(), truncated);
     }
 
     private static string Scrub(string text, string apiKey) =>

@@ -12,7 +12,7 @@ namespace Odradek.Core.Apply;
 /// <param name="Covered">Outro elemento está por cima no ponto de clique (uma janela/sobreposição aberta): clicar nele não faz nada.</param>
 public sealed record PageElement(
     string Id, string Kind, string Label, string Type = "", bool Required = false, string Value = "", IReadOnlyList<string>? Options = null,
-    string Error = "", bool Checked = false, bool Disabled = false, bool Covered = false, string Placeholder = "", string Prefix = "")
+    string Error = "", bool Checked = false, bool Disabled = false, bool Covered = false, string Placeholder = "", string Prefix = "", int MaxLength = 0)
 {
     public IReadOnlyList<string> OptionList => Options ?? [];
 }
@@ -42,7 +42,7 @@ public sealed record ApplyAction(string Op, string Id = "", string Value = "", s
 
 /// <summary>Pergunta do formulário que o perfil não responde: a execução para e espera a resposta do usuário.</summary>
 /// <param name="Multiple">Várias opções podem ser marcadas (caixas de uma pergunta de múltipla escolha); a resposta as junta com "; ".</param>
-public sealed record OpenQuestion(string ElementId, string Question, IReadOnlyList<string> Options, bool Required, bool Multiple = false);
+public sealed record OpenQuestion(string ElementId, string Question, IReadOnlyList<string> Options, bool Required, bool Multiple = false, int MaxLength = 0);
 
 /// <summary>Resposta da IA para um passo.</summary>
 public sealed record AgentStep(string PageKind, IReadOnlyList<ApplyAction> Actions, string Notes, string LoginDomain = "");
@@ -94,8 +94,6 @@ public interface IApplySession : IAsyncDisposable
     string CurrentUrl { get; }
     Task GotoAsync(string url, CancellationToken ct);
     Task<PageSnapshot> SnapshotAsync(CancellationToken ct);
-    /// <summary>Roda o motor de preenchimento da extensão (<c>__odradekFill</c>) em todos os quadros; devolve quantos campos ele preencheu.</summary>
-    Task<int> PrefillAsync(JsonObject message, CancellationToken ct);
     /// <summary>O campo lido continua na página (mesmo que remontado pelo site)?</summary>
     Task<bool> PresentAsync(string id, CancellationToken ct) => Task.FromResult(true);
     Task<ActionOutcome> ExecuteAsync(ApplyAction action, ApplyFiles files, CancellationToken ct);
